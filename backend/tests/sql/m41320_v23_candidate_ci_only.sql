@@ -1194,6 +1194,68 @@ BEGIN
  'cutoff_approved',false,'eligibility_decided',false,'bank_reconciled',false,'payout_authorized',false,'production_authorized',false);
 END $$;
 
+-- M41840: reuse the lifecycle queue, authenticate by token instead of legacy GUC.
+CREATE FUNCTION public.fr_v23_exit_scope(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid)
+RETURNS TABLE(actor uuid,role_name text,policy_hash text,document_id uuid,closing date,cycle_status text)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE a uuid;r text;
+BEGIN
+ a:=public.fr_v23_actor(p_token,p_tenant,false);
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
+ SELECT s.active_role INTO r FROM public.sessions s WHERE s.token_hash=encode(public.digest(p_token,'sha256'),'hex');
+ RETURN QUERY SELECT a,r,p.policy_hash,p.document_id,c.settlement_date,c.status::text
+ FROM public.fr_v23_policy p JOIN public.cycles c ON c.id=p.cycle_id AND c.tenant_id=p.tenant_id
+ JOIN public.fr_v23_admission ad ON ad.cycle_id=p.cycle_id
+ JOIN public.memberships m ON m.id=ad.membership_id AND m.tenant_id=p.tenant_id
+ JOIN public.contract_acceptances ca ON ca.id=ad.acceptance_id AND ca.user_id=m.user_id AND ca.tenant_id=p.tenant_id AND ca.document_id=p.document_id
+ WHERE p.tenant_id=p_tenant AND p.cycle_id=p_cycle AND m.id=p_member AND m.role='TENANT_MEMBER'
+ AND (r='TENANT_ADMIN' OR (r='TENANT_MEMBER' AND m.user_id=a AND m.status='ATIVA'));
+ IF NOT FOUND THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
+END $$;
+CREATE FUNCTION public.fr_v23_exit_request(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_request uuid,p_hash text)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE s record;prior record;rid uuid;tag text;
+BEGIN
+ SELECT * INTO STRICT s FROM public.fr_v23_exit_scope(p_token,p_tenant,p_cycle,p_member);
+ IF s.role_name<>'TENANT_MEMBER' THEN RAISE EXCEPTION 'own request only' USING ERRCODE='42501'; END IF;
+ IF p_request IS NULL OR p_hash IS DISTINCT FROM s.policy_hash THEN RAISE EXCEPTION 'policy mismatch' USING ERRCODE='22023'; END IF;
+ tag:='V23:'||s.policy_hash;
+ -- Serialize against the existing lifecycle writer too; do not set or trust app GUCs.
+ PERFORM pg_advisory_xact_lock(hashtextextended('FRC-LIFECYCLE|'||p_tenant||'|'||p_cycle||'|'||p_member||'|VOLUNTARY_EXIT',0));
+ SELECT * INTO prior FROM public.member_lifecycle_requests q WHERE q.tenant_id=p_tenant AND q.membership_id=p_member AND q.request_kind='VOLUNTARY_EXIT' AND q.idempotency_key=p_request;
+ IF FOUND THEN
+ IF prior.cycle_id<>p_cycle OR prior.requested_by_user_id<>s.actor OR prior.policy_reference<>tag THEN RAISE EXCEPTION 'request conflict' USING ERRCODE='23505'; END IF;
+ RETURN prior.id; END IF;
+ IF s.cycle_status NOT IN ('ABERTO','CONGELADO','EM_APURACAO') THEN RAISE EXCEPTION 'cycle status' USING ERRCODE='23514'; END IF;
+ -- Any existing round remains unresolved for V2.3: a legacy sandbox review does not settle rights.
+ IF EXISTS(SELECT 1 FROM public.member_lifecycle_requests q WHERE q.tenant_id=p_tenant AND q.cycle_id=p_cycle AND q.membership_id=p_member AND q.request_kind='VOLUNTARY_EXIT')
+ THEN RAISE EXCEPTION 'existing exit case requires review' USING ERRCODE='23505'; END IF;
+ INSERT INTO public.member_lifecycle_requests(tenant_id,cycle_id,membership_id,requested_by_user_id,request_kind,idempotency_key,policy_reference)
+ VALUES(p_tenant,p_cycle,p_member,s.actor,'VOLUNTARY_EXIT',p_request,tag) RETURNING id INTO rid;
+ RETURN rid;
+END $$;
+CREATE FUNCTION public.fr_v23_exit_position(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE s record;v jsonb;req uuid;legacy_count bigint;obligations bigint;paid bigint;loans_count bigint;pix_count bigint;
+BEGIN
+ SELECT * INTO STRICT s FROM public.fr_v23_exit_scope(p_token,p_tenant,p_cycle,p_member);
+ v:=public.fr_v23_capital_days_scenario(p_token,p_tenant,p_cycle,p_member,s.closing+1);
+ SELECT q.id INTO req FROM public.member_lifecycle_requests q WHERE q.tenant_id=p_tenant AND q.cycle_id=p_cycle AND q.membership_id=p_member AND q.request_kind='VOLUNTARY_EXIT' AND q.policy_reference='V23:'||s.policy_hash ORDER BY q.requested_at DESC,q.id DESC LIMIT 1;
+ SELECT count(*) INTO legacy_count FROM public.member_lifecycle_requests q WHERE q.tenant_id=p_tenant AND q.cycle_id=p_cycle AND q.membership_id=p_member AND q.request_kind='VOLUNTARY_EXIT' AND q.policy_reference<>'V23:'||s.policy_hash;
+ SELECT coalesce(sum(c.amount_due)*100,0)::bigint,coalesce(sum(c.amount_paid)*100,0)::bigint INTO obligations,paid FROM public.contributions c WHERE c.tenant_id=p_tenant AND c.cycle_id=p_cycle AND c.membership_id=p_member;
+ IF paid<>(v->>'current_capital_cents')::bigint OR paid>obligations THEN RAISE EXCEPTION 'capital mismatch' USING ERRCODE='23514'; END IF;
+ SELECT count(*) INTO loans_count FROM public.loans l WHERE l.tenant_id=p_tenant AND l.cycle_id=p_cycle AND l.borrower_membership_id=p_member AND l.status<>'QUITADO';
+ SELECT count(*) INTO pix_count FROM public.pix_payment_intents pi JOIN public.contributions c ON c.id=pi.contribution_id AND c.tenant_id=pi.tenant_id WHERE c.tenant_id=p_tenant AND c.cycle_id=p_cycle AND c.membership_id=p_member AND pi.status NOT IN ('EXPIRADO','REJEITADO','LIQUIDADO_CONFIRMADO');
+ RETURN jsonb_build_object('tenant_id',p_tenant,'user_id',s.actor,'role',s.role_name,'cycle_id',p_cycle,'membership_id',p_member,
+ 'policy_hash',s.policy_hash,'document_id',s.document_id,'request_id',req,'legacy_cases',legacy_count,
+ 'basis','VOLUNTARY_EXIT_DOCUMENTARY_REVIEW','status',CASE WHEN req IS NOT NULL OR legacy_count>0 THEN 'PENDING_REVIEW' ELSE 'NOT_REQUESTED' END,
+ 'capital_documented_cents',paid,'scheduled_obligation_cents',obligations,'unpaid_scheduled_cents',obligations-paid,
+ 'pending_receipt_cents',(v->>'current_pending_cents')::bigint,'contested_receipt_cents',(v->>'current_contested_cents')::bigint,
+ 'open_loan_cases',loans_count,'pending_pix_cases',pix_count,
+ 'legitimate_deduction_cents',NULL,'restitution_due_cents',NULL,'member_profit_cents',NULL,
+ 'rights_preserved',true,'membership_changed',false,'financial_effect_applied',false,'bank_reconciled',false,'payout_authorized',false,'production_authorized',false);
+END $$;
+
 -- M41380: minimal, paginated selection references, candidate CI only.
 CREATE FUNCTION public.fr_v23_form_options(p_token text,p_tenant uuid,p_cycle uuid,p_kind text,p_offset int)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
@@ -1337,5 +1399,6 @@ GRANT EXECUTE ON FUNCTION public.fr_v23_cycle(text,uuid,uuid,date,date,date,date
  public.fr_v23_contribution_position(text,uuid,uuid,uuid,date),
  public.fr_v23_expense_event(text,uuid,uuid,uuid,text,uuid,bigint,date,text,text),public.fr_v23_expense_summary(text,uuid,uuid),
  public.fr_v23_capital_days_scenario(text,uuid,uuid,uuid,date),
- public.fr_v23_closing_basis(text,uuid,uuid,date) TO frcaixinha_pg18_app;
+ public.fr_v23_closing_basis(text,uuid,uuid,date),
+ public.fr_v23_exit_request(text,uuid,uuid,uuid,uuid,text),public.fr_v23_exit_position(text,uuid,uuid,uuid) TO frcaixinha_pg18_app;
 COMMIT;

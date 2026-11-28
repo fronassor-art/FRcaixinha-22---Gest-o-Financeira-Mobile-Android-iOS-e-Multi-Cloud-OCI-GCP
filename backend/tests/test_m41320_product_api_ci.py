@@ -30,6 +30,9 @@ def test_routes_fail_closed_without_provider():
     assert client.post(prefix+"/policies/preview",json=dict(request_id=str(r),start="2026-12-10",first_due="2026-12-10",last_due="2027-11-10",closing="2027-12-20",quota_cents=100,admin_bps=1300,late_days=90,late_competences=3,mode="MANUAL",document_id=str(c))).status_code==503
     assert client.get(prefix+f"/cycles/{c}/members/{r}/contribution-position?reference_date=2027-03-11").status_code==503
     assert client.get(prefix+f"/cycles/{c}/members/{r}/capital-days-scenario?cutoff_exclusive=2027-01-12").status_code==503
+    path=prefix+f"/cycles/{c}/members/{r}/exit-request"
+    assert client.get(path).status_code==503
+    assert client.post(path,json=dict(request_id=str(r),policy_hash="a"*64,accepted=True)).status_code==503
     assert client.get(prefix+f"/cycles/{c}/closing-basis?cutoff_exclusive=2027-01-12").status_code==503
     assert client.get(prefix+f"/cycles/{c}/expenses").status_code==503
     expense=dict(request_id=str(r),action="RECORD",cents=100,occurred="2027-01-10",reference="CI-EXP",evidence_ref="CI-EVIDENCE",accepted=True)

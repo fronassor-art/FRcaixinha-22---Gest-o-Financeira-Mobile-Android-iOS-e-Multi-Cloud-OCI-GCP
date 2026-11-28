@@ -107,6 +107,11 @@ class ExpenseInput(Strict):
     evidence_ref: str=Field(min_length=3,max_length=160)
     accepted: Accepted
 
+class ExitInput(Strict):
+    request_id: UUID
+    policy_hash: str=Field(pattern=r"^[0-9a-f]{64}$")
+    accepted: Accepted
+
 class ReviewInput(Strict):
     request_id: UUID
     occurred: date
@@ -201,6 +206,17 @@ async def contribution_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,
 async def capital_days_scenario(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,cutoff_exclusive:date,request:Request,conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_capital_days_scenario($1,$2,$3,$4,$5)::text AS payload",
         bearer_token(request),tenant_id,cycle_id,membership_id,cutoff_exclusive))
+    return readback_payload(row)
+
+@router.post("/cycles/{cycle_id}/members/{membership_id}/exit-request")
+async def exit_request(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,p:ExitInput,request:Request,conn=Depends(unreleased_transaction)):
+    return await call(conn.fetchrow("SELECT public.fr_v23_exit_request($1,$2,$3,$4,$5,$6) AS request_id",
+        bearer_token(request),tenant_id,cycle_id,membership_id,p.request_id,p.policy_hash))
+
+@router.get("/cycles/{cycle_id}/members/{membership_id}/exit-request")
+async def exit_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+    row=await call(conn.fetchrow("SELECT public.fr_v23_exit_position($1,$2,$3,$4)::text AS payload",
+        bearer_token(request),tenant_id,cycle_id,membership_id))
     return readback_payload(row)
 
 @router.get("/cycles/{cycle_id}/closing-basis")

@@ -112,6 +112,18 @@ export function parseClosingBasis(v:unknown,s:Scope,cycle:string,cutoff:string,p
  return Object.freeze({cycle_start:date(x.cycle_start),cutoff_exclusive:cutoff,admin_bps:admin,member_bps:member,admitted_members:n,capital_days_cents:weight,capital_at_cutoff_cents:cutCapital,current_capital_cents:capital,current_documented_cash_cents:cash,current_documented_expense_cents:expense,pending_expense_cents:pendingExpense,reversed_expense_cents:reversed,pending_receipt_cents:pending,contested_receipt_cents:contested,reserved_cents:reserved,reserve_deficit_cents:deficit,journal_transactions:tx,journal_at_or_after_cutoff:outside,realized_revenue_cents:null,recognized_loss_cents:null,eligible_net_profit_cents:null,admin_distribution_cents:null,member_distribution_cents:null,cutoff_approved:false as const,eligibility_decided:false as const,bank_reconciled:false as const,payout_authorized:false as const,production_authorized:false as const});
 }
 export type ClosingBasis=ReturnType<typeof parseClosingBasis>;
+export function parseExitPosition(v:unknown,s:Scope,cycle:string,member:string,policyHash:string){
+ const x=exact(v,'tenant_id user_id role cycle_id membership_id policy_hash document_id request_id legacy_cases basis status capital_documented_cents scheduled_obligation_cents unpaid_scheduled_cents pending_receipt_cents contested_receipt_cents open_loan_cases pending_pix_cases legitimate_deduction_cents restitution_due_cents member_profit_cents rights_preserved membership_changed financial_effect_applied bank_reconciled payout_authorized production_authorized');
+ sameScope(x,s);
+ if(uuid(x.cycle_id)!==uuid(cycle)||uuid(x.membership_id)!==uuid(member)||hash(x.policy_hash)!==hash(policyHash)||x.basis!=='VOLUNTARY_EXIT_DOCUMENTARY_REVIEW'||x.rights_preserved!==true)fail();
+ for(const k of ['membership_changed','financial_effect_applied','bank_reconciled','payout_authorized','production_authorized'])off(x[k]);
+ for(const k of ['legitimate_deduction_cents','restitution_due_cents','member_profit_cents'])if(x[k]!==null)fail();
+ const request=x.request_id===null?null:uuid(x.request_id),legacy=num(x.legacy_cases),status=one(x.status,['NOT_REQUESTED','PENDING_REVIEW']);
+ const capital=num(x.capital_documented_cents),due=num(x.scheduled_obligation_cents),unpaid=num(x.unpaid_scheduled_cents),pending=num(x.pending_receipt_cents),contested=num(x.contested_receipt_cents);
+ if((status==='PENDING_REVIEW')!==(request!==null||legacy>0)||capital>due||unpaid!==due-capital||contested>capital)fail();
+ return Object.freeze({request_id:request,document_id:uuid(x.document_id),legacy_cases:legacy,status,capital_documented_cents:capital,scheduled_obligation_cents:due,unpaid_scheduled_cents:unpaid,pending_receipt_cents:pending,contested_receipt_cents:contested,open_loan_cases:num(x.open_loan_cases),pending_pix_cases:num(x.pending_pix_cases),legitimate_deduction_cents:null,restitution_due_cents:null,member_profit_cents:null,rights_preserved:true as const,membership_changed:false as const,financial_effect_applied:false as const,bank_reconciled:false as const,payout_authorized:false as const,production_authorized:false as const});
+}
+export type ExitPosition=ReturnType<typeof parseExitPosition>;
 export type Directory=ReturnType<typeof parseDirectory>;
 export type Workspace=ReturnType<typeof parseWorkspace>;
 export type OptionKind='DOCUMENT'|'ADMIT'|'CONFIRM'|'REVERSE'|'CONTEST'|'RELEASE';
@@ -133,7 +145,7 @@ export function parseFormOptions(v:unknown,s:Scope,kind:OptionKind,cycle:string|
  return {kind,cycle_id:cycle===null?null:uuid(cycle),scope:{userId:uuid(s.userId),tenantId:uuid(s.tenantId),role:s.role},items,has_more:p.has_more,offset};
 }
 export type FormOptions=ReturnType<typeof parseFormOptions>;
-type Read={kind:'closing-basis';cycleId:string;cutoff:string;policyHash:string}|{kind:'capital-days';cycleId:string;membershipId:string;cutoff:string;policyHash:string}|{kind:'expenses';cycleId:string}|{kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
+type Read={kind:'exit-position';cycleId:string;membershipId:string;policyHash:string}|{kind:'closing-basis';cycleId:string;cutoff:string;policyHash:string}|{kind:'capital-days';cycleId:string;membershipId:string;cutoff:string;policyHash:string}|{kind:'expenses';cycleId:string}|{kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
 export async function readV23(t:Transport,s:Scope,q:Read){
  const tenant=uuid(s.tenantId),userId=uuid(s.userId);if(s.role!=='TENANT_ADMIN'&&s.role!=='TENANT_MEMBER')fail();
  const snapshot=t.captureSession(),u=t.getUser();if(!snapshot.token||!u||!t.isCurrent(snapshot)||uuid(u.id)!==userId||!u.tenantId||uuid(u.tenantId)!==tenant||u.role!==s.role)throw Error('Sessão ou caixinha alterada.');
@@ -141,6 +153,7 @@ export async function readV23(t:Transport,s:Scope,q:Read){
  let path='/capabilities';if(q.kind==='directory')path='/cycles?offset='+num(q.offset,0,10000);if(q.kind==='workspace')path='/cycles/'+uuid(q.cycleId)+'/workspace?offset='+num(q.offset,0,10000);
  if(q.kind==='expenses'){if(s.role!=='TENANT_ADMIN')fail();path='/cycles/'+uuid(q.cycleId)+'/expenses';}
  if(q.kind==='closing-basis'){if(s.role!=='TENANT_ADMIN')fail();path='/cycles/'+uuid(q.cycleId)+'/closing-basis?cutoff_exclusive='+date(q.cutoff);}
+ if(q.kind==='exit-position')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/exit-request';
  if(q.kind==='capital-days')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/capital-days-scenario?cutoff_exclusive='+date(q.cutoff);
  if(q.kind==='position')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/contribution-position?reference_date='+date(q.reference);
  if(q.kind==='options'){
@@ -156,5 +169,5 @@ export async function readV23(t:Transport,s:Scope,q:Read){
  if(res.status===404)throw Error('Rota V2.3 ausente (HTTP 404). Verifique a versão do servidor.');
  if(!res.ok)throw Error('Consulta V2.3 recusada (HTTP '+res.status+').');
  const v:unknown=await res.json();if(!t.isCurrent(snapshot))throw Error('Sessão alterada durante consulta.');
- return q.kind==='closing-basis'?parseClosingBasis(v,s,q.cycleId,q.cutoff,q.policyHash):q.kind==='capital-days'?parseCapitalDaysScenario(v,s,q.cycleId,q.membershipId,q.cutoff,q.policyHash):q.kind==='expenses'?parseExpenseSummary(v,s,q.cycleId):q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
+ return q.kind==='exit-position'?parseExitPosition(v,s,q.cycleId,q.membershipId,q.policyHash):q.kind==='closing-basis'?parseClosingBasis(v,s,q.cycleId,q.cutoff,q.policyHash):q.kind==='capital-days'?parseCapitalDaysScenario(v,s,q.cycleId,q.membershipId,q.cutoff,q.policyHash):q.kind==='expenses'?parseExpenseSummary(v,s,q.cycleId):q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
 }

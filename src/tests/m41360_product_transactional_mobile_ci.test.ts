@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,parseExpenseSummary,parseCapitalDaysScenario,parseClosingBasis,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
+import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,parseExpenseSummary,parseCapitalDaysScenario,parseClosingBasis,parseExitPosition,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
 import type {AuthenticatedUser} from '../services/authService';
 const id=(n:number)=>'aaaaaaaa-aaaa-4aaa-8aaa-'+String(n).padStart(12,'0');
 const s:Scope={tenantId:id(1),userId:id(2),role:'TENANT_ADMIN'},cycle=id(3),member=id(4);
@@ -87,3 +87,13 @@ assert.deepEqual(await readV23(transport,s,{kind:'closing-basis',cycleId:cycle,c
 user={...user,role:ms.role};
 await assert.rejects(readV23(transport,ms,{kind:'closing-basis',cycleId:cycle,cutoff:closing.cutoff_exclusive,policyHash:policy.policy_hash}));assert.equal(closingReads,1);
 console.log('M41830_CLOSING_BASIS_NO_FAKE_PROFIT_OR_DISTRIBUTION=PASS');
+
+const exitView={tenant_id:s.tenantId,user_id:s.userId,role:s.role,cycle_id:cycle,membership_id:member,policy_hash:policy.policy_hash,document_id:policy.document_id,request_id:id(7),legacy_cases:0,basis:'VOLUNTARY_EXIT_DOCUMENTARY_REVIEW',status:'PENDING_REVIEW',capital_documented_cents:1000,scheduled_obligation_cents:6000,unpaid_scheduled_cents:5000,pending_receipt_cents:0,contested_receipt_cents:0,open_loan_cases:1,pending_pix_cases:0,legitimate_deduction_cents:null,restitution_due_cents:null,member_profit_cents:null,rights_preserved:true,membership_changed:false,financial_effect_applied:false,bank_reconciled:false,payout_authorized:false,production_authorized:false};
+const parseExit=(v:unknown)=>parseExitPosition(v,s,cycle,member,policy.policy_hash);
+assert.equal(parseExit(exitView).request_id,id(7));
+assert.equal(parseExit({...exitView,request_id:null,legacy_cases:1}).status,'PENDING_REVIEW');
+for(const patch of [{tenant_id:id(9)},{membership_id:id(9)},{cycle_id:id(9)},{policy_hash:'f'.repeat(64)},{request_id:null},{status:'NOT_REQUESTED'},{unpaid_scheduled_cents:4999},{legitimate_deduction_cents:0},{restitution_due_cents:0},{member_profit_cents:0},{rights_preserved:false},{membership_changed:true},{financial_effect_applied:true},{bank_reconciled:true},{payout_authorized:true},{production_authorized:true}])assert.throws(()=>parseExit({...exitView,...patch}));
+user={...user,role:s.role};
+transport.send=async(url,options)=>{assert.equal(options.method,'GET');assert.equal(options.cache,'no-store');assert.equal(url,'https://api.frfinance.com.br/api/v1/tenants/'+s.tenantId+'/v23/cycles/'+cycle+'/members/'+member+'/exit-request');return Response.json(exitView);};
+assert.deepEqual(await readV23(transport,s,{kind:'exit-position',cycleId:cycle,membershipId:member,policyHash:policy.policy_hash}),parseExit(exitView));
+console.log('M41840_EXIT_POSITION_NO_DEDUCTION_OR_PAYOUT=PASS');

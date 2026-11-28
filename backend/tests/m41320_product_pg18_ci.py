@@ -541,6 +541,39 @@ async def main():
             await get(opts(c2,"CONTEST"),hb,403)
             await get(opts(c2,"CONTEST"),ho,403)
             await rejected(pix(obligation2))
+            # M41840: existing lifecycle queue, no membership or ledger change.
+            xp=f"/cycles/{c2}/members/{ma}/exit-request"
+            initial_exit=await get(xp,ha)
+            assert initial_exit["status"]=="NOT_REQUESTED" and initial_exit["capital_documented_cents"]==1000
+            assert initial_exit["restitution_due_cents"] is None and initial_exit["legitimate_deduction_cents"] is None
+            await get(xp,hb,403)
+            await get(xp,ho,403)
+            exit_payload=dict(request_id=str(uuid4()),policy_hash=initial_exit["policy_hash"],accepted=True)
+            await post(xp,exit_payload,h,403)
+            await post(xp,exit_payload,hb,403)
+            await post(xp,{**exit_payload,"policy_hash":"0"*64},ha,422)
+            tx_before_exit=await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",t)
+            await owner.execute("UPDATE public.saas_license_entitlements SET status='SUSPENDED' WHERE id=$1",ent)
+            exits=await asyncio.gather(*[client.post(prefix+xp,json=exit_payload,headers=ha) for _ in range(2)])
+            assert all(x.status_code==200 for x in exits)
+            assert exits[0].json()==exits[1].json()
+            request_id=exits[0].json()["request_id"]
+            await post(xp,{**exit_payload,"request_id":str(uuid4())},ha,409)
+            assert await owner.fetchval("SELECT count(*) FROM public.member_lifecycle_requests WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3 AND request_kind='VOLUNTARY_EXIT'",t,UUID(c2),ma)==1
+            result=await get(xp,ha)
+            assert result["request_id"]==request_id and result["status"]=="PENDING_REVIEW" and result["rights_preserved"] is True
+            assert result["capital_documented_cents"]==1000 and result["unpaid_scheduled_cents"]==result["scheduled_obligation_cents"]-1000
+            assert (await get(xp))["request_id"]==request_id
+            assert (await get(f"/cycles/{c}/members/{ma}/exit-request",ha))["status"]=="NOT_REQUESTED"
+            assert await owner.fetchval("SELECT status FROM public.memberships WHERE id=$1",ma)=="ATIVA"
+            assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",t)==tx_before_exit
+            assert result["member_profit_cents"] is None and result["restitution_due_cents"] is None and not result["financial_effect_applied"]
+            view=dict(op="EXIT_VIEW",raw=result,scope={"userId":str(member_a),"tenantId":str(t),"role":"TENANT_MEMBER"},cycle=c2,member=str(ma),policyHash=result["policy_hash"])
+            proc=await asyncio.to_thread(subprocess.run,[str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],input=json.dumps(view),text=True,capture_output=True,cwd=root,timeout=30)
+            assert proc.returncode==0,"M41840_MOBILE_EXIT_REJECTED"
+            assert json.loads(proc.stdout)["request_id"]==request_id
+            await owner.execute("UPDATE public.saas_license_entitlements SET status='ACTIVE' WHERE id=$1",ent)
+            print("M41840_EXISTING_EXIT_QUEUE_OWN_SCOPE_RACE_NO_FINANCIAL_EFFECT=PASS")
             # Race on another contribution: only one channel can claim it.
             ob3=await owner.fetchval("SELECT id FROM public.contributions WHERE cycle_id=$1 AND membership_id=$2 AND id<>$3 ORDER BY due_date LIMIT 1",UUID(c2),ma,obligation2)
             async def pix_attempt():
