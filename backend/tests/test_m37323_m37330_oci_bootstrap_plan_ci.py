@@ -95,7 +95,7 @@ def test_unsafe_bind_or_activation_remains_blocked(tmp_path,filename,old,new):
     (TEMPLATES[0],"ProtectSystem=strict"),
     (TEMPLATES[0],"ProtectHome=true"),
     (TEMPLATES[1],"Strict-Transport-Security"),
-    (TEMPLATES[1],"handle /api/*"),
+    (TEMPLATES[1],"handle @public_api"),
     (TEMPLATES[1],"respond 404"),
     (TEMPLATES[2],"ENVIRONMENT=homologation"),
 ])
@@ -170,3 +170,58 @@ def test_source_is_offline_no_mutating_external_calls():
                       "create_vault(","create_instance(","psycopg.connect(",
                       "asyncpg.connect("):
         assert operation not in combined
+
+
+# M42000 regression: all old required tokens may remain present while later
+# directives or comments change the effective configuration.
+@pytest.mark.parametrize("filename,suffix",[
+    (TEMPLATES[0],"\n[Service]\nUser=root\n"),
+    (TEMPLATES[0],"\n[Service]\nNoNewPrivileges=false\n"),
+    (TEMPLATES[0],"\n[Service]\nExecStartPre=/usr/bin/true\n"),
+    (TEMPLATES[0],"\n[Service]\nEnvironmentFile=/tmp/other.env\n"),
+    (TEMPLATES[0],"\n[Service]\nExecStart=\nExecStart=/usr/bin/true\n"),
+    (TEMPLATES[1],"\n:8080 { respond 200 }\n"),
+    (TEMPLATES[1],"\nimport extra.caddy\n"),
+    (TEMPLATES[2],"\n# unreviewed comment\n"),
+])
+def test_m42000_unreviewed_bytes_blocked(tmp_path,filename,suffix):
+    copied=fixture_repo(tmp_path)
+    path=copied/ROOT_RELATIVE/filename
+    path.write_text(path.read_text()+suffix)
+    with pytest.raises(BootstrapPlanBlocked,match="TEMPLATE_UNREVIEWED_BYTES"):
+        inspect_plan_only(copied)
+
+
+def test_m42000_commented_required_directive_is_not_accepted(tmp_path):
+    copied=fixture_repo(tmp_path)
+    rewrite(copied,TEMPLATES[0],"NoNewPrivileges=true","# NoNewPrivileges=true")
+    with pytest.raises(BootstrapPlanBlocked,match="TEMPLATE_UNREVIEWED_BYTES"):
+        inspect_plan_only(copied)
+
+
+def test_m42000_proxy_only_business_api_and_exact_health():
+    text=(ROOT/ROOT_RELATIVE/TEMPLATES[1]).read_text()
+    assert "@public_api path /api/health /api/v1/*" in text
+    assert "handle /api/*" not in text
+    assert "/api/health/*" not in text
+    assert "handle @public_api" in text
+    assert "respond 404" in text
+
+
+def test_m42000_proxy_broadening_rejected(tmp_path):
+    copied=fixture_repo(tmp_path)
+    rewrite(copied,TEMPLATES[1],"@public_api path /api/health /api/v1/*",
+            "@public_api path /api/*")
+    with pytest.raises(BootstrapPlanBlocked):
+        inspect_plan_only(copied)
+
+
+@pytest.mark.parametrize("part",["infra","infra/oci",ROOT_RELATIVE])
+def test_m42000_parent_directory_symlink_rejected(tmp_path,part):
+    copied=fixture_repo(tmp_path)
+    folder=copied/part
+    moved=tmp_path/"moved"
+    folder.rename(moved)
+    folder.symlink_to(moved,target_is_directory=True)
+    with pytest.raises(BootstrapPlanBlocked,match="DIRECTORY_SYMLINK"):
+        inspect_plan_only(copied)

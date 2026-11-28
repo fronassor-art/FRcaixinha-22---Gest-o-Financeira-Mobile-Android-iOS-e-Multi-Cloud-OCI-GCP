@@ -12,7 +12,10 @@
         Referrer-Policy "no-referrer"
     }
 
-    handle /api/* {
+    # Public shape only; staging exposure still needs separate approval.
+    # Runtime, feature and readiness diagnostics stay on loopback.
+    @public_api path /api/health /api/v1/*
+    handle @public_api {
         reverse_proxy 127.0.0.1:8000
     }
 

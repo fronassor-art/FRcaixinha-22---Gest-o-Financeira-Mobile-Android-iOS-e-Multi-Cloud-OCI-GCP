@@ -16,6 +16,13 @@ TEMPLATES=(
     "Caddyfile.template",
     "staging-runtime.env.example",
 )
+# M42000: pin complete reviewed UTF-8 bytes, not only required substrings.
+# Any template change, including comments, needs an explicit pin review.
+_REVIEWED_TEMPLATE_SHA256={
+    TEMPLATES[0]: "6de120b26137c1d7facf24921378982fddf330ef00885a924c75d4ddd2c55e9b",
+    TEMPLATES[1]: "3d75e9b5921fdcd5a73d755388f93afe027788a756c887d64ca6d6a7a2fe5104",
+    TEMPLATES[2]: "59e23eadb7f71182e01475147cd38fc738ba67ee58ef7b82759f4e73e3bbb1d6",
+}
 _CRITICAL_BLOCKERS=(
     "OCI_STAGING_RUNNING_VM_ABSENT",
     "OCI_STAGING_ACTIVE_VAULT_ABSENT",
@@ -46,7 +53,8 @@ REQUIRED={
     ),
     TEMPLATES[1]:(
         "{$FR_FINANCE_API_FQDN}",
-        "handle /api/*",
+        "@public_api path /api/health /api/v1/*",
+        "handle @public_api",
         "reverse_proxy 127.0.0.1:8000",
         "respond 404",
         "Strict-Transport-Security",
@@ -105,6 +113,10 @@ class BootstrapPlan:
 
 
 def _read_template(root: Path, filename: str) -> str:
+    # A symlink at an intermediate directory bypasses a file-only check.
+    for directory in (root, root/"infra", root/"infra/oci", root/ROOT_RELATIVE):
+        if directory.is_symlink():
+            raise BootstrapPlanBlocked("BOOTSTRAP_TEMPLATE_DIRECTORY_SYMLINK")
     location=root/ROOT_RELATIVE/filename
     if location.is_symlink() or not location.is_file():
         raise BootstrapPlanBlocked("BOOTSTRAP_TEMPLATE_MISSING_OR_SYMLINK")
@@ -132,7 +144,7 @@ def inspect_plan_only(root: Path) -> BootstrapPlan:
         if name==TEMPLATES[1]:
             if body.count("{$FR_FINANCE_API_FQDN}")!=1:
                 raise BootstrapPlanBlocked("BOOTSTRAP_HOST_PLACEHOLDER_INVALID")
-            if body.count("reverse_proxy")!=1 or body.count("handle /api/*")!=1:
+            if body.count("reverse_proxy")!=1 or body.count("handle @public_api")!=1:
                 raise BootstrapPlanBlocked("BOOTSTRAP_PROXY_SCOPE_INVALID")
         if name==TEMPLATES[2]:
             lines=[ln.strip() for ln in body.splitlines()
@@ -142,6 +154,10 @@ def inspect_plan_only(root: Path) -> BootstrapPlan:
                     or len(set(keys))!=len(keys)
                     or any(ln not in REQUIRED[name] for ln in lines)):
                 raise BootstrapPlanBlocked("BOOTSTRAP_RUNTIME_FLAGS_NOT_DISABLED")
+        # Retain diagnostic reason codes above, then enforce the exact review.
+        # Does not attest installed configuration, drop-ins or process identity.
+        if hashlib.sha256(body.encode("utf-8")).hexdigest()!=_REVIEWED_TEMPLATE_SHA256[name]:
+            raise BootstrapPlanBlocked("BOOTSTRAP_TEMPLATE_UNREVIEWED_BYTES")
         dig.update(name.encode("utf-8")+b"\x00"+body.encode("utf-8")+b"\x00")
     return BootstrapPlan(
         checked_templates=len(TEMPLATES),
