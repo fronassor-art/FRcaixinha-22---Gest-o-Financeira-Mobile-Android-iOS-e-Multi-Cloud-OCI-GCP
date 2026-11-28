@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,parseExpenseSummary,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
+import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,parseExpenseSummary,parseCapitalDaysScenario,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
 import type {AuthenticatedUser} from '../services/authService';
 const id=(n:number)=>'aaaaaaaa-aaaa-4aaa-8aaa-'+String(n).padStart(12,'0');
 const s:Scope={tenantId:id(1),userId:id(2),role:'TENANT_ADMIN'},cycle=id(3),member=id(4);
@@ -66,3 +66,12 @@ assert.equal((await readV23(transport,s,{kind:'expenses',cycleId:cycle}) as Retu
 user={...user,role:ms.role};
 await assert.rejects(readV23(transport,ms,{kind:'expenses',cycleId:cycle}));assert.equal(expenseReads,1);
 console.log('M41810_EXPENSE_READBACK_SCOPE_DEFICIT_NO_PAYOUT=PASS');
+
+const capScenario={tenant_id:s.tenantId,user_id:s.userId,role:s.role,cycle_id:cycle,membership_id:member,policy_hash:policy.policy_hash,cycle_start:dates.start_date,joined:'2027-01-10',cutoff_exclusive:'2027-01-12',basis:'DOCUMENTED_CAPITAL_SCENARIO_CURRENT_EVIDENCE',capital_at_cutoff_cents:6000,current_capital_cents:6000,capital_days_cents:'12000',current_contested_cents:0,current_pending_cents:0,cutoff_approved:false,eligibility_decided:false,bank_reconciled:false,payout_authorized:false,production_authorized:false};
+const parseCapital=(v:unknown)=>parseCapitalDaysScenario(v,s,cycle,member,capScenario.cutoff_exclusive,policy.policy_hash);
+assert.equal(parseCapital(capScenario).capital_days_cents,'12000');
+for(const patch of [{tenant_id:id(9)},{cycle_id:id(9)},{membership_id:id(9)},{policy_hash:'d'.repeat(64)},{cutoff_exclusive:'2027-01-13'},{capital_days_cents:12000},{capital_days_cents:'-1'},{capital_days_cents:'5999'},{current_contested_cents:6001},{cutoff_approved:true},{eligibility_decided:true},{payout_authorized:true},{bank_reconciled:true},{production_authorized:true}])assert.throws(()=>parseCapital({...capScenario,...patch}));
+user={...user,role:s.role};
+transport.send=async(url,options)=>{assert.equal(options.method,'GET');assert.equal(options.cache,'no-store');assert.equal(url,'https://api.frfinance.com.br/api/v1/tenants/'+s.tenantId+'/v23/cycles/'+cycle+'/members/'+member+'/capital-days-scenario?cutoff_exclusive=2027-01-12');return Response.json(capScenario);};
+assert.deepEqual(await readV23(transport,s,{kind:'capital-days',cycleId:cycle,membershipId:member,cutoff:capScenario.cutoff_exclusive,policyHash:policy.policy_hash}),parseCapital(capScenario));
+console.log('M41820_CAPITAL_DAYS_DOCUMENTARY_SCENARIO_SCOPE_NO_ELIGIBILITY=PASS');

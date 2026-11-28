@@ -197,6 +197,12 @@ async def contribution_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,
         bearer_token(request),tenant_id,cycle_id,membership_id,reference_date))
     return readback_payload(row)
 
+@router.get("/cycles/{cycle_id}/members/{membership_id}/capital-days-scenario")
+async def capital_days_scenario(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,cutoff_exclusive:date,request:Request,conn=Depends(unreleased_transaction)):
+    row=await call(conn.fetchrow("SELECT public.fr_v23_capital_days_scenario($1,$2,$3,$4,$5)::text AS payload",
+        bearer_token(request),tenant_id,cycle_id,membership_id,cutoff_exclusive))
+    return readback_payload(row)
+
 @router.post("/cycles/{cycle_id}/expenses")
 async def expense_event(tenant_id:UUID,cycle_id:UUID,p:ExpenseInput,request:Request,conn=Depends(unreleased_transaction)):
     return await call(conn.fetchrow("SELECT public.fr_v23_expense_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS event_id",

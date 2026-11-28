@@ -1049,6 +1049,73 @@ BEGIN
  'eligibility_decided',false,'bank_reconciled',false,'production_authorized',false);
 END $$;
 
+-- M41820: documented capital-day scenario, never contractual eligibility.
+-- Effective civil dates follow the canonical journal, using evidence known NOW.
+CREATE FUNCTION public.fr_v23_capital_days_scenario(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_cutoff date)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE a uuid;r text;pol record;joined_date date;capital bigint;weight numeric;current_capital bigint;contested bigint;pending bigint;min_balance numeric;
+BEGIN
+ a:=public.fr_v23_actor(p_token,p_tenant,false);
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
+ SELECT s.active_role INTO r FROM public.sessions s WHERE s.token_hash=encode(public.digest(p_token,'sha256'),'hex');
+ SELECT p.policy_hash,c.start_date,c.settlement_date INTO pol FROM public.fr_v23_policy p
+ JOIN public.cycles c ON c.id=p.cycle_id AND c.tenant_id=p.tenant_id
+ WHERE p.tenant_id=p_tenant AND p.cycle_id=p_cycle;
+ IF NOT FOUND THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
+ SELECT ad.joined INTO joined_date FROM public.fr_v23_admission ad JOIN public.memberships m ON m.id=ad.membership_id
+ WHERE ad.cycle_id=p_cycle AND m.id=p_member AND m.tenant_id=p_tenant AND m.role='TENANT_MEMBER'
+ AND (r='TENANT_ADMIN' OR (r='TENANT_MEMBER' AND m.user_id=a AND m.status='ATIVA'));
+ IF NOT FOUND THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
+ IF p_cutoff IS NULL OR p_cutoff<=pol.start_date OR p_cutoff>pol.settlement_date+1
+ THEN RAISE EXCEPTION 'explicit scenario cutoff' USING ERRCODE='22023'; END IF;
+ -- Verify each monetary event against its two scoped journal entries and effective date.
+ IF EXISTS(
+ SELECT 1 FROM public.fr_v23_receipts re JOIN public.contributions co ON co.id=re.contribution_id
+ JOIN public.fr_v23_events ev ON ev.receipt_id=re.id AND ev.tenant_id=re.tenant_id
+ LEFT JOIN public.ledger_transactions tx ON tx.id=ev.ledger_id AND tx.tenant_id=p_tenant AND tx.cycle_id=p_cycle
+ WHERE re.tenant_id=p_tenant AND re.cycle_id=p_cycle AND co.membership_id=p_member AND ev.action IN ('CONFIRM','REVERSE')
+ AND (tx.id IS NULL OR tx.reference_id IS DISTINCT FROM ('V23:'||re.id||':'||ev.action)
+ OR re.occurred<joined_date OR ev.occurred<re.occurred
+ OR (tx.transaction_date AT TIME ZONE 'America/Belem')::date IS DISTINCT FROM
+ CASE WHEN ev.action='CONFIRM' THEN re.occurred ELSE ev.occurred END
+ OR (SELECT count(*) FROM public.ledger_entries le WHERE le.transaction_id=tx.id)<>2
+ OR (SELECT count(DISTINCT la.cycle_account_kind) FROM public.ledger_entries le JOIN public.ledger_accounts la ON la.id=le.account_id
+ WHERE le.transaction_id=tx.id AND le.tenant_id=p_tenant AND la.tenant_id=p_tenant AND la.cycle_id=p_cycle
+ AND le.amount_cents=re.cents AND
+ ((la.cycle_account_kind='MEMBER_CAPITAL' AND la.account_type='EQUITY' AND le.entry_type=CASE WHEN ev.action='CONFIRM' THEN 'CR' ELSE 'DR' END)
+ OR (la.cycle_account_kind='MANUAL_DOCUMENTED' AND la.account_type='ASSET' AND le.entry_type=CASE WHEN ev.action='CONFIRM' THEN 'DR' ELSE 'CR' END)))<>2))
+ THEN RAISE EXCEPTION 'capital journal mismatch' USING ERRCODE='23514'; END IF;
+ -- Unsupported historical or provider-paid balances cannot silently become manual capital.
+ IF EXISTS(SELECT 1 FROM public.contributions co WHERE co.tenant_id=p_tenant AND co.cycle_id=p_cycle AND co.membership_id=p_member
+ AND co.amount_paid*100 IS DISTINCT FROM (SELECT coalesce(sum(CASE ev.action WHEN 'CONFIRM' THEN re.cents ELSE -re.cents END),0)
+ FROM public.fr_v23_receipts re JOIN public.fr_v23_events ev ON ev.receipt_id=re.id AND ev.tenant_id=re.tenant_id
+ WHERE re.contribution_id=co.id AND re.tenant_id=p_tenant AND re.cycle_id=p_cycle AND ev.action IN ('CONFIRM','REVERSE')))
+ THEN RAISE EXCEPTION 'unexplained contribution balance' USING ERRCODE='23514'; END IF;
+ WITH deltas AS (
+ SELECT CASE WHEN ev.action='CONFIRM' THEN re.occurred ELSE ev.occurred END AS day,
+ CASE WHEN ev.action='CONFIRM' THEN re.cents ELSE -re.cents END AS delta
+ FROM public.fr_v23_receipts re JOIN public.contributions co ON co.id=re.contribution_id
+ JOIN public.fr_v23_events ev ON ev.receipt_id=re.id AND ev.tenant_id=re.tenant_id
+ WHERE re.tenant_id=p_tenant AND re.cycle_id=p_cycle AND co.membership_id=p_member AND ev.action IN ('CONFIRM','REVERSE')
+ ), daily AS (SELECT day,sum(delta) AS delta FROM deltas GROUP BY day),
+ balances AS (SELECT day,delta,sum(delta) OVER(ORDER BY day) AS balance FROM daily)
+ SELECT coalesce(sum(delta) FILTER(WHERE day<p_cutoff),0)::bigint,
+ coalesce(sum(delta*(p_cutoff-day)) FILTER(WHERE day<p_cutoff),0),
+ coalesce(sum(delta),0)::bigint,coalesce(min(balance),0)
+ INTO capital,weight,current_capital,min_balance FROM balances;
+ IF min_balance<0 OR capital<0 OR weight<0 THEN RAISE EXCEPTION 'negative capital' USING ERRCODE='23514'; END IF;
+ SELECT coalesce(sum(re.cents) FILTER(WHERE public.fr_v23_state(re.id)='CONTESTED'),0),
+ coalesce(sum(re.cents) FILTER(WHERE public.fr_v23_state(re.id)='PENDING'),0) INTO contested,pending
+ FROM public.fr_v23_receipts re JOIN public.contributions co ON co.id=re.contribution_id
+ WHERE re.tenant_id=p_tenant AND re.cycle_id=p_cycle AND co.membership_id=p_member;
+ RETURN jsonb_build_object('tenant_id',p_tenant,'user_id',a,'role',r,'cycle_id',p_cycle,'membership_id',p_member,
+ 'policy_hash',pol.policy_hash,'cycle_start',pol.start_date,'joined',joined_date,'cutoff_exclusive',p_cutoff,
+ 'basis','DOCUMENTED_CAPITAL_SCENARIO_CURRENT_EVIDENCE','capital_at_cutoff_cents',capital,
+ 'current_capital_cents',current_capital,'capital_days_cents',weight::text,
+ 'current_contested_cents',contested,'current_pending_cents',pending,
+ 'cutoff_approved',false,'eligibility_decided',false,'bank_reconciled',false,'payout_authorized',false,'production_authorized',false);
+END $$;
+
 -- M41380: minimal, paginated selection references, candidate CI only.
 CREATE FUNCTION public.fr_v23_form_options(p_token text,p_tenant uuid,p_cycle uuid,p_kind text,p_offset int)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
@@ -1190,5 +1257,6 @@ GRANT EXECUTE ON FUNCTION public.fr_v23_cycle(text,uuid,uuid,date,date,date,date
  public.fr_v23_cycle_directory(text,uuid,int),public.fr_v23_workspace(text,uuid,uuid,int),public.fr_v23_form_options(text,uuid,uuid,text,int),
  public.fr_v23_invite(text,uuid,uuid,uuid,date,int,timestamptz),public.fr_v23_revoke_invite(text,uuid,uuid,uuid),
  public.fr_v23_contribution_position(text,uuid,uuid,uuid,date),
- public.fr_v23_expense_event(text,uuid,uuid,uuid,text,uuid,bigint,date,text,text),public.fr_v23_expense_summary(text,uuid,uuid) TO frcaixinha_pg18_app;
+ public.fr_v23_expense_event(text,uuid,uuid,uuid,text,uuid,bigint,date,text,text),public.fr_v23_expense_summary(text,uuid,uuid),
+ public.fr_v23_capital_days_scenario(text,uuid,uuid,uuid,date) TO frcaixinha_pg18_app;
 COMMIT;

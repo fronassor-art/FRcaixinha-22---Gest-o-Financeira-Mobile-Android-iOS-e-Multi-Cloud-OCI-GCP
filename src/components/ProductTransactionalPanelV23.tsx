@@ -2,7 +2,7 @@ import {OnboardingGateV23} from './OnboardingGateV23';
 import React,{useEffect,useRef,useState} from 'react';
 import {authService} from '../services/authService';
 import {productTransactionalApiV23 as api} from '../services/productTransactionalApiV23';
-import type {Scope,Directory,Workspace,ContributionPosition,ExpenseSummary} from '../services/productTransactionalBoundaryV23';
+import type {Scope,Directory,Workspace,ContributionPosition,ExpenseSummary,CapitalDaysScenario} from '../services/productTransactionalBoundaryV23';
 import {formatBRL} from '../services/financialEngine';
 import {ProductTransactionalFormsV23} from './ProductTransactionalFormsV23';
 const money=(n:number)=>formatBRL(n/100);
@@ -15,13 +15,14 @@ export function ProductTransactionalPanelV23(scope:Scope){
  const [busy,setBusy]=useState(false),[message,setMessage]=useState(''),[cap,setCap]=useState(false);
  const [position,setPosition]=useState<ContributionPosition|null>(null),[positionMember,setPositionMember]=useState(''),[reference,setReference]=useState('');
  const [expenses,setExpenses]=useState<ExpenseSummary|null>(null);
+ const [capital,setCapital]=useState<CapitalDaysScenario|null>(null),[cutoff,setCutoff]=useState('');
  const seq=useRef(0),mounted=useRef(true);
- useEffect(()=>{mounted.current=true;const clear=()=>{seq.current++;setDirectory(null);setWorkspace(null);setExpenses(null);setPosition(null);setPositionMember('');setReference('');setCycle('');setCap(false);setBusy(false);setMessage('Sessão alterada. Consulte novamente.');};
+ useEffect(()=>{mounted.current=true;const clear=()=>{seq.current++;setDirectory(null);setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setPosition(null);setPositionMember('');setReference('');setCycle('');setCap(false);setBusy(false);setMessage('Sessão alterada. Consulte novamente.');};
  const unsubscribe=authService.subscribe(clear);return()=>{mounted.current=false;seq.current++;unsubscribe();};},[userId,tenantId,role]);
  async function load(kind:'directory'|'workspace',page:number,id=''){
   const n=++seq.current,snapshot=authService.captureSession();
   const current=()=>mounted.current&&seq.current===n&&authService.isSessionSnapshotCurrent(snapshot);
-  setBusy(true);setMessage('');setWorkspace(null);setExpenses(null);setPosition(null);setPositionMember('');setReference('');
+  setBusy(true);setMessage('');setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setPosition(null);setPositionMember('');setReference('');
   if(kind==='directory'){setDirectory(null);setCycle('');setCap(false);}
   try{
    if(kind==='directory'){await api.capabilities(scope);if(!current())return;setCap(true);
@@ -51,7 +52,17 @@ export function ProductTransactionalPanelV23(scope:Scope){
   catch(e){if(current())setMessage(e instanceof Error?e.message:'Consulta de despesas indisponível.');}
   finally{if(current())setBusy(false);}
  }
- const choose=(id:string)=>{setCycle(id);setWorkspace(null);setExpenses(null);setOffset(0);if(id)void load('workspace',0,id);};
+ async function loadCapital(){
+  if(!workspace||!positionMember||!cutoff||!workspace.items.some(x=>x.membership_id===positionMember))return;
+  const n=++seq.current,snapshot=authService.captureSession();
+  const current=()=>mounted.current&&seq.current===n&&authService.isSessionSnapshotCurrent(snapshot);
+  setBusy(true);setMessage('');setCapital(null);
+  try{const value=await api.capitalDays(scope,cycle,positionMember,cutoff,workspace.policy.policy_hash);
+   if(current()){if(value.cycle_start!==workspace.policy.start_date)throw Error('Política alterada. Atualize o ciclo.');setCapital(value);}}
+  catch(e){if(current())setMessage(e instanceof Error?e.message:'Consulta de Capital-Dias indisponível.');}
+  finally{if(current())setBusy(false);}
+ }
+ const choose=(id:string)=>{setCycle(id);setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setOffset(0);if(id)void load('workspace',0,id);};
  return <section className="rounded-xl border border-emerald-200 bg-white p-4 space-y-3" aria-label="Gestão transacional V2.3">
   <h3 className="font-bold text-emerald-950">Ciclos V2.3 — servidor</h3>
   <p className="text-sm">Consulta autenticada, separada da demonstração. Abertura, aceites, adesões, recebimentos e reservas ainda não autorizados para gravação neste ambiente.</p>
@@ -75,10 +86,17 @@ export function ProductTransactionalPanelV23(scope:Scope){
    {workspace.summary&&workspace.items.length>0&&<div className="rounded-lg border border-slate-200 p-3 space-y-2 text-sm">
     <h4 className="font-semibold">Pendências de contribuições — cenário</h4>
     <p>Saldos documentados atuais comparados com a data escolhida. Não é extrato histórico, decisão de inadimplência, penalidade ou rateio.</p>
-    <label className="block">Vínculo nesta página<select className={field} disabled={busy} value={positionMember} onChange={e=>{setPositionMember(e.target.value);setPosition(null);}}><option value="">Selecione</option>{[...new Set(workspace.items.map(x=>x.membership_id))].map(id=><option key={id} value={id}>{role==='TENANT_MEMBER'?'Meu vínculo':id}</option>)}</select></label>
+    <label className="block">Vínculo nesta página<select className={field} disabled={busy} value={positionMember} onChange={e=>{setPositionMember(e.target.value);setPosition(null);setCapital(null);}}><option value="">Selecione</option>{[...new Set(workspace.items.map(x=>x.membership_id))].map(id=><option key={id} value={id}>{role==='TENANT_MEMBER'?'Meu vínculo':id}</option>)}</select></label>
     <label className="block">Data do cenário<input type="date" className={field} disabled={busy} min={workspace.policy.start_date} max={workspace.policy.closing} value={reference} onChange={e=>{setReference(e.target.value);setPosition(null);}}/></label>
     <button type="button" className={btn} disabled={busy||!positionMember||!reference} onClick={()=>void loadPosition()}>Consultar pendências</button>
     {position&&<div role="status" className="space-y-1"><p>Vencido não quitado: {money(position.overdue_cents)} · pendente de conferência: {money(position.pending_overdue_cents)}.</p><p>Maior atraso: {position.overdue_days} dias · competências não quitadas: {position.unpaid_competences} · maior sequência: {position.consecutive_competences}.</p><p>Limite de dias ({position.late_days}): {position.days_threshold_reached?'atingido':'não atingido'} · limite de competências ({position.late_competences}): {position.competences_threshold_reached?'atingido':'não atingido'}.</p><p className="font-medium">Nenhuma decisão de elegibilidade ou pagamento autorizada.</p></div>}
+   </div>}
+   {workspace.summary&&workspace.items.length>0&&<div className="rounded-lg border border-slate-200 p-3 space-y-2 text-sm">
+    <h4 className="font-semibold">Capital-Dias documentado — cenário</h4>
+    <p>Selecione o vínculo no painel anterior. Data de corte exclusiva, informada para esta consulta, sem aprovação contratual. Evidências atuais, inclusive valores contestados; não é peso elegível nem extrato histórico certificado.</p>
+    <label className="block">Corte exclusivo do cenário<input type="date" className={field} disabled={busy} value={cutoff} onChange={e=>{setCutoff(e.target.value);setCapital(null);}}/></label>
+    <button type="button" className={btn} disabled={busy||!positionMember||!cutoff} onClick={()=>void loadCapital()}>Consultar Capital-Dias</button>
+    {capital&&<div role="status" className="space-y-1"><p>Capital no corte: {money(capital.capital_at_cutoff_cents)} · capital documentado atual: {money(capital.current_capital_cents)}</p><p className="break-all">Peso documental: {capital.capital_days_cents} centavos × dias</p><p>Contestado atualmente: {money(capital.current_contested_cents)} · pendente: {money(capital.current_pending_cents)}</p><p className="font-medium">Sem rateio, elegibilidade, conciliação ou pagamento autorizado.</p></div>}
    </div>}
    {workspace.reserves&&<div className="rounded-lg bg-slate-50 p-3 text-sm space-y-1"><h4 className="font-semibold">Reservas gerenciais</h4><p>Documentado {money(workspace.reserves.documented_cents)} · contestado {money(workspace.reserves.contested_cents)} · reservado {money(workspace.reserves.reserved_cents)}.</p><p>Não reservado {money(workspace.reserves.unreserved_documented_cents)} · déficit {money(workspace.reserves.reserve_deficit_cents)}.</p><p className="font-semibold">Disponibilidade bancária autorizada: R$ 0,00. Sem conciliação.</p></div>}
    {role==='TENANT_ADMIN'&&<div className="rounded-lg border border-slate-200 p-3 space-y-2 text-sm">

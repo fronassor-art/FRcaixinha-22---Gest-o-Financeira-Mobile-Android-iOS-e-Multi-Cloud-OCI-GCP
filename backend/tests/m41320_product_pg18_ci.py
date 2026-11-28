@@ -200,6 +200,18 @@ async def main():
             assert march["days_threshold_reached"] is False and march["competences_threshold_reached"] is True
             assert march["overdue_cents"]==30000 and march["eligibility_decided"] is False
             assert (await position("2027-03-26"))["days_threshold_reached"] is True
+            async def capital_days(cutoff,headers=h,member=ma,cid=c,status=200):
+                response=await client.get(prefix+f"/cycles/{cid}/members/{member}/capital-days-scenario",
+                    params={"cutoff_exclusive":cutoff},headers=headers)
+                assert response.status_code==status and response.headers["cache-control"]=="no-store"
+                return response.json()
+            initial_capital=await capital_days("2027-01-12")
+            assert initial_capital["capital_days_cents"]=="0" and initial_capital["current_capital_cents"]==0
+            await capital_days("2027-01-12",hb,status=403)
+            await capital_days("2027-01-12",ho,status=403)
+            await capital_days("2027-01-12",ha,member=mb,status=403)
+            await capital_days("2026-12-10",status=422)
+            await capital_days("2027-12-22",status=422)
             prepared=await mobile_form("RECEIPT",dict(contribution_id=str(obligation),amount="60,00",
                 method=row["method"],occurred=row["occurred"],reference=row["reference"],
                 evidence_ref=row["evidence_ref"]),row["request_id"],admin_scope,h)
@@ -216,6 +228,8 @@ async def main():
             assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==0
             waiting=await position("2027-01-11")
             assert waiting["overdue_cents"]==10000 and waiting["pending_overdue_cents"]==6000
+            pending_capital=await capital_days("2027-01-12",ha)
+            assert pending_capital["capital_days_cents"]=="0" and pending_capital["current_pending_cents"]==6000
             assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",t)==0
             review=dict(request_id=str(uuid4()),occurred="2027-01-10",evidence_ref="CI-CONFERENCIA")
             prepared_review=await mobile_form("CONFIRM",dict(receipt_id=rid,occurred=review["occurred"],
@@ -227,6 +241,18 @@ async def main():
             assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==60
             partial=await position("2027-01-11",ha)
             assert partial["overdue_cents"]==4000 and partial["pending_overdue_cents"]==0
+            day0=await capital_days("2027-01-10",ha)
+            assert day0["capital_at_cutoff_cents"]==0 and day0["capital_days_cents"]=="0"
+            assert (await capital_days("2027-01-11"))["capital_days_cents"]=="6000"
+            days=await capital_days("2027-01-12",ha)
+            assert days["capital_at_cutoff_cents"]==6000 and days["capital_days_cents"]=="12000"
+            assert days["cutoff_approved"] is False and days["eligibility_decided"] is False
+            assert (await capital_days("2027-01-12",cid=c2))["capital_days_cents"]=="0"
+            view=dict(op="CAPITAL_DAYS_VIEW",raw=days,scope={"userId":str(member_a),"tenantId":str(t),"role":"TENANT_MEMBER"},cycle=c,member=str(ma),cutoff="2027-01-12",policyHash=payload["policy_hash"])
+            proc=await asyncio.to_thread(subprocess.run,[str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],
+                input=json.dumps(view),text=True,capture_output=True,cwd=root,timeout=30)
+            assert proc.returncode==0,"M41820_MOBILE_CAPITAL_REJECTED"
+            assert json.loads(proc.stdout)["capital_days_cents"]=="12000"
             view=dict(op="POSITION_VIEW",raw=partial,scope={"userId":str(member_a),"tenantId":str(t),"role":"TENANT_MEMBER"},cycle=c,member=str(ma),reference="2027-01-11",policyHash=payload["policy_hash"])
             proc=await asyncio.to_thread(subprocess.run,[str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],
                 input=json.dumps(view),text=True,capture_output=True,cwd=root,timeout=30)
@@ -238,8 +264,18 @@ async def main():
             assert (await client.get(prefix+f"/manual-receipts/{rid}",headers=hb)).status_code==403
             await post(f"/manual-receipts/{rid}/CONTEST",{**review,"request_id":str(uuid4())},hb,403)
             assert (await post(f"/manual-receipts/{rid}/CONTEST",{**review,"request_id":str(uuid4())},ha))["state"]=="CONTESTED"
+            assert (await capital_days("2027-01-12"))["current_contested_cents"]==6000
             rev={**review,"request_id":str(uuid4()),"occurred":"2027-01-11"}
             assert (await post(f"/manual-receipts/{rid}/REVERSE",rev))["state"]=="REVERSED"
+            reversed_capital=await capital_days("2027-01-12")
+            assert reversed_capital["capital_at_cutoff_cents"]==0 and reversed_capital["capital_days_cents"]=="6000"
+            assert reversed_capital["current_contested_cents"]==0
+            assert (await capital_days("2027-01-11"))["capital_at_cutoff_cents"]==6000
+            # A paid balance not explained by the manual journal must fail closed.
+            await owner.execute("UPDATE public.contributions SET amount_paid=1,payment_status='PARCIAL' WHERE id=$1",obligation)
+            await capital_days("2027-01-12",status=409)
+            await owner.execute("UPDATE public.contributions SET amount_paid=0,payment_status='PENDENTE' WHERE id=$1",obligation)
+            print("M41820_CANONICAL_CAPITAL_DAYS_EXPLICIT_SCENARIO_REVERSAL_SCOPE=PASS")
             assert (await position("2027-01-11"))["overdue_cents"]==10000
             assert (await position("2027-01-11",cid=c2))["overdue_cents"]==10000
             assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==0
@@ -393,6 +429,8 @@ async def main():
             assert snapshot["pending_cents"]==3000 and snapshot["documented_cents"]==3000 and snapshot["profit_eligible"] is False
             assert (await get(res1))["unreserved_documented_cents"]==1000
             assert (await get(first))["member_capital_documented_cents"]==6000
+            assert (await capital_days("2027-01-12"))["capital_days_cents"]=="21100"
+            assert (await capital_days("2027-01-12"))["current_capital_cents"]==6000
             assert (await get(first))["manual_documented_cents"]==3000
             assert (await get(f"/cycles/{c2}/expenses"))["documented_cents"]==0
             view=dict(op="EXPENSE_VIEW",raw=snapshot,scope=admin_scope,cycle=c)
