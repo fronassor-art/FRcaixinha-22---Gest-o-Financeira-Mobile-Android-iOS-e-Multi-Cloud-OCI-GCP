@@ -26,6 +26,14 @@ M048 = ROOT / "backend/local_migrations/048_frfinance_access_token_redemption.sq
 VALID = "A" * 56
 
 
+def use_candidate_only(monkeypatch):
+    """Explicit test seam, never installed by an operational startup."""
+    from app.access_delivery_binding import _candidate_access_delivery
+    from app.routers import auth, invitations
+    monkeypatch.setattr(auth, "require_access_delivery", _candidate_access_delivery)
+    monkeypatch.setattr(invitations, "require_access_delivery", _candidate_access_delivery)
+
+
 @pytest.fixture(autouse=True)
 def isolate_state():
     if hasattr(app.state, "access_delivery_runtime"):
@@ -63,6 +71,7 @@ def test_disabled_until_m048_approved(monkeypatch, path, body):
 
 @pytest.mark.parametrize("result", [False, None])
 def test_invalid_or_consumed_reset_token_never_changes_password(monkeypatch, result):
+    use_candidate_only(monkeypatch)
     monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://dummy-ci-only")
     async def fake_reset(**kw):
         return result
@@ -75,6 +84,7 @@ def test_invalid_or_consumed_reset_token_never_changes_password(monkeypatch, res
 
 
 def test_valid_synthetic_reset_does_not_leak_secrets(monkeypatch):
+    use_candidate_only(monkeypatch)
     monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://dummy-ci-only")
     calls = []
     async def fake_reset(**kw):
@@ -97,6 +107,7 @@ def test_valid_synthetic_reset_does_not_leak_secrets(monkeypatch):
 
 
 def test_valid_synthetic_invite_does_not_activate_user(monkeypatch):
+    use_candidate_only(monkeypatch)
     monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://dummy-ci-only")
     calls = []
     async def verify(**kw):

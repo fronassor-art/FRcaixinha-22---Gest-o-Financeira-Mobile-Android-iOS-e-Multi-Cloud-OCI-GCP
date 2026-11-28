@@ -55,6 +55,14 @@ def valid_binding(*, invite=None, reset=None, **overrides):
         invite=invite or fake_invite, reset=reset or fake_reset, **flags)
 
 
+def use_candidate_only(monkeypatch):
+    """Explicit test seam, never installed by an operational startup."""
+    from app.access_delivery_binding import _candidate_access_delivery
+    from app.routers import auth, invitations
+    monkeypatch.setattr(auth, "require_access_delivery", _candidate_access_delivery)
+    monkeypatch.setattr(invitations, "require_access_delivery", _candidate_access_delivery)
+
+
 @pytest.fixture(autouse=True)
 def cleanup_runtime():
     try:
@@ -112,6 +120,7 @@ def test_no_worker_and_no_auth_cannot_issue_invites():
     "external_delivery_authorized",
 ])
 def test_each_missing_worker_attestation_blocks_any_operation(monkeypatch, missing_flag):
+    use_candidate_only(monkeypatch)
     monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://ci-only-placeholder")
     calls = []
     async def fake_reset(**kwargs):
@@ -127,6 +136,7 @@ def test_each_missing_worker_attestation_blocks_any_operation(monkeypatch, missi
 
 
 def test_refuse_non_binding_object_that_claims_everything(monkeypatch):
+    use_candidate_only(monkeypatch)
     monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://ci-only-placeholder")
     app.state.access_delivery_runtime = object()
     with TestClient(app) as c:
@@ -174,6 +184,7 @@ def test_recovery_response_does_not_leak_user_lookup_or_token():
 
 
 def test_provisioned_faux_worker_routes_only_intent_not_smtp(monkeypatch):
+    use_candidate_only(monkeypatch)
     monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://ci-only-placeholder")
     calls = []
     async def issue(**kwargs):
@@ -205,6 +216,7 @@ def test_provisioned_faux_worker_routes_only_intent_not_smtp(monkeypatch):
 
 
 def test_master_not_allowed_without_mfa_even_if_worker_injected(monkeypatch):
+    use_candidate_only(monkeypatch)
     monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://ci-only-placeholder")
     calls = []
     async def issue(**kwargs):

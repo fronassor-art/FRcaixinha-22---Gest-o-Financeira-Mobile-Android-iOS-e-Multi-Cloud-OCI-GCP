@@ -1,8 +1,9 @@
 """FR Finance: bind existing invitation/password flows to the existing FastAPI.
 
 This is a secure adapter boundary, NOT a second API or a delivery worker.
-Until a reviewed, durable same-database backend worker is injected by the
-deployment, requests remain 503. Never send SMTP from an HTTP request.
+M42210: all operational callers remain 503, even with a historical binding.
+The candidate adapter is retained for explicitly isolated tests only.
+Never send SMTP from an HTTP request.
 """
 from __future__ import annotations
 
@@ -44,6 +45,20 @@ class AccessDeliveryBinding:
 
 
 def require_access_delivery(request: Request) -> AccessDeliveryBinding:
+    """Fail before consulting app.state or invoking any access mutation."""
+    raise HTTPException(
+        status_code=503,
+        detail="Entrega de convites e recuperação por e-mail ainda não implementada na API operacional.",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _candidate_access_delivery(request: Request) -> AccessDeliveryBinding:
+    """Historical adapter for isolated synthetic tests; booleans are not proof.
+
+    No operational route may use this helper. No setting enables it.
+    This is not a security sandbox against arbitrary Python execution.
+    """
     runtime = getattr(request.app.state, "access_delivery_runtime", None)
     if not isinstance(runtime, AccessDeliveryBinding) or not all((
         runtime.original_db_verified is True,
