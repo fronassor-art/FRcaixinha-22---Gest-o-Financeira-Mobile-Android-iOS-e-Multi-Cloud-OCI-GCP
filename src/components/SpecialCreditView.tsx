@@ -5,7 +5,7 @@ import {diagnoseAndroidPush} from '../services/specialCreditPushNative';
 import {creditReplyLabel,creditOpportunityCanReply,creditOpportunityCanSimulate,creditSessionContextKey,creditSessionCanRender,creditMessageForContext} from '../services/specialCreditPresentation';
 import {
   specialCreditApi, type CreditCampaign, type CreditGrant,
-  type CreditOpportunity, type EligibleMember, type MarketingChannel,
+  type CreditOpportunity, type EligibleMember, type MarketingChannel, type CreditCycleOption,
 } from '../services/specialCreditApi';
 
 interface Props {state:AppState}
@@ -40,6 +40,8 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
   const [enabled,setEnabled]=useState(false);
   const [loadedContext,setLoadedContext]=useState<string|null>(null);
   const [cycleReady,setCycleReady]=useState(false);
+  const [cycleOptions,setCycleOptions]=useState<CreditCycleOption[]>([]);
+  const [selectedCycle,setSelectedCycle]=useState('');
   const [members,setMembers]=useState<EligibleMember[]>([]);
   const [selectedMembers,setSelectedMembers]=useState<string[]>([]);
   const [selectedGrants,setSelectedGrants]=useState<string[]>([]);
@@ -69,7 +71,7 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
     setLoading(true);
     if(messageContext.current!==key)setMessage('');
     messageContext.current=key;
-    setEnabled(false);setLoadedContext(null);setCycleReady(false);
+    setEnabled(false);setLoadedContext(null);setCycleReady(false);setCycleOptions([]);setSelectedCycle('');
     setMembers([]);setSelectedMembers([]);setSelectedGrants([]);setGrants([]);setCampaigns([]);
     setOpportunities([]);setPrefs(initialPrefs);setSimulation('');setPushDiagnostic('');
     if(pushCleanup.current){void pushCleanup.current();pushCleanup.current=null;}
@@ -83,21 +85,23 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
         const cap=await specialCreditApi.capabilities(tenant);
         if(!cap.sandbox_enabled) throw new Error('Crédito Especial ainda não habilitado para homologação.');
         if(role==='TENANT_ADMIN'){
-          const [ms,gs,cs,readiness]=await Promise.all([
+          const [ms,gs,cs,readiness,cycles]=await Promise.all([
             specialCreditApi.members(tenant),
             specialCreditApi.grants(tenant),
             specialCreditApi.campaigns(tenant),
             specialCreditApi.cycleReadiness(tenant),
+            specialCreditApi.cycleOptions(tenant),
           ]);
           if (readiness.real_credit_enabled !== false ||
               readiness.external_dispatch !== false ||
               typeof readiness.current_open_cycle !== 'boolean' ||
               typeof readiness.campaign_creation_allowed !== 'boolean' ||
-              readiness.current_open_cycle !== readiness.campaign_creation_allowed)
+              readiness.current_open_cycle !== readiness.campaign_creation_allowed ||
+              readiness.current_open_cycle !== (cycles.length>0))
             throw new Error('Pré-condição do ciclo inconsistente. Cadastro bloqueado.');
           if(active&&latest.current===key&&authService.isSessionSnapshotCurrent(snapshot)){
             setMembers(ms);setGrants(gs);setCampaigns(cs);
-            setCycleReady(readiness.current_open_cycle);setLoadedContext(key);setEnabled(true);
+            setCycleReady(readiness.current_open_cycle);setCycleOptions(cycles);setLoadedContext(key);setEnabled(true);
           }
         }else if(role==='TENANT_MEMBER'){
           const [op,p]=await Promise.all([
@@ -201,6 +205,12 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
         ou publicar campanhas está bloqueado. Em Contribuições, a prévia do próximo ciclo
         não abre um ciclo nem habilita ofertas. Revogações e cancelamentos continuam disponíveis.
       </p>}
+      <label className="grid gap-1 text-sm font-semibold">Ciclo vigente para nova autorização ou campanha
+        <select disabled={busy} value={selectedCycle} onChange={e=>{setSelectedCycle(e.target.value);setSelectedMembers([]);setSelectedGrants([]);}} className="rounded-lg border p-2">
+          <option value="">Selecione explicitamente o ciclo</option>
+          {cycleOptions.map(c=><option key={c.cycle_id} value={c.cycle_id}>{c.start_date} até {c.end_date} · {c.cycle_id.slice(0,8)}</option>)}
+        </select>
+      </label>
       <div className="space-y-3 rounded-xl border p-3">
         <h4 className="font-semibold">1. Selecionar membros e conceder limite especial</h4>
         <p className="text-xs text-slate-600">
@@ -232,9 +242,9 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
             placeholder="Registrar análise financeira, exposição, disponibilidade e justificativa..."
             className="rounded-lg border p-2"/>
         </label>
-        <button disabled={busy||!cycleReady||selectedMembers.length===0||justification.trim().length<20}
+        <button disabled={busy||!cycleReady||!cycleOptions.some(c=>c.cycle_id===selectedCycle)||selectedMembers.length===0||justification.trim().length<20}
           type="button" onClick={()=>void run(
-            ()=>specialCreditApi.grant(tenant,selectedMembers,limit,toUtc(validity),justification),
+            ()=>specialCreditApi.grant(tenant,selectedMembers,limit,toUtc(validity),justification,selectedCycle),
             'Autorizações de solicitação extraordinária registradas.')}
           className="rounded-lg bg-emerald-800 px-4 py-2 font-semibold text-white disabled:opacity-40">
           Registrar autorização especial
@@ -249,9 +259,9 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
           {grants.filter(g=>g.status==='ACTIVE').map(g=><label key={g.id}
             className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 p-2 text-sm">
             <span>
-              <input type="checkbox" checked={selectedGrants.includes(g.id)}
+              <input type="checkbox" disabled={busy||!selectedCycle||g.cycle_id!==selectedCycle} checked={selectedGrants.includes(g.id)}
                 onChange={()=>toggleGrant(g.id)} className="mr-2"/>
-              {g.member_name} • {money(g.ceiling_brl)}
+              {g.member_name} • {money(g.ceiling_brl)} · ciclo {g.cycle_id?.slice(0,8)??'não confirmado'}
             </span>
             <button type="button" disabled={busy}
               onClick={()=>void run(()=>specialCreditApi.revoke(tenant,g.id),
@@ -267,19 +277,19 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
           <textarea rows={3} maxLength={500} value={body}
             onChange={e=>setBody(e.target.value)} className="rounded-lg border p-2"/>
         </label>
-        <button disabled={busy||!cycleReady||!grants.some(g=>selectedGrants.includes(g.id)&&g.status==='ACTIVE')}
+        <button disabled={busy||!cycleReady||!selectedCycle||!grants.some(g=>selectedGrants.includes(g.id)&&g.status==='ACTIVE'&&g.cycle_id===selectedCycle)}
           type="button" onClick={()=>void run(
             ()=>specialCreditApi.createCampaign(tenant,
-                grants.filter(g=>selectedGrants.includes(g.id)&&g.status==='ACTIVE').map(g=>g.id),
-                title,body,toUtc(validity)),
+                grants.filter(g=>selectedGrants.includes(g.id)&&g.status==='ACTIVE'&&g.cycle_id===selectedCycle).map(g=>g.id),
+                title,body,toUtc(validity),selectedCycle),
             'Rascunho criado. Revise antes de publicar.')}
           className="rounded-lg bg-emerald-800 px-4 py-2 font-semibold text-white disabled:opacity-40">
           Salvar rascunho de campanha
         </button>
         <div className="space-y-2">
           {campaigns.map(c=><div key={c.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-2 text-sm">
-            <div><strong>{c.title}</strong><p>{c.recipients} destinatário(s) • {c.status}</p></div>
-            {c.status==='DRAFT'&&<button disabled={busy||!cycleReady} type="button"
+            <div><strong>{c.title}</strong><p>{c.recipients} destinatário(s) • {c.status} · ciclo {c.cycle_id?.slice(0,8)??'não confirmado'}</p></div>
+            {c.status==='DRAFT'&&<button disabled={busy||!cycleReady||!cycleOptions.some(x=>x.cycle_id===c.cycle_id)} type="button"
               onClick={()=>void run(()=>specialCreditApi.publish(tenant,c.id),
                 'Campanha publicada na caixa interna. Entregas externas permanecem bloqueadas.')}
               className="rounded-lg border border-emerald-700 px-3 py-2">

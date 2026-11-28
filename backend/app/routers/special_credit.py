@@ -75,15 +75,27 @@ def _check_expiry(expires_at: datetime, end_date) -> None:
         raise HTTPException(422, "Autorização não pode ultrapassar o ciclo.")
 
 
-async def _cycle(conn, tenant_id: UUID):
+async def _cycle(conn, tenant_id: UUID, cycle_id: UUID | None):
+    # Legacy callers without a cycle are supported ONLY when unambiguous.
     cycle = await conn.fetchrow(
         "SELECT id,end_date FROM public.cycles WHERE tenant_id=$1 "
         "AND status='ABERTO' AND start_date<=CURRENT_DATE "
-        "AND end_date>=CURRENT_DATE "
-        "ORDER BY start_date DESC,id DESC LIMIT 1", tenant_id)
+        "AND end_date>=CURRENT_DATE AND ($2::uuid IS NULL OR id=$2) "
+        "AND ($2::uuid IS NOT NULL OR (SELECT count(*) FROM public.cycles cy "
+        "WHERE cy.tenant_id=$1 AND cy.status='ABERTO' "
+        "AND cy.start_date<=CURRENT_DATE AND cy.end_date>=CURRENT_DATE)=1) "
+        "FOR SHARE", tenant_id, cycle_id)
     if cycle is None:
-        raise HTTPException(409, "Não há ciclo vigente e aberto na caixinha.")
+        raise HTTPException(409, "Selecione um ciclo vigente e aberto da própria caixinha.")
     return cycle
+
+
+async def _lock_credit_request(conn, tenant_id: UUID):
+    # Same transaction/connection as the existing sandbox RLS writer.
+    # Serialize batch key checks before any insertion, even if no row exists.
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,41900))",
+        tenant_id)
 
 
 async def _check_admin(conn, tenant_id: UUID, session: AuthenticatedSession):
@@ -108,6 +120,7 @@ class StrictModel(BaseModel):
 
 
 class GrantBatch(StrictModel):
+    cycle_id: UUID | None = None
     member_ids: list[UUID] = Field(min_length=1, max_length=50)
     # The current authoritative Price engine has a hard ceiling of R$ 50,000.
     # Never promise a higher exception before a separately reviewed engine/policy migration.
@@ -118,6 +131,7 @@ class GrantBatch(StrictModel):
 
 
 class CampaignDraft(StrictModel):
+    cycle_id: UUID | None = None
     grant_ids: list[UUID] = Field(min_length=1, max_length=50)
     title: str = Field(min_length=4, max_length=100)
     body: str = Field(min_length=10, max_length=500)
@@ -183,6 +197,23 @@ async def cycle_readiness(tenant_id: UUID,
     }
 
 
+@router.get("/cycle-options")
+async def cycle_options(tenant_id: UUID,
+                        session: AuthenticatedSession = Depends(get_current_session),
+                        conn=Depends(get_rls_db_connection)):
+    _authorize(tenant_id, session, "TENANT_ADMIN")
+    await _check_admin(conn, tenant_id, session)
+    rows = await conn.fetch(
+        "SELECT id,start_date,end_date FROM public.cycles WHERE tenant_id=$1 "
+        "AND status='ABERTO' AND start_date<=CURRENT_DATE AND end_date>=CURRENT_DATE "
+        "ORDER BY start_date,id LIMIT 201", tenant_id)
+    if len(rows)>200:
+        raise HTTPException(409, "Seleção de ciclos requer revisão.")
+    return {"tenant_id":str(tenant_id),"items":[{"cycle_id":str(r["id"]),
+        "start_date":r["start_date"],"end_date":r["end_date"]} for r in rows],
+        "real_credit_enabled":False,"external_dispatch":False}
+
+
 @router.get("/members")
 async def eligible_members(tenant_id: UUID,
                            session: AuthenticatedSession = Depends(get_current_session),
@@ -205,9 +236,19 @@ async def create_grants(tenant_id: UUID, payload: GrantBatch,
     await _check_admin(conn, tenant_id, session)
     if len(set(payload.member_ids)) != len(payload.member_ids):
         raise HTTPException(422, "Membro duplicado na seleção.")
-    cycle = await _cycle(conn, tenant_id)
+    cycle = await _cycle(conn, tenant_id, payload.cycle_id)
     _check_expiry(payload.expires_at, cycle["end_date"])
     actor = _uid(session)
+    await _lock_credit_request(conn, tenant_id)
+    previous = await conn.fetch(
+        "SELECT id,member_id,cycle_id,ceiling_brl,expires_at,reason,status "
+        "FROM public.special_credit_grants WHERE tenant_id=$1 AND created_by=$2 AND request_id=$3",
+        tenant_id,actor,payload.request_id)
+    if previous and ({r["member_id"] for r in previous} != set(payload.member_ids)
+        or any(r["cycle_id"]!=cycle["id"] or r["ceiling_brl"]!=payload.ceiling_brl
+               or r["expires_at"]!=payload.expires_at or r["reason"]!=payload.reason.strip()
+               or r["status"]!="ACTIVE" for r in previous)):
+        raise HTTPException(409, "Chave de idempotência incompatível com o lote original.")
     results = []
     for member_id in payload.member_ids:
         m = await conn.fetchrow(
@@ -234,11 +275,12 @@ async def create_grants(tenant_id: UUID, payload: GrantBatch,
             payload.expires_at, payload.request_id)
         if record is None:
             record = await conn.fetchrow(
-                "SELECT id,ceiling_brl,expires_at,reason "
+                "SELECT id,cycle_id,ceiling_brl,expires_at,reason,status "
                 "FROM public.special_credit_grants "
                 "WHERE tenant_id=$1 AND created_by=$2 AND request_id=$3 AND member_id=$4",
                 tenant_id, actor, payload.request_id, member_id)
-            if (record is None or record["ceiling_brl"] != ceiling
+            if (record is None or record["cycle_id"]!=cycle["id"] or record["status"]!="ACTIVE"
+                    or record["ceiling_brl"] != ceiling
                     or record["expires_at"] != payload.expires_at
                     or record["reason"] != payload.reason.strip()):
                 raise HTTPException(409, "Reutilização inválida da chave de idempotência.")
@@ -256,12 +298,12 @@ async def list_grants(tenant_id: UUID,
                       conn=Depends(get_rls_db_connection)):
     _authorize(tenant_id, session, "TENANT_ADMIN", "TENANT_MEMBER")
     rows = await conn.fetch(
-        "SELECT g.id,g.member_id,g.ceiling_brl,g.expires_at,g.status,g.created_at,"
+        "SELECT g.id,g.member_id,g.cycle_id,g.ceiling_brl,g.expires_at,g.status,g.created_at,"
         "u.full_name AS member_name FROM public.special_credit_grants g "
         "JOIN public.memberships m ON m.id=g.member_id "
         "JOIN public.users u ON u.id=m.user_id "
         "WHERE g.tenant_id=$1 ORDER BY g.created_at DESC LIMIT 150", tenant_id)
-    return [{"id":str(r["id"]),"member_id":str(r["member_id"]),
+    return [{"id":str(r["id"]),"member_id":str(r["member_id"]),"cycle_id":str(r["cycle_id"]),
              "member_name":r["member_name"],"ceiling_brl":str(r["ceiling_brl"]),
              "expires_at":r["expires_at"],"status":r["status"]} for r in rows]
 
@@ -292,9 +334,10 @@ async def create_campaign(tenant_id: UUID, payload: CampaignDraft,
     await _check_admin(conn, tenant_id, session)
     if len(set(payload.grant_ids)) != len(payload.grant_ids):
         raise HTTPException(422, "Autorização duplicada.")
-    cycle = await _cycle(conn, tenant_id)
+    cycle = await _cycle(conn, tenant_id, payload.cycle_id)
     _check_expiry(payload.expires_at, cycle["end_date"])
     actor = _uid(session)
+    await _lock_credit_request(conn, tenant_id)
     grants = await conn.fetch(
         "SELECT g.id,g.member_id,m.user_id,g.expires_at,g.status "
         "FROM public.special_credit_grants g "
@@ -316,10 +359,10 @@ async def create_campaign(tenant_id: UUID, payload: CampaignDraft,
         payload.expires_at, payload.request_id)
     if row is None:
         old = await conn.fetchrow(
-            "SELECT id,title,body,expires_at FROM public.special_credit_campaigns "
+            "SELECT id,cycle_id,title,body,expires_at FROM public.special_credit_campaigns "
             "WHERE tenant_id=$1 AND created_by=$2 AND request_id=$3",
             tenant_id, actor, payload.request_id)
-        if (old is None or old["title"] != payload.title.strip()
+        if (old is None or old["cycle_id"]!=cycle["id"] or old["title"] != payload.title.strip()
                 or old["body"] != payload.body.strip()
                 or old["expires_at"] != payload.expires_at):
             raise HTTPException(409, "Chave de idempotência incompatível.")
@@ -347,7 +390,7 @@ async def list_campaigns(tenant_id: UUID,
     _authorize(tenant_id, session, "TENANT_ADMIN")
     await _check_admin(conn, tenant_id, session)
     rows = await conn.fetch(
-        "SELECT c.id,c.title,c.status,c.expires_at,c.created_at,"
+        "SELECT c.id,c.cycle_id,c.title,c.status,c.expires_at,c.created_at,"
         "(SELECT count(*) FROM public.special_credit_recipients r "
         "WHERE r.campaign_id=c.id AND r.tenant_id=c.tenant_id) AS recipients "
         "FROM public.special_credit_campaigns c WHERE c.tenant_id=$1 "
@@ -384,6 +427,7 @@ async def publish_campaign(tenant_id: UUID, campaign_id: UUID,
         " OR g.expires_at < (SELECT c.expires_at FROM public.special_credit_campaigns c "
         " WHERE c.id=$1 AND c.tenant_id=$2) "
         " OR m.status <> 'ATIVA' OR g.tenant_id<>r.tenant_id "
+        " OR g.cycle_id<>(SELECT c.cycle_id FROM public.special_credit_campaigns c WHERE c.id=$1 AND c.tenant_id=$2) "
         " OR g.member_id<>r.member_id OR m.tenant_id<>r.tenant_id "
         " OR m.user_id<>r.user_id OR m.role<>'TENANT_MEMBER')", campaign_id, tenant_id)
     if invalid:

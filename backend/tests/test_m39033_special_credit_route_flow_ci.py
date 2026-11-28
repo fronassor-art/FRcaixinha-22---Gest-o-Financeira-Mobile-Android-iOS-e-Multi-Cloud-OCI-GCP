@@ -62,6 +62,8 @@ class SyntheticRlsDb:
     async def fetchrow(self, query, *args):
         self._record(query)
         if "SELECT id,end_date FROM public.cycles" in query:
+            assert "($2::uuid IS NULL OR id=$2)" in query and "=1)" in query
+            if args[0]!=TENANT or args[1] not in (None,CYCLE): return None
             return {"id": CYCLE,
                     "end_date": (datetime.now(timezone.utc) + timedelta(days=90)).date()}
         if "SELECT id,tenant_id,status,role FROM public.memberships" in query:
@@ -108,6 +110,12 @@ class SyntheticRlsDb:
 
     async def fetch(self, query, *args):
         self._record(query)
+        if "SELECT id,member_id,cycle_id,ceiling_brl,expires_at,reason,status" in query:
+            return [self.grant] if self.grant and args==(TENANT,ADMIN,self.grant["request_id"]) else []
+        if "SELECT id,start_date,end_date FROM public.cycles" in query:
+            assert args==(TENANT,)
+            day=datetime.now(timezone.utc).date()
+            return [{"id":CYCLE,"start_date":day,"end_date":day+timedelta(days=90)}]
         if "SELECT g.id,g.member_id,m.user_id,g.expires_at,g.status" in query:
             if self.grant and args==(TENANT,CYCLE,[GRANT]):
                 return [{"id":GRANT,"member_id":MEMBERSHIP,"user_id":MEMBER_USER,
@@ -133,6 +141,9 @@ class SyntheticRlsDb:
 
     async def execute(self, query, *args):
         self._record(query)
+        if "SELECT pg_advisory_xact_lock" in query:
+            assert args==(TENANT,)
+            return "SELECT 1"
         if "INSERT INTO public.special_credit_audit" in query:
             self.audit.append(tuple(args))
             return "INSERT 0 1"
@@ -197,11 +208,18 @@ def test_admin_member_campaign_sandbox_happy_path(monkeypatch):
     assert member_other_tenant.get(PATH+"/opportunities").status_code==403
     assert not state.statements  # Nenhuma operação no banco para acessos proibidos.
 
+    options=admin.get(PATH+"/cycle-options")
+    assert options.status_code==200 and options.json()["items"][0]["cycle_id"]==str(CYCLE)
+    assert options.json()["external_dispatch"] is False
+    assert member.get(PATH+"/cycle-options").status_code==403
+    assert admin.post(PATH+"/grants",json={**grant_payload,"cycle_id":str(OTHER_TENANT)}).status_code==409
+    grant_payload["cycle_id"]=str(CYCLE)
     created=admin.post(PATH+"/grants",json=grant_payload)
     assert created.status_code==200,created.text
     assert created.json()["real_credit_enabled"] is False
     assert created.json()["grants"][0]["grant_id"]==str(GRANT)
     assert admin.post(PATH+"/grants",json=grant_payload).status_code==200
+    assert admin.post(PATH+"/grants",json={**grant_payload,"member_ids":[str(MEMBERSHIP),str(OTHER_TENANT)]}).status_code==409
     assert len([e for e in state.audit if e[4]=="GRANT_CREATED"])==1
 
     campaign_payload={
@@ -210,6 +228,8 @@ def test_admin_member_campaign_sandbox_happy_path(monkeypatch):
         "expires_at":expiration_campaign,
         "request_id":"00000000-0000-4000-8000-000000000002",
     }
+    assert admin.post(PATH+"/campaigns",json={**campaign_payload,"cycle_id":str(OTHER_TENANT)}).status_code==409
+    campaign_payload["cycle_id"]=str(CYCLE)
     created=admin.post(PATH+"/campaigns",json=campaign_payload)
     assert created.status_code==200,created.text
     assert created.json()["status"]=="DRAFT"
@@ -246,3 +266,24 @@ def test_admin_member_campaign_sandbox_happy_path(monkeypatch):
     }
     assert prefs["external_dispatch"] is False
     assert all("INSERT INTO public.loans" not in q for q in state.statements)
+
+
+def test_m41900_legacy_cycle_selection_cannot_choose_implicitly_among_many(monkeypatch):
+    monkeypatch.setattr(router,"_enabled",lambda:True)
+    class Multi(SyntheticRlsDb):
+        async def fetchrow(self,query,*args):
+            if "SELECT id,end_date FROM public.cycles" in query:
+                self._record(query)
+                assert "=1)" in query
+                if args[1] is None: return None
+            return await super().fetchrow(query,*args)
+    db=Multi()
+    admin=make_client(db,"TENANT_ADMIN",ADMIN)
+    payload={"member_ids":[str(MEMBERSHIP)],"ceiling_brl":"500.00",
+             "expires_at":(datetime.now(timezone.utc)+timedelta(days=3)).isoformat(),
+             "reason":"CI only explicit cycle and no financial operation",
+             "request_id":"00000000-0000-4000-8000-000000000010"}
+    assert admin.post(PATH+"/grants",json=payload).status_code==409
+    assert db.grant is None and not db.audit
+    assert admin.post(PATH+"/grants",json={**payload,"cycle_id":str(CYCLE)}).status_code==200
+    assert db.grant["cycle_id"]==CYCLE

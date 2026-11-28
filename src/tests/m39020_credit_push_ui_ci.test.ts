@@ -1,7 +1,7 @@
 /** M39020 — client & Android push static contract; no device registration. */
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {parseCreditPricePreview} from '../services/specialCreditPresentation';
+import {parseCreditPricePreview,parseCreditCycleOptions} from '../services/specialCreditPresentation';
 
 const read=(path:string)=>readFileSync(path,'utf8');
 const deps=JSON.parse(read('package.json'));
@@ -61,3 +61,17 @@ for(const patch of [{approved:true},{reserved:true},{disbursed:true},
 }
 assert.match(api,/parseCreditPricePreview\(await call<unknown>/);
 console.log('M40953_CREDIT_SIMULATION_RESPONSE_FENCE=PASS');
+
+const scopeTenant='22222222-2222-4222-8222-222222222222';
+const cycleOptions={tenant_id:scopeTenant,real_credit_enabled:false,external_dispatch:false,
+ items:[{cycle_id:grant,start_date:'2026-12-10',end_date:'2027-11-10'}]};
+assert.equal(parseCreditCycleOptions(cycleOptions,scopeTenant)[0].cycle_id,grant);
+for(const patch of [{tenant_id:grant},{external_dispatch:true},{real_credit_enabled:true},
+ {items:[...cycleOptions.items,...cycleOptions.items]},
+ {items:[{...cycleOptions.items[0],end_date:'2026-02-30'}]},
+ {items:[{...cycleOptions.items[0],end_date:'2026-11-10'}]}])
+ assert.throws(()=>parseCreditCycleOptions({...cycleOptions,...patch},scopeTenant));
+assert.ok(ui.includes('cycleOptions.some(c=>c.cycle_id===selectedCycle)'));
+assert.ok(ui.includes("g.cycle_id===selectedCycle"));
+assert.ok(ui.includes("setSelectedMembers([]);setSelectedGrants([])"));
+console.log('M41900_SPECIAL_CREDIT_EXPLICIT_CYCLE_AND_OFF_CHANNELS=PASS_CI_ONLY');

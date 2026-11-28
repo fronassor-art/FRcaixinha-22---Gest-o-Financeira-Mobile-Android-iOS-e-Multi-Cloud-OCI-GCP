@@ -24,7 +24,7 @@ export function scopedCreditPath(tenantId:string):string {
  * NENHUM bearer é enviado para path traversal nem rotas arbitrárias.
  */
 const creditUuid = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
-const adminRead = new Set(['/cycle-readiness','/members','/campaigns']);
+const adminRead = new Set(['/cycle-readiness','/cycle-options','/members','/campaigns']);
 const memberRead = new Set(['/opportunities','/preferences']);
 const sharedRead = new Set(['/capabilities','/grants']);
 const adminWrite = new Set(['/grants','/campaigns']);

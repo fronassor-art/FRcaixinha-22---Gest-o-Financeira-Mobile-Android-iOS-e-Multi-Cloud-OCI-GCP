@@ -2,7 +2,7 @@
  * Sessão no backend + tenant explícito. Sem mocks, sem envio real, sem Pix.
  */
 import { authService, getApiBaseUrl } from './authService';
-import {parseCreditOpportunities,parseCreditCampaigns,parseCreditPreferences,parseCreditPricePreview} from './specialCreditPresentation';
+import {parseCreditOpportunities,parseCreditCampaigns,parseCreditPreferences,parseCreditPricePreview,parseCreditCycleOptions} from './specialCreditPresentation';
 import {
   requestSpecialCredit, assertSandboxCreditCapabilities,
 } from './specialCreditRequestBoundary';
@@ -11,7 +11,9 @@ export type MarketingChannel = 'PUSH'|'EMAIL'|'WHATSAPP'|'SMS';
 export type CreditReply = 'INTERESTED'|'DECLINED';
 
 export interface EligibleMember {id:string;name:string}
+export interface CreditCycleOption {cycle_id:string;start_date:string;end_date:string}
 export interface CreditGrant {
+  cycle_id?:string;
   id:string;member_id:string;member_name:string;ceiling_brl:string;
   expires_at:string;status:string;
 }
@@ -21,6 +23,7 @@ export interface CreditOpportunity {
   response_status:'PENDING'|'INTERESTED'|'DECLINED';
 }
 export interface CreditCampaign {
+  cycle_id?:string;
   id:string;title:string;status:string;expires_at:string;recipients:number;
 }
 export interface CreditCapabilities {
@@ -56,19 +59,20 @@ async function call<T>(tenantId:string,path:string,body?:unknown):Promise<T> {
 export const specialCreditApi={
   capabilities:async (tenant:string)=>
     assertSandboxCreditCapabilities(await call<CreditCapabilities>(tenant,'/capabilities')),
+  cycleOptions:async(tenant:string)=>parseCreditCycleOptions(await call<unknown>(tenant,'/cycle-options'),tenant),
   cycleReadiness:(tenant:string)=>call<CreditCycleReadiness>(tenant,'/cycle-readiness'),
   members:(tenant:string)=>call<EligibleMember[]>(tenant,'/members'),
   grants:(tenant:string)=>call<CreditGrant[]>(tenant,'/grants'),
-  grant:(tenant:string,memberIds:string[],ceiling:string,expiry:string,reason:string)=>
+  grant:(tenant:string,memberIds:string[],ceiling:string,expiry:string,reason:string,cycleId?:string)=>
     call<{grants:Array<{grant_id:string;member_id:string}>}>(tenant,'/grants',{
-      member_ids:memberIds,ceiling_brl:ceiling,expires_at:expiry,
+      cycle_id:cycleId,member_ids:memberIds,ceiling_brl:ceiling,expires_at:expiry,
       reason,request_id:crypto.randomUUID(),
     }),
   revoke:(tenant:string,id:string)=>call(tenant,'/grants/'+encodeURIComponent(id)+'/revoke',{}),
   campaigns:async (tenant:string)=>parseCreditCampaigns(await call<unknown>(tenant,'/campaigns')),
-  createCampaign:(tenant:string,grantIds:string[],title:string,message:string,expiry:string)=>
+  createCampaign:(tenant:string,grantIds:string[],title:string,message:string,expiry:string,cycleId?:string)=>
     call<{id:string;status:string}>(tenant,'/campaigns',{
-      grant_ids:grantIds,title,body:message,expires_at:expiry,
+      cycle_id:cycleId,grant_ids:grantIds,title,body:message,expires_at:expiry,
       request_id:crypto.randomUUID(),
     }),
   publish:(tenant:string,id:string)=>

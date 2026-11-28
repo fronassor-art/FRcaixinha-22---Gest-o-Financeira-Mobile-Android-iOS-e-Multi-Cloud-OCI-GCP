@@ -1,6 +1,6 @@
 /** M40420 — fail-closed presentation parser, no network or storage. */
 import type {
-  CreditCampaign, CreditOpportunity, MarketingChannel, CreditPricePreview,
+  CreditCampaign, CreditOpportunity, MarketingChannel, CreditPricePreview, CreditCycleOption,
 } from './specialCreditApi';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -53,6 +53,25 @@ export function parseCreditOpportunities(raw:unknown):CreditOpportunity[]{
     };
   });
 }
+export function parseCreditCycleOptions(raw:unknown,tenant:string):CreditCycleOption[]{
+  const root=object(raw);
+  if(!uuid(tenant)||root.tenant_id!==tenant||root.real_credit_enabled!==false||root.external_dispatch!==false||
+     !Array.isArray(root.items)||root.items.length>200)
+    throw Error('Ciclos de Crédito Especial inválidos.');
+  const seen=new Set<string>();
+  const civil=(v:unknown):v is string=>{
+    if(typeof v!=='string'||!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(v))return false;
+    const d=new Date(v+'T00:00:00Z');
+    return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===v;
+  };
+  return root.items.map(raw=>{
+    const x=object(raw);
+    if(!uuid(x.cycle_id)||seen.has(x.cycle_id)||!civil(x.start_date)||!civil(x.end_date)||x.start_date>x.end_date)
+      throw Error('Ciclo de Crédito Especial inválido.');
+    seen.add(x.cycle_id);
+    return {cycle_id:x.cycle_id,start_date:x.start_date,end_date:x.end_date};
+  });
+}
 export function parseCreditCampaigns(raw:unknown):CreditCampaign[]{
   if(!Array.isArray(raw)||raw.length>100)
     throw new Error('Lista de campanhas inválida; publicação bloqueada.');
@@ -65,8 +84,9 @@ export function parseCreditCampaigns(raw:unknown):CreditCampaign[]{
        seen.has(v.id))
       throw new Error('Campanha inválida; publicação bloqueada.');
     seen.add(v.id);
+    if(v.cycle_id!==undefined&&!uuid(v.cycle_id))throw Error('Ciclo da campanha inválido.');
     return {id:v.id,title:v.title,status:v.status,
-      expires_at:v.expires_at,recipients:v.recipients};
+      expires_at:v.expires_at,recipients:v.recipients,...(uuid(v.cycle_id)?{cycle_id:v.cycle_id}:{})};
   });
 }
 export function parseCreditPreferences(raw:unknown):{
