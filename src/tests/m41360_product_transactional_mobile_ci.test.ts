@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,parseExpenseSummary,parseCapitalDaysScenario,parseClosingBasis,parseExitPosition,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
+import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,parseExpenseSummary,parseCapitalDaysScenario,parseClosingBasis,parseExitPosition,parseReconciliationPosition,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
 import type {AuthenticatedUser} from '../services/authService';
 const id=(n:number)=>'aaaaaaaa-aaaa-4aaa-8aaa-'+String(n).padStart(12,'0');
 const s:Scope={tenantId:id(1),userId:id(2),role:'TENANT_ADMIN'},cycle=id(3),member=id(4);
@@ -97,3 +97,12 @@ user={...user,role:s.role};
 transport.send=async(url,options)=>{assert.equal(options.method,'GET');assert.equal(options.cache,'no-store');assert.equal(url,'https://api.frfinance.com.br/api/v1/tenants/'+s.tenantId+'/v23/cycles/'+cycle+'/members/'+member+'/exit-request');return Response.json(exitView);};
 assert.deepEqual(await readV23(transport,s,{kind:'exit-position',cycleId:cycle,membershipId:member,policyHash:policy.policy_hash}),parseExit(exitView));
 console.log('M41840_EXIT_POSITION_NO_DEDUCTION_OR_PAYOUT=PASS');
+
+const recon={tenant_id:s.tenantId,user_id:s.userId,role:s.role,cycle_id:cycle,membership_id:member,policy_hash:policy.policy_hash,document_id:policy.document_id,mode:'HYBRID',basis:'DOCUMENTARY_CHANNEL_REVIEW',obligation_count:6,obligation_cents:6000,manual_documented_cents:1000,unpaid_cents:5000,manual_pending_cents:0,manual_contested_cents:0,active_pix_count:1,active_pix_cents:1000,terminal_pix_attempts:2,pix_obligation_count:2,historical_manual_overlap_count:1,status:'REVIEW_REQUIRED',provider_verified_cents:null,independent_statement_cents:null,bank_reconciled:false,provider_get_verified:false,manual_fallback_authorized:false,ledger_written:false,financial_effect_applied:false,payment_marked_paid:false,production_authorized:false};
+const parseRecon=(v:unknown)=>parseReconciliationPosition(v,s,cycle,member,policy.policy_hash);
+assert.equal(parseRecon(recon).unpaid_cents,5000);
+for(const patch of [{tenant_id:id(9)},{cycle_id:id(9)},{membership_id:id(9)},{policy_hash:'f'.repeat(64)},{mode:'MANUAL'},{unpaid_cents:4000},{active_pix_cents:0},{active_pix_cents:6000},{pix_obligation_count:1},{terminal_pix_attempts:0},{historical_manual_overlap_count:3},{status:'DOCUMENTARY_ONLY'},{provider_verified_cents:0},{independent_statement_cents:0},{bank_reconciled:true},{provider_get_verified:true},{manual_fallback_authorized:true},{ledger_written:true},{financial_effect_applied:true},{payment_marked_paid:true},{production_authorized:true}])assert.throws(()=>parseRecon({...recon,...patch}));
+user={...user,role:s.role};
+transport.send=async(url,options)=>{assert.equal(options.method,'GET');assert.equal(options.cache,'no-store');assert.equal(url,'https://api.frfinance.com.br/api/v1/tenants/'+s.tenantId+'/v23/cycles/'+cycle+'/members/'+member+'/reconciliation-position');return Response.json(recon);};
+assert.deepEqual(await readV23(transport,s,{kind:'reconciliation-position',cycleId:cycle,membershipId:member,policyHash:policy.policy_hash}),parseRecon(recon));
+console.log('M41910_RECONCILIATION_NO_DOUBLE_COUNT_OR_BANK_PROOF=PASS');

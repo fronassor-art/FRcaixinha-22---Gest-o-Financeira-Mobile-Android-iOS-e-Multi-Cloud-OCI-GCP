@@ -2,7 +2,7 @@ import {OnboardingGateV23} from './OnboardingGateV23';
 import React,{useEffect,useRef,useState} from 'react';
 import {authService} from '../services/authService';
 import {productTransactionalApiV23 as api} from '../services/productTransactionalApiV23';
-import type {Scope,Directory,Workspace,ContributionPosition,ExpenseSummary,CapitalDaysScenario,ClosingBasis,ExitPosition} from '../services/productTransactionalBoundaryV23';
+import type {Scope,Directory,Workspace,ContributionPosition,ExpenseSummary,CapitalDaysScenario,ClosingBasis,ExitPosition,ReconciliationPosition} from '../services/productTransactionalBoundaryV23';
 import {formatBRL} from '../services/financialEngine';
 import {ProductTransactionalFormsV23} from './ProductTransactionalFormsV23';
 const money=(n:number)=>formatBRL(n/100);
@@ -18,13 +18,14 @@ export function ProductTransactionalPanelV23(scope:Scope){
  const [capital,setCapital]=useState<CapitalDaysScenario|null>(null),[cutoff,setCutoff]=useState('');
  const [closingBasis,setClosingBasis]=useState<ClosingBasis|null>(null),[closingCutoff,setClosingCutoff]=useState('');
  const [exitPosition,setExitPosition]=useState<ExitPosition|null>(null);
+ const [reconciliation,setReconciliation]=useState<ReconciliationPosition|null>(null);
  const seq=useRef(0),mounted=useRef(true);
- useEffect(()=>{mounted.current=true;const clear=()=>{seq.current++;setDirectory(null);setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setClosingBasis(null);setClosingCutoff('');setExitPosition(null);setPosition(null);setPositionMember('');setReference('');setCycle('');setCap(false);setBusy(false);setMessage('Sessão alterada. Consulte novamente.');};
+ useEffect(()=>{mounted.current=true;const clear=()=>{seq.current++;setDirectory(null);setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setClosingBasis(null);setClosingCutoff('');setExitPosition(null);setReconciliation(null);setPosition(null);setPositionMember('');setReference('');setCycle('');setCap(false);setBusy(false);setMessage('Sessão alterada. Consulte novamente.');};
  const unsubscribe=authService.subscribe(clear);return()=>{mounted.current=false;seq.current++;unsubscribe();};},[userId,tenantId,role]);
  async function load(kind:'directory'|'workspace',page:number,id=''){
   const n=++seq.current,snapshot=authService.captureSession();
   const current=()=>mounted.current&&seq.current===n&&authService.isSessionSnapshotCurrent(snapshot);
-  setBusy(true);setMessage('');setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setClosingBasis(null);setClosingCutoff('');setExitPosition(null);setPosition(null);setPositionMember('');setReference('');
+  setBusy(true);setMessage('');setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setClosingBasis(null);setClosingCutoff('');setExitPosition(null);setReconciliation(null);setPosition(null);setPositionMember('');setReference('');
   if(kind==='directory'){setDirectory(null);setCycle('');setCap(false);}
   try{
    if(kind==='directory'){await api.capabilities(scope);if(!current())return;setCap(true);
@@ -78,13 +79,23 @@ export function ProductTransactionalPanelV23(scope:Scope){
   if(!workspace||!positionMember||!workspace.items.some(x=>x.membership_id===positionMember))return;
   const n=++seq.current,snapshot=authService.captureSession();
   const current=()=>mounted.current&&seq.current===n&&authService.isSessionSnapshotCurrent(snapshot);
-  setBusy(true);setMessage('');setExitPosition(null);
+  setBusy(true);setMessage('');setExitPosition(null);setReconciliation(null);
   try{const value=await api.exitPosition(scope,cycle,positionMember,workspace.policy.policy_hash);
    if(current()){if(value.document_id!==workspace.policy.document_id)throw Error('Documento alterado. Atualize o ciclo.');setExitPosition(value);}}
   catch(e){if(current())setMessage(e instanceof Error?e.message:'Consulta de saída indisponível.');}
   finally{if(current())setBusy(false);}
  }
- const choose=(id:string)=>{setCycle(id);setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setClosingBasis(null);setClosingCutoff('');setExitPosition(null);setOffset(0);if(id)void load('workspace',0,id);};
+ async function loadReconciliation(){
+  if(!workspace||!positionMember||!workspace.items.some(x=>x.membership_id===positionMember))return;
+  const n=++seq.current,snapshot=authService.captureSession();
+  const current=()=>mounted.current&&seq.current===n&&authService.isSessionSnapshotCurrent(snapshot);
+  setBusy(true);setMessage('');setReconciliation(null);
+  try{const value=await api.reconciliationPosition(scope,cycle,positionMember,workspace.policy.policy_hash);
+   if(current()){if(value.document_id!==workspace.policy.document_id)throw Error('Documento alterado. Atualize o ciclo.');setReconciliation(value);}}
+  catch(e){if(current())setMessage(e instanceof Error?e.message:'Conciliação documental indisponível.');}
+  finally{if(current())setBusy(false);}
+ }
+ const choose=(id:string)=>{setCycle(id);setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setClosingBasis(null);setClosingCutoff('');setExitPosition(null);setReconciliation(null);setOffset(0);if(id)void load('workspace',0,id);};
  return <section className="rounded-xl border border-emerald-200 bg-white p-4 space-y-3" aria-label="Gestão transacional V2.3">
   <h3 className="font-bold text-emerald-950">Ciclos V2.3 — servidor</h3>
   <p className="text-sm">Consulta autenticada, separada da demonstração. Abertura, aceites, adesões, recebimentos e reservas ainda não autorizados para gravação neste ambiente.</p>
@@ -108,7 +119,7 @@ export function ProductTransactionalPanelV23(scope:Scope){
    {workspace.summary&&workspace.items.length>0&&<div className="rounded-lg border border-slate-200 p-3 space-y-2 text-sm">
     <h4 className="font-semibold">Pendências de contribuições — cenário</h4>
     <p>Saldos documentados atuais comparados com a data escolhida. Não é extrato histórico, decisão de inadimplência, penalidade ou rateio.</p>
-    <label className="block">Vínculo nesta página<select className={field} disabled={busy} value={positionMember} onChange={e=>{setPositionMember(e.target.value);setPosition(null);setCapital(null);setExitPosition(null);}}><option value="">Selecione</option>{[...new Set(workspace.items.map(x=>x.membership_id))].map(id=><option key={id} value={id}>{role==='TENANT_MEMBER'?'Meu vínculo':id}</option>)}</select></label>
+    <label className="block">Vínculo nesta página<select className={field} disabled={busy} value={positionMember} onChange={e=>{setPositionMember(e.target.value);setPosition(null);setCapital(null);setExitPosition(null);setReconciliation(null);}}><option value="">Selecione</option>{[...new Set(workspace.items.map(x=>x.membership_id))].map(id=><option key={id} value={id}>{role==='TENANT_MEMBER'?'Meu vínculo':id}</option>)}</select></label>
     <label className="block">Data do cenário<input type="date" className={field} disabled={busy} min={workspace.policy.start_date} max={workspace.policy.closing} value={reference} onChange={e=>{setReference(e.target.value);setPosition(null);}}/></label>
     <button type="button" className={btn} disabled={busy||!positionMember||!reference} onClick={()=>void loadPosition()}>Consultar pendências</button>
     {position&&<div role="status" className="space-y-1"><p>Vencido não quitado: {money(position.overdue_cents)} · pendente de conferência: {money(position.pending_overdue_cents)}.</p><p>Maior atraso: {position.overdue_days} dias · competências não quitadas: {position.unpaid_competences} · maior sequência: {position.consecutive_competences}.</p><p>Limite de dias ({position.late_days}): {position.days_threshold_reached?'atingido':'não atingido'} · limite de competências ({position.late_competences}): {position.competences_threshold_reached?'atingido':'não atingido'}.</p><p className="font-medium">Nenhuma decisão de elegibilidade ou pagamento autorizada.</p></div>}
@@ -126,6 +137,12 @@ export function ProductTransactionalPanelV23(scope:Scope){
     <button type="button" className={btn} disabled={busy||!positionMember} onClick={()=>void loadExitPosition()}>Consultar posição de saída</button>
     {exitPosition&&<div role="status" className="space-y-1"><p>{exitPosition.status==='PENDING_REVIEW'?'Solicitação em revisão':'Nenhuma solicitação registrada'} · casos anteriores: {exitPosition.legacy_cases}</p>{exitPosition.request_id&&<p className="break-all">Protocolo: {exitPosition.request_id}</p>}<p>Capital documentado: {money(exitPosition.capital_documented_cents)} · obrigações programadas não pagas: {money(exitPosition.unpaid_scheduled_cents)}</p><p>Recebimentos pendentes: {money(exitPosition.pending_receipt_cents)} · contestados: {money(exitPosition.contested_receipt_cents)}</p><p>Casos de crédito não encerrados: {exitPosition.open_loan_cases} · Pix pendentes: {exitPosition.pending_pix_cases}</p><p className="font-semibold">Direitos preservados. Dedução legítima, lucro e restituição a definir; sem pagamento ou desligamento autorizado.</p></div>}
     <p>Envio de solicitação no aplicativo ainda depende da liberação transacional.</p>
+   </div>}
+   {workspace.items.length>0&&<div className="rounded-lg border p-3 space-y-2 text-sm">
+    <h4 className="font-semibold">Conciliação documental — manual e Pix</h4>
+    <p>Selecione o vínculo no painel de pendências. Tentativas Pix não são valores recebidos.</p>
+    <button type="button" className={btn} disabled={busy||!positionMember} onClick={()=>void loadReconciliation()}>Consultar conciliação documental</button>
+    {reconciliation&&<div role="status" className="space-y-1"><p>{reconciliation.status==='REVIEW_REQUIRED'?'Revisão necessária':'Somente documentação'} · {reconciliation.mode}</p><p>Obrigações: {money(reconciliation.obligation_cents)} · manual documentado: {money(reconciliation.manual_documented_cents)} · não pago: {money(reconciliation.unpaid_cents)}</p><p>Recebimentos manuais pendentes: {money(reconciliation.manual_pending_cents)} · contestados: {money(reconciliation.manual_contested_cents)}</p><p>Pix pendentes/processando: {reconciliation.active_pix_count} · valor solicitado: {money(reconciliation.active_pix_cents)}</p><p>Tentativas expiradas/rejeitadas: {reconciliation.terminal_pix_attempts} · obrigações com histórico Pix e manual: {reconciliation.historical_manual_overlap_count}</p><p className="font-semibold">Consulta Mercado Pago e extrato independente não comprovados. Nenhuma baixa, soma de tentativas ao saldo ou conversão manual autorizada por esta consulta.</p></div>}
    </div>}
    {workspace.reserves&&<div className="rounded-lg bg-slate-50 p-3 text-sm space-y-1"><h4 className="font-semibold">Reservas gerenciais</h4><p>Documentado {money(workspace.reserves.documented_cents)} · contestado {money(workspace.reserves.contested_cents)} · reservado {money(workspace.reserves.reserved_cents)}.</p><p>Não reservado {money(workspace.reserves.unreserved_documented_cents)} · déficit {money(workspace.reserves.reserve_deficit_cents)}.</p><p className="font-semibold">Disponibilidade bancária autorizada: R$ 0,00. Sem conciliação.</p></div>}
    {role==='TENANT_ADMIN'&&<div className="rounded-lg border border-slate-200 p-3 space-y-2 text-sm">

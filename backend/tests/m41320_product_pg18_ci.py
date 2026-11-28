@@ -520,12 +520,26 @@ async def main():
             await rejected(pix(obligation))
             await rejected(pix(obligation2,other))
             await rejected(pix(obligation2,t,member_b))
+            recon_path=f"/cycles/{c2}/members/{ma}/reconciliation-position"
+            initial_recon=await get(recon_path,ha)
+            assert initial_recon["status"]=="DOCUMENTARY_ONLY" and initial_recon["active_pix_count"]==0
+            assert initial_recon["provider_verified_cents"] is None and initial_recon["independent_statement_cents"] is None
+            await get(recon_path,hb,403)
+            await get(recon_path,ho,403)
             intent=await pix(obligation2)
+            active_recon=await get(recon_path,ha)
+            assert active_recon["status"]=="REVIEW_REQUIRED" and active_recon["active_pix_count"]==1 and active_recon["active_pix_cents"]==1000
+            assert active_recon["manual_documented_cents"]==0 and active_recon["unpaid_cents"]==initial_recon["unpaid_cents"]
+            assert not active_recon["manual_fallback_authorized"] and not active_recon["payment_marked_paid"]
+            assert (await get(f"/cycles/{c}/members/{ma}/reconciliation-position",ha))["active_pix_count"]==0
             await rejected(pix(obligation2))
             await post("/manual-receipts",new_receipt(obligation2,1000),h,409)
             await rejected(owner.execute("UPDATE public.pix_payment_intents SET status='LIQUIDADO_CONFIRMADO' WHERE id=$1",intent))
             await rejected(owner.execute("DELETE FROM public.pix_payment_intents WHERE id=$1",intent))
             await owner.execute("UPDATE public.pix_payment_intents SET status='EXPIRADO' WHERE id=$1",intent)
+            expired_recon=await get(recon_path)
+            assert expired_recon["active_pix_count"]==0 and expired_recon["terminal_pix_attempts"]==1
+            assert expired_recon["status"]=="REVIEW_REQUIRED" and not expired_recon["manual_fallback_authorized"]
             await rejected(owner.execute("UPDATE public.pix_payment_intents SET status='PENDENTE' WHERE id=$1",intent))
             new=(await post("/manual-receipts",new_receipt(obligation2,1000)))["receipt_id"]
             await rejected(pix(obligation2))
@@ -541,6 +555,16 @@ async def main():
             await get(opts(c2,"CONTEST"),hb,403)
             await get(opts(c2,"CONTEST"),ho,403)
             await rejected(pix(obligation2))
+            reconc=await get(recon_path,ha)
+            assert reconc["manual_documented_cents"]==1000 and reconc["terminal_pix_attempts"]==1
+            assert reconc["historical_manual_overlap_count"]==1 and reconc["pix_obligation_count"]==1
+            assert reconc["active_pix_cents"]==0 and reconc["unpaid_cents"]==reconc["obligation_cents"]-1000
+            assert not reconc["bank_reconciled"] and not reconc["ledger_written"] and reconc["provider_verified_cents"] is None
+            view=dict(op="RECON_VIEW",raw=reconc,scope={"userId":str(member_a),"tenantId":str(t),"role":"TENANT_MEMBER"},cycle=c2,member=str(ma),policyHash=reconc["policy_hash"])
+            proc=await asyncio.to_thread(subprocess.run,[str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],input=json.dumps(view),text=True,capture_output=True,cwd=root,timeout=30)
+            assert proc.returncode==0,"M41910_MOBILE_RECON_REJECTED"
+            assert json.loads(proc.stdout)["historical_manual_overlap_count"]==1
+            print("M41910_CANONICAL_PIX_MANUAL_RECONCILIATION_NO_SETTLEMENT=PASS")
             # M41840: existing lifecycle queue, no membership or ledger change.
             xp=f"/cycles/{c2}/members/{ma}/exit-request"
             initial_exit=await get(xp,ha)

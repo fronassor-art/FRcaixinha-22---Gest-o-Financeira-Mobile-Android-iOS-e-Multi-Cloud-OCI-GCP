@@ -1256,6 +1256,65 @@ BEGIN
  'rights_preserved',true,'membership_changed',false,'financial_effect_applied',false,'bank_reconciled',false,'payout_authorized',false,'production_authorized',false);
 END $$;
 
+-- M41910: documentary cross-channel reconciliation, not settlement.
+CREATE FUNCTION public.fr_v23_reconciliation_position(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE s record;v jsonb;mode_name text;due bigint;paid bigint;obligations bigint;
+ active_count bigint;active_cents bigint;terminal_count bigint;intent_obligations bigint;
+ historical_manual_overlap bigint;pending bigint;contested bigint;
+BEGIN
+ SELECT * INTO STRICT s FROM public.fr_v23_exit_scope(p_token,p_tenant,p_cycle,p_member);
+ -- Same tenant lock as manual recording/review and canonical intent exclusion.
+ v:=public.fr_v23_capital_days_scenario(p_token,p_tenant,p_cycle,p_member,s.closing+1);
+ SELECT p.mode INTO STRICT mode_name FROM public.fr_v23_policy p WHERE p.tenant_id=p_tenant AND p.cycle_id=p_cycle;
+ SELECT count(*),coalesce(sum(c.amount_due)*100,0)::bigint,coalesce(sum(c.amount_paid)*100,0)::bigint
+ INTO obligations,due,paid FROM public.contributions c
+ WHERE c.tenant_id=p_tenant AND c.cycle_id=p_cycle AND c.membership_id=p_member;
+ IF paid<>(v->>'current_capital_cents')::bigint OR paid<0 OR paid>due THEN
+ RAISE EXCEPTION 'unexplained balance' USING ERRCODE='23514'; END IF;
+ pending:=(v->>'current_pending_cents')::bigint;
+ contested:=(v->>'current_contested_cents')::bigint;
+ -- Reject inconsistent canonical history, even if a privileged fixture writer bypassed checks.
+ IF EXISTS(SELECT 1 FROM public.pix_payment_intents pi
+ JOIN public.contributions c ON c.id=pi.contribution_id
+ JOIN public.memberships m ON m.id=c.membership_id
+ WHERE c.tenant_id=p_tenant AND c.cycle_id=p_cycle AND c.membership_id=p_member
+ AND (pi.tenant_id IS DISTINCT FROM c.tenant_id OR pi.payer_user_id IS DISTINCT FROM m.user_id
+ OR pi.loan_installment_id IS NOT NULL OR pi.amount_cents<=0 OR mode_name='MANUAL'
+ OR pi.status NOT IN ('PENDENTE','PROCESSANDO','EXPIRADO','REJEITADO')
+ OR pi.reconciled_at IS NOT NULL OR pi.reconciliation_proof IS NOT NULL))
+ THEN RAISE EXCEPTION 'unsupported Pix evidence' USING ERRCODE='23514'; END IF;
+ IF EXISTS(SELECT 1 FROM public.contributions c
+ JOIN public.pix_payment_intents pi ON pi.contribution_id=c.id
+ WHERE c.tenant_id=p_tenant AND c.cycle_id=p_cycle AND c.membership_id=p_member
+ AND pi.status IN ('PENDENTE','PROCESSANDO')
+ AND (pi.amount_cents>(c.amount_due-c.amount_paid)*100
+ OR EXISTS(SELECT 1 FROM public.fr_v23_receipts re WHERE re.contribution_id=c.id AND public.fr_v23_state(re.id)<>'REVERSED')
+ OR EXISTS(SELECT 1 FROM public.pix_payment_intents p2 WHERE p2.contribution_id=c.id AND p2.id<>pi.id AND p2.status IN ('PENDENTE','PROCESSANDO'))))
+ THEN RAISE EXCEPTION 'overlapping unresolved payment channels' USING ERRCODE='23514'; END IF;
+ SELECT count(*) FILTER(WHERE pi.status IN ('PENDENTE','PROCESSANDO')),
+ coalesce(sum(pi.amount_cents) FILTER(WHERE pi.status IN ('PENDENTE','PROCESSANDO')),0),
+ count(*) FILTER(WHERE pi.status IN ('EXPIRADO','REJEITADO')),count(DISTINCT pi.contribution_id)
+ INTO active_count,active_cents,terminal_count,intent_obligations
+ FROM public.pix_payment_intents pi JOIN public.contributions c ON c.id=pi.contribution_id
+ WHERE c.tenant_id=p_tenant AND c.cycle_id=p_cycle AND c.membership_id=p_member;
+ SELECT count(*) INTO historical_manual_overlap FROM public.contributions c
+ WHERE c.tenant_id=p_tenant AND c.cycle_id=p_cycle AND c.membership_id=p_member
+ AND EXISTS(SELECT 1 FROM public.pix_payment_intents pi WHERE pi.contribution_id=c.id AND pi.status IN ('EXPIRADO','REJEITADO'))
+ AND EXISTS(SELECT 1 FROM public.fr_v23_receipts re WHERE re.contribution_id=c.id AND public.fr_v23_state(re.id)<>'REVERSED');
+ -- Terminal intent amounts are deliberately NOT summed or treated as independent proof.
+ RETURN jsonb_build_object('tenant_id',p_tenant,'user_id',s.actor,'role',s.role_name,'cycle_id',p_cycle,
+ 'membership_id',p_member,'policy_hash',s.policy_hash,'document_id',s.document_id,'mode',mode_name,
+ 'basis','DOCUMENTARY_CHANNEL_REVIEW','obligation_count',obligations,'obligation_cents',due,
+ 'manual_documented_cents',paid,'unpaid_cents',due-paid,'manual_pending_cents',pending,'manual_contested_cents',contested,
+ 'active_pix_count',active_count,'active_pix_cents',active_cents,'terminal_pix_attempts',terminal_count,
+ 'pix_obligation_count',intent_obligations,'historical_manual_overlap_count',historical_manual_overlap,
+ 'status',CASE WHEN active_count>0 OR terminal_count>0 OR pending>0 OR contested>0 THEN 'REVIEW_REQUIRED' ELSE 'DOCUMENTARY_ONLY' END,
+ 'provider_verified_cents',NULL,'independent_statement_cents',NULL,'bank_reconciled',false,
+ 'provider_get_verified',false,'manual_fallback_authorized',false,'ledger_written',false,'financial_effect_applied',false,
+ 'payment_marked_paid',false,'production_authorized',false);
+END $$;
+
 -- M41380: minimal, paginated selection references, candidate CI only.
 CREATE FUNCTION public.fr_v23_form_options(p_token text,p_tenant uuid,p_cycle uuid,p_kind text,p_offset int)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
@@ -1400,5 +1459,6 @@ GRANT EXECUTE ON FUNCTION public.fr_v23_cycle(text,uuid,uuid,date,date,date,date
  public.fr_v23_expense_event(text,uuid,uuid,uuid,text,uuid,bigint,date,text,text),public.fr_v23_expense_summary(text,uuid,uuid),
  public.fr_v23_capital_days_scenario(text,uuid,uuid,uuid,date),
  public.fr_v23_closing_basis(text,uuid,uuid,date),
- public.fr_v23_exit_request(text,uuid,uuid,uuid,uuid,text),public.fr_v23_exit_position(text,uuid,uuid,uuid) TO frcaixinha_pg18_app;
+ public.fr_v23_exit_request(text,uuid,uuid,uuid,uuid,text),public.fr_v23_exit_position(text,uuid,uuid,uuid),
+ public.fr_v23_reconciliation_position(text,uuid,uuid,uuid) TO frcaixinha_pg18_app;
 COMMIT;

@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import {parseAdminReauthentication,parseAdministratorReadiness,parseMemberReauthentication} from '../services/administratorReadinessV23';
 import {preliminaryContext,parsePreliminaryJourney} from '../services/preliminaryJourneyV23';
 import {webcrypto} from 'node:crypto';
-import {parseWorkspace,parseFormOptions,parseContributionPosition,parseExpenseSummary,parseCapitalDaysScenario,parseClosingBasis,parseExitPosition} from '../services/productTransactionalBoundaryV23';
+import {parseWorkspace,parseFormOptions,parseContributionPosition,parseExpenseSummary,parseCapitalDaysScenario,parseClosingBasis,parseExitPosition,parseReconciliationPosition} from '../services/productTransactionalBoundaryV23';
 import {prepareSelectedV23} from '../services/productTransactionalSelectionV23';
 import {masterInviteForm,adminBForm,memberInviteForm,invitationProofForm,registrationForm,checkoutForm} from '../services/onboardingFormsV23';
 if(!globalThis.crypto)Object.defineProperty(globalThis,'crypto',{value:webcrypto});
@@ -23,6 +23,7 @@ try{
   case 'MEMBER_REAUTH_VIEW':{const c=parseMemberReauthentication(x.raw,x.scope);request=c.identity;c.discard();break;}
   case 'ADMIN_REAUTH_VIEW':{const c=parseAdminReauthentication(x.raw,x.scope);request=c.identity;c.discard();break;}
   case 'ADMIN_READINESS_VIEW':request=await parseAdministratorReadiness(x.raw,x.scope,x.id);break;
+  case 'RECON_VIEW':request=parseReconciliationPosition(x.raw,x.scope,x.cycle,x.member,x.policyHash);break;
   case 'EXIT_VIEW':request=parseExitPosition(x.raw,x.scope,x.cycle,x.member,x.policyHash);break;
   case 'CLOSING_BASIS_VIEW':request=parseClosingBasis(x.raw,x.scope,x.cycle,x.cutoff,x.policyHash);break;
   case 'CAPITAL_DAYS_VIEW':request=parseCapitalDaysScenario(x.raw,x.scope,x.cycle,x.member,x.cutoff,x.policyHash);break;

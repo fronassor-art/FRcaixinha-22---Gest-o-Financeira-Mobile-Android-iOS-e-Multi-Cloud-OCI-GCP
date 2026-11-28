@@ -124,6 +124,20 @@ export function parseExitPosition(v:unknown,s:Scope,cycle:string,member:string,p
  return Object.freeze({request_id:request,document_id:uuid(x.document_id),legacy_cases:legacy,status,capital_documented_cents:capital,scheduled_obligation_cents:due,unpaid_scheduled_cents:unpaid,pending_receipt_cents:pending,contested_receipt_cents:contested,open_loan_cases:num(x.open_loan_cases),pending_pix_cases:num(x.pending_pix_cases),legitimate_deduction_cents:null,restitution_due_cents:null,member_profit_cents:null,rights_preserved:true as const,membership_changed:false as const,financial_effect_applied:false as const,bank_reconciled:false as const,payout_authorized:false as const,production_authorized:false as const});
 }
 export type ExitPosition=ReturnType<typeof parseExitPosition>;
+export function parseReconciliationPosition(v:unknown,s:Scope,cycle:string,member:string,policyHash:string){
+ const x=exact(v,'tenant_id user_id role cycle_id membership_id policy_hash document_id mode basis obligation_count obligation_cents manual_documented_cents unpaid_cents manual_pending_cents manual_contested_cents active_pix_count active_pix_cents terminal_pix_attempts pix_obligation_count historical_manual_overlap_count status provider_verified_cents independent_statement_cents bank_reconciled provider_get_verified manual_fallback_authorized ledger_written financial_effect_applied payment_marked_paid production_authorized');
+ sameScope(x,s);
+ if(uuid(x.cycle_id)!==uuid(cycle)||uuid(x.membership_id)!==uuid(member)||hash(x.policy_hash)!==hash(policyHash)||x.basis!=='DOCUMENTARY_CHANNEL_REVIEW')fail();
+ for(const k of ['bank_reconciled','provider_get_verified','manual_fallback_authorized','ledger_written','financial_effect_applied','payment_marked_paid','production_authorized'])off(x[k]);
+ if(x.provider_verified_cents!==null||x.independent_statement_cents!==null)fail();
+ const mode=one(x.mode,['MANUAL','MERCADO_PAGO','HYBRID']);
+ const n=num(x.obligation_count),due=num(x.obligation_cents),paid=num(x.manual_documented_cents),unpaid=num(x.unpaid_cents),pending=num(x.manual_pending_cents),contested=num(x.manual_contested_cents);
+ const active=num(x.active_pix_count),activeCents=num(x.active_pix_cents),terminal=num(x.terminal_pix_attempts),pixOb=num(x.pix_obligation_count),overlap=num(x.historical_manual_overlap_count);
+ const status=one(x.status,['DOCUMENTARY_ONLY','REVIEW_REQUIRED']);
+ if(paid>due||unpaid!==due-paid||contested>paid||activeCents>unpaid||((active===0)!==(activeCents===0))||activeCents<active||active>pixOb||pixOb>n||pixOb>active+terminal||overlap>terminal||overlap>pixOb||overlap+active>pixOb||(mode==='MANUAL'&&pixOb!==0)||(mode==='MERCADO_PAGO'&&(paid!==0||pending!==0||contested!==0))||((status==='REVIEW_REQUIRED')!==(active>0||terminal>0||pending>0||contested>0)))fail();
+ return Object.freeze({document_id:uuid(x.document_id),mode,status,obligation_count:n,obligation_cents:due,manual_documented_cents:paid,unpaid_cents:unpaid,manual_pending_cents:pending,manual_contested_cents:contested,active_pix_count:active,active_pix_cents:activeCents,terminal_pix_attempts:terminal,pix_obligation_count:pixOb,historical_manual_overlap_count:overlap,provider_verified_cents:null,independent_statement_cents:null,bank_reconciled:false as const,provider_get_verified:false as const,manual_fallback_authorized:false as const,ledger_written:false as const,financial_effect_applied:false as const,payment_marked_paid:false as const,production_authorized:false as const});
+}
+export type ReconciliationPosition=ReturnType<typeof parseReconciliationPosition>;
 export type Directory=ReturnType<typeof parseDirectory>;
 export type Workspace=ReturnType<typeof parseWorkspace>;
 export type OptionKind='DOCUMENT'|'ADMIT'|'CONFIRM'|'REVERSE'|'CONTEST'|'RELEASE';
@@ -145,7 +159,7 @@ export function parseFormOptions(v:unknown,s:Scope,kind:OptionKind,cycle:string|
  return {kind,cycle_id:cycle===null?null:uuid(cycle),scope:{userId:uuid(s.userId),tenantId:uuid(s.tenantId),role:s.role},items,has_more:p.has_more,offset};
 }
 export type FormOptions=ReturnType<typeof parseFormOptions>;
-type Read={kind:'exit-position';cycleId:string;membershipId:string;policyHash:string}|{kind:'closing-basis';cycleId:string;cutoff:string;policyHash:string}|{kind:'capital-days';cycleId:string;membershipId:string;cutoff:string;policyHash:string}|{kind:'expenses';cycleId:string}|{kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
+type Read={kind:'reconciliation-position';cycleId:string;membershipId:string;policyHash:string}|{kind:'exit-position';cycleId:string;membershipId:string;policyHash:string}|{kind:'closing-basis';cycleId:string;cutoff:string;policyHash:string}|{kind:'capital-days';cycleId:string;membershipId:string;cutoff:string;policyHash:string}|{kind:'expenses';cycleId:string}|{kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
 export async function readV23(t:Transport,s:Scope,q:Read){
  const tenant=uuid(s.tenantId),userId=uuid(s.userId);if(s.role!=='TENANT_ADMIN'&&s.role!=='TENANT_MEMBER')fail();
  const snapshot=t.captureSession(),u=t.getUser();if(!snapshot.token||!u||!t.isCurrent(snapshot)||uuid(u.id)!==userId||!u.tenantId||uuid(u.tenantId)!==tenant||u.role!==s.role)throw Error('Sessão ou caixinha alterada.');
@@ -153,6 +167,7 @@ export async function readV23(t:Transport,s:Scope,q:Read){
  let path='/capabilities';if(q.kind==='directory')path='/cycles?offset='+num(q.offset,0,10000);if(q.kind==='workspace')path='/cycles/'+uuid(q.cycleId)+'/workspace?offset='+num(q.offset,0,10000);
  if(q.kind==='expenses'){if(s.role!=='TENANT_ADMIN')fail();path='/cycles/'+uuid(q.cycleId)+'/expenses';}
  if(q.kind==='closing-basis'){if(s.role!=='TENANT_ADMIN')fail();path='/cycles/'+uuid(q.cycleId)+'/closing-basis?cutoff_exclusive='+date(q.cutoff);}
+ if(q.kind==='reconciliation-position')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/reconciliation-position';
  if(q.kind==='exit-position')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/exit-request';
  if(q.kind==='capital-days')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/capital-days-scenario?cutoff_exclusive='+date(q.cutoff);
  if(q.kind==='position')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/contribution-position?reference_date='+date(q.reference);
@@ -169,5 +184,5 @@ export async function readV23(t:Transport,s:Scope,q:Read){
  if(res.status===404)throw Error('Rota V2.3 ausente (HTTP 404). Verifique a versão do servidor.');
  if(!res.ok)throw Error('Consulta V2.3 recusada (HTTP '+res.status+').');
  const v:unknown=await res.json();if(!t.isCurrent(snapshot))throw Error('Sessão alterada durante consulta.');
- return q.kind==='exit-position'?parseExitPosition(v,s,q.cycleId,q.membershipId,q.policyHash):q.kind==='closing-basis'?parseClosingBasis(v,s,q.cycleId,q.cutoff,q.policyHash):q.kind==='capital-days'?parseCapitalDaysScenario(v,s,q.cycleId,q.membershipId,q.cutoff,q.policyHash):q.kind==='expenses'?parseExpenseSummary(v,s,q.cycleId):q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
+ return q.kind==='reconciliation-position'?parseReconciliationPosition(v,s,q.cycleId,q.membershipId,q.policyHash):q.kind==='exit-position'?parseExitPosition(v,s,q.cycleId,q.membershipId,q.policyHash):q.kind==='closing-basis'?parseClosingBasis(v,s,q.cycleId,q.cutoff,q.policyHash):q.kind==='capital-days'?parseCapitalDaysScenario(v,s,q.cycleId,q.membershipId,q.cutoff,q.policyHash):q.kind==='expenses'?parseExpenseSummary(v,s,q.cycleId):q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
 }

@@ -213,6 +213,12 @@ async def exit_request(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,p:ExitInp
     return await call(conn.fetchrow("SELECT public.fr_v23_exit_request($1,$2,$3,$4,$5,$6) AS request_id",
         bearer_token(request),tenant_id,cycle_id,membership_id,p.request_id,p.policy_hash))
 
+@router.get("/cycles/{cycle_id}/members/{membership_id}/reconciliation-position")
+async def reconciliation_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+    row=await call(conn.fetchrow("SELECT public.fr_v23_reconciliation_position($1,$2,$3,$4)::text AS payload",
+        bearer_token(request),tenant_id,cycle_id,membership_id))
+    return readback_payload(row)
+
 @router.get("/cycles/{cycle_id}/members/{membership_id}/exit-request")
 async def exit_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_exit_position($1,$2,$3,$4)::text AS payload",
