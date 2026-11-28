@@ -131,3 +131,116 @@ def test_health_is_inert_no_real_oci_or_database():
     assert d["oci_staging_deployed"] is False
     assert d["financial_closing_authorized"] is False
     assert d["real_payments_enabled"] is False
+
+
+# M42050: exercise the actual writer with synthetic executables, never a DB.
+def _m42050_backup_fixture(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    bindir=tmp_path/"fake-bin"
+    bindir.mkdir()
+    pg=bindir/"pg_dump"
+    pg.write_text("""#!/bin/sh
+if [ -n "$MOCK_BARRIER" ]; then
+  touch "$MOCK_BARRIER/$" || exit 91
+  while :; do
+    set -- "$MOCK_BARRIER"/*
+    [ "$#" -ge 4 ] && break
+    sleep 0.02
+  done
+fi
+printf 'SYNTHETIC-DUMP-%s' "$"
+exit "${MOCK_DUMP_EXIT:-0}"
+""")
+    enc=bindir/"age"
+    enc.write_text("""#!/bin/sh
+[ "$1" = --recipient ] && [ "$3" = --output ] || exit 99
+if [ "$MOCK_EMPTY" = 1 ]; then
+  cat >/dev/null
+  : > "$4"
+else
+  { printf 'SYNTHETIC-ENCRYPTED:'; cat; } > "$4"
+fi
+exit "${MOCK_AGE_EXIT:-0}"
+""")
+    pg.chmod(0o700)
+    enc.chmod(0o700)
+    root=Path(__file__).resolve().parents[2]
+    script=root/"backend/scripts/backup_age.sh"
+    output=tmp_path/"backup.age"
+    env={**os.environ,"PATH":str(bindir)+os.pathsep+os.environ["PATH"],
+         "PGDATABASE":"ci-no-connection","AGE_RECIPIENT":"synthetic",
+         "BACKUP_OUTPUT":str(output),"MOCK_DUMP_EXIT":"0",
+         "MOCK_AGE_EXIT":"0","MOCK_EMPTY":"0","MOCK_BARRIER":""}
+    return script,output,env
+
+
+def _m42050_run(script,env):
+    import subprocess
+    return subprocess.run(["bash",str(script)],env=env,capture_output=True,
+                          text=True,timeout=10,check=False)
+
+
+def _m42050_no_temp(output):
+    assert not list(output.parent.glob(".frfinance-backup.*"))
+
+
+def test_m42050_encrypted_publication_preserves_foreign_partial(tmp_path,monkeypatch):
+    script,out,env=_m42050_backup_fixture(tmp_path,monkeypatch)
+    partial=out.with_suffix(".age.partial")
+    partial.write_bytes(b"foreign")
+    result=_m42050_run(script,env)
+    assert result.returncode==0, result.stderr
+    assert out.read_bytes().startswith(b"SYNTHETIC-ENCRYPTED:SYNTHETIC-DUMP-")
+    assert out.stat().st_mode & 0o777 == 0o600
+    assert partial.read_bytes()==b"foreign"
+    _m42050_no_temp(out)
+
+
+@pytest.mark.parametrize("change",[
+    {"MOCK_DUMP_EXIT":"7"},{"MOCK_AGE_EXIT":"8"},{"MOCK_EMPTY":"1"},
+])
+def test_m42050_partial_or_empty_pipeline_never_publishes(tmp_path,monkeypatch,change):
+    script,out,env=_m42050_backup_fixture(tmp_path,monkeypatch)
+    result=_m42050_run(script,{**env,**change})
+    assert result.returncode!=0
+    assert not out.exists()
+    assert "Backup age criado" not in result.stdout
+    _m42050_no_temp(out)
+
+
+@pytest.mark.parametrize("kind",["file","directory","dangling_symlink"])
+def test_m42050_existing_destination_never_replaced(tmp_path,monkeypatch,kind):
+    script,out,env=_m42050_backup_fixture(tmp_path,monkeypatch)
+    missing=tmp_path/"missing"
+    if kind=="file":
+        out.write_bytes(b"original")
+    elif kind=="directory":
+        out.mkdir()
+    else:
+        out.symlink_to(missing)
+    result=_m42050_run(script,env)
+    assert result.returncode!=0
+    assert "Backup age criado" not in result.stdout
+    if kind=="file":
+        assert out.read_bytes()==b"original"
+    elif kind=="directory":
+        assert out.is_dir() and not list(out.iterdir())
+    else:
+        assert out.is_symlink() and not missing.exists()
+    _m42050_no_temp(out)
+
+
+def test_m42050_concurrent_same_target_has_exactly_one_success(tmp_path,monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    script,out,env=_m42050_backup_fixture(tmp_path,monkeypatch)
+    barrier=tmp_path/"barrier"
+    barrier.mkdir()
+    env["MOCK_BARRIER"]=str(barrier)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results=list(pool.map(lambda _: _m42050_run(script,env),range(4)))
+    assert len(list(barrier.iterdir()))==4
+    assert sum(r.returncode==0 for r in results)==1
+    assert sum("Backup age criado" in r.stdout for r in results)==1
+    assert out.read_bytes().startswith(b"SYNTHETIC-ENCRYPTED:SYNTHETIC-DUMP-")
+    _m42050_no_temp(out)
