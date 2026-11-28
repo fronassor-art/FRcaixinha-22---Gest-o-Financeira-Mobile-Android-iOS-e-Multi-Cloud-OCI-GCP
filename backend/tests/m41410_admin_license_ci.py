@@ -10,7 +10,7 @@ from app.admin_license_onboarding_ci import (stage_admin_invite_ci,register_admi
 from m41400_cycle_identity_ci import connection,reject
 from m41420_onboarding_http_ci import client_for,post,get
 from hashlib import sha256
-from m41440_onboarding_form_bridge_ci import form_request,scope_of
+from m41440_onboarding_form_bridge_ci import form_request,scope_of,administrator_view
 from uuid import UUID
 from m41450_preliminary_session_ci import begin,login,journey
 from app.preliminary_token_ci import preliminary_digest
@@ -248,4 +248,34 @@ def accept_b_and_member(phase, tenant, admin_raw, doc, b_hash, cycle=None, diges
         print('M41430_SCOPED_DOCUMENT_TERMS_OFFERS_STATUS=PASS')
         print('M41440_MOBILE_FORMS_CANONICAL_HTTP_PG18=PASS')
         assert conn.execute("SELECT count(*) FROM public.contributions WHERE membership_id=%s",(member,)).fetchone()[0]==0
-        return person,member
+        # M41700: no owner INSERT of a member session. Use the existing independent
+        # verifier and issuer with exact active membership and consent.
+        email=conn.execute("SELECT email FROM public.users WHERE id=%s",(person,)).fetchone()[0]
+        login_body=dict(email=email,password=body["password"],tenant=str(tenant))
+        def authenticate(payload,expected=200):
+            res=client.post("/v23/onboarding/member/reauthenticate",json=payload)
+            assert res.status_code==expected and res.headers["cache-control"]=="no-store"
+            assert body["password"] not in res.text
+            result=res.json()
+            if expected!=200:
+                assert "session_token" not in result
+                return None
+            scope=dict(user_id=str(person),tenant_id=str(tenant))
+            assert administrator_view("MEMBER_REAUTH_VIEW",raw=result,scope=scope)=={
+                **scope,"role":"TENANT_MEMBER","ci_only":True,"production_authorized":False}
+            return result["session_token"]
+        authenticate({**login_body,"password":"M41700-invalid-password"},403)
+        authenticate({**login_body,"tenant":str(uuid4())},403)
+        admin_attempt=client.post("/v23/onboarding/admin/reauthenticate",json=login_body)
+        assert admin_attempt.status_code==403 and "session_token" not in admin_attempt.json()
+        assert conn.execute("SELECT count(*) FROM public.sessions WHERE user_id=%s",(person,)).fetchone()[0]==0
+        raw=authenticate(login_body)
+        assert conn.execute("SELECT active_role,active_tenant_id FROM public.sessions WHERE token_hash=%s",(hash_token(raw),)).fetchone()==("TENANT_MEMBER",tenant)
+        post(client,f"/tenants/{tenant}/administrator-logout",{},raw,403)
+        post(client,f"/tenants/{uuid4()}/member-logout",{},raw,403)
+        post(client,f"/tenants/{tenant}/member-logout",{},admin_raw,403)
+        assert post(client,f"/tenants/{tenant}/member-logout",{},raw)["revoked"] is True
+        assert conn.execute("SELECT revoked_at IS NOT NULL FROM public.sessions WHERE token_hash=%s",(hash_token(raw),)).fetchone()[0]
+        post(client,f"/tenants/{tenant}/member-logout",{},raw,403)
+        fresh=authenticate(login_body)
+        return person,member,fresh,raw

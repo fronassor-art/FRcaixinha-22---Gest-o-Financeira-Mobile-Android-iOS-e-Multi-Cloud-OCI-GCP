@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash,webcrypto} from 'node:crypto';
-import {parseAdminReauthentication,parseAdministratorReadiness} from '../services/administratorReadinessV23';
+import {parseAdminReauthentication,parseAdministratorReadiness,parseMemberReauthentication} from '../services/administratorReadinessV23';
 if(!globalThis.crypto)Object.defineProperty(globalThis,'crypto',{value:webcrypto});
 const id=(n:number)=>'aaaaaaaa-aaaa-4aaa-8aaa-'+String(n).padStart(12,'0');
 const scope={user_id:id(1),tenant_id:id(2)};
@@ -28,3 +28,17 @@ for(const patch of [{acceptance_id:null},{state:'ACTIVE'},{role:'TENANT_MEMBER'}
 await assert.rejects(parseAdministratorReadiness(required,scope,id(9)));
 await assert.rejects(parseAdministratorReadiness({...required,acceptance_id:id(4)},scope,id(3)));
 console.log('M41460_MOBILE_ADMIN_REAUTH_CONTRACT_B_READINESS=PASS');
+
+const memberLogin={...login,role:'TENANT_MEMBER'};
+const member=parseMemberReauthentication(memberLogin,scope,()=>now);
+assert.equal(member.authorization(),'Bearer '+login.session_token);
+assert.equal(member.identity.role,'TENANT_MEMBER');
+assert.ok(!JSON.stringify(member).includes(login.session_token));
+assert.throws(()=>parseAdminReauthentication(memberLogin,scope,()=>now));
+for(const patch of [{role:'MASTER'},{role:'TENANT_ADMIN'},{user_id:id(9)},{tenant_id:id(9)},
+ {production_authorized:true},{ci_only:false},{session_token:'frp_'+'a'.repeat(39)},{expires_at:'2026-11-27T16:00:00Z'}])
+ assert.throws(()=>parseMemberReauthentication({...memberLogin,...patch},scope,()=>now));
+member.discard();assert.throws(()=>member.authorization());
+const expiring=parseMemberReauthentication(memberLogin,scope,()=>now);
+now+=900000;assert.throws(()=>expiring.authorization());
+console.log('M41700_MEMBER_SESSION_SCOPE_EXPIRY_NO_STORAGE=PASS');

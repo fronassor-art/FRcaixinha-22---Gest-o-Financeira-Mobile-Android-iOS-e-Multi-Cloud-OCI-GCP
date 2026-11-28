@@ -159,6 +159,15 @@ def administrator_readiness(tenant:UUID,document_id:UUID,request:Request,execute
 def administrator_logout(tenant:UUID,request:Request,execute=Depends(unreleased_onboarding)):
     return execute("ADMIN_LOGOUT",bearer_token(request),dict(tenant=tenant))
 
+# M41700: member session candidate; default executor stays unconditional 503.
+@router.post("/member/reauthenticate")
+def member_reauthenticate(p:AdministratorReauthenticationInput,execute=Depends(unreleased_onboarding)):
+    return execute("MEMBER_REAUTHENTICATE",None,p.model_dump())
+
+@router.post("/tenants/{tenant}/member-logout")
+def member_logout(tenant:UUID,request:Request,execute=Depends(unreleased_onboarding)):
+    return execute("MEMBER_LOGOUT",bearer_token(request),dict(tenant=tenant))
+
 # M41490: no reviewer or payment-provider fields on the mobile-facing contract.
 class RenewalInput(DocumentInput):
     request_id: UUID

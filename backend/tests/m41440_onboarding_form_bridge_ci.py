@@ -29,7 +29,7 @@ def preliminary_view(op,**kw):
     return result
 
 def administrator_view(op,**kw):
-    assert op in ("ADMIN_REAUTH_VIEW","ADMIN_READINESS_VIEW")
+    assert op in ("ADMIN_REAUTH_VIEW","ADMIN_READINESS_VIEW","MEMBER_REAUTH_VIEW")
     result=_invoke(op,**kw)
     assert result["ci_only"] is True and result["production_authorized"] is False
     return result

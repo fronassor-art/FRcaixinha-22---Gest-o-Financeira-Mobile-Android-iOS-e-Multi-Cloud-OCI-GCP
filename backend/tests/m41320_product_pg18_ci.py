@@ -448,12 +448,21 @@ async def main():
                 nc=opened.json()["cycle_id"]
                 assert (await client.get(ap+f"/cycles/{nc}/workspace",headers=ho)).status_code==403
                 assert (await client.get(ap+"/cycles",headers=ah)).json()["items"][0]["cycle_id"]==nc
-                person,mid=await asyncio.to_thread(accept_b_and_member,"MEMBER",new_tenant,admin_raw,doc_b,b_hash,UUID(nc),digest)
-                mh=await token(new_tenant,person,"TENANT_MEMBER")
+                person,mid,member_raw,revoked_raw=await asyncio.to_thread(accept_b_and_member,"MEMBER",new_tenant,admin_raw,doc_b,b_hash,UUID(nc),digest)
+                mh={"Authorization":"Bearer "+member_raw}
+                assert (await client.get(ap+"/cycles",headers={"Authorization":"Bearer "+revoked_raw})).status_code==403
+                assert (await client.get(prefix+"/cycles",headers=mh)).status_code==403
+                before=await client.get(ap+f"/cycles/{nc}/workspace",headers=mh)
+                assert before.status_code==200 and before.json()["items"]==[] and before.json()["summary"] is None
+                assert (await client.post(ap+f"/cycles/{nc}/admissions",json=dict(membership_id=str(mid),joined="2027-01-10",quotas=2),headers=mh)).status_code==403
                 assert (await client.get(ap+"/cycles",headers=mh)).json()["items"][0]["membership_state"]=="CONSENTED"
                 admitted=await client.post(ap+f"/cycles/{nc}/admissions",json=dict(membership_id=str(mid),joined="2027-01-10",quotas=2),headers=ah)
                 assert admitted.status_code==200,admitted.text
                 assert admitted.json()["obligations"]==11
+                after=await client.get(ap+f"/cycles/{nc}/workspace",headers=mh)
+                assert after.status_code==200 and len(after.json()["items"])==11
+                assert all(x["membership_id"]==str(mid) for x in after.json()["items"])
+                assert after.json()["reserves"] is None
                 from m41480_saas_renewal_ci import exercise as exercise_renewal
                 # asyncpg UUID objects can be subclasses of uuid.UUID. At this
                 # trusted fixture boundary normalize to the native UUID expected
@@ -464,6 +473,7 @@ async def main():
             await owner.execute("UPDATE public.sessions SET revoked_at=now() WHERE token_hash=encode(public.digest($1,'sha256'),'hex')",h["Authorization"].split()[1])
             await post("/manual-receipts",selected,h,403)
             await get("/form-options",h,403)
+        print("M41700_MEMBER_PASSWORD_PROOF_SESSION_ADMISSION_SCOPE_LOGOUT=PASS")
         print("M41660_ANDROID_SELECTED_RECEIPT_CONFIRM_HTTP_PG18_DISPOSABLE=PASS")
         print("M41320_CANONICAL_PG18_API_CYCLE_ADMISSION_MANUAL_CONCURRENCY=PASS")
         print("M41330_CANONICAL_LEDGER_CYCLE_SCOPE_SUMMARIES_REVERSAL=PASS")

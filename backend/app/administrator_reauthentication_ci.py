@@ -45,15 +45,17 @@ def _proof(verifier,actor,fingerprint):
                      "VALUES(%s,%s,%s,now()+interval '60 seconds')",(digest,actor,fingerprint))
     return raw
 
-def _issue(issuer,actor,tenant,proof,key):
+def _issue(issuer,actor,tenant,proof,key,role="TENANT_ADMIN"):
+    if role not in ("TENANT_ADMIN","TENANT_MEMBER"):
+        raise LifecycleDenied("Papel de autenticação incompatível.")
     raw,_=generate_session_token()
     with issuer.transaction():
         if not issuer.execute("SELECT public.auth_issue_pending_session(%s,%s,%s)",(actor,raw,proof)).fetchone()[0]:
             raise LifecycleDenied("Prova de autenticação indisponível.")
         links=issuer.execute("SELECT tenant_id,role FROM public.auth_active_memberships(%s)",(raw,)).fetchall()
-        if links.count((tenant,"TENANT_ADMIN"))!=1:
+        if links.count((tenant,role))!=1:
             raise LifecycleDenied("Vínculo indisponível.")
-        expiry=issuer.execute("SELECT public.auth_promote_pending_session(%s,'TENANT_ADMIN'::varchar,%s)",(raw,tenant)).fetchone()[0]
+        expiry=issuer.execute("SELECT public.auth_promote_pending_session(%s,%s::varchar,%s)",(raw,role,tenant)).fetchone()[0]
         if expiry is None or not issuer.execute("SELECT public.auth_login_rate_success(%s)",(key,)).fetchone()[0]:
             raise LifecycleDenied("Emissão indisponível.")
     return raw,expiry
@@ -160,6 +162,72 @@ def administrator_logout_ci(owner,token,tenant):
         # Do not retain a session SHARE lock across the issuer UPDATE.
         with owner.transaction():
             _session(owner,token,"TENANT_ADMIN",tenant)
+        if not issuer.execute("SELECT public.auth_revoke_session(%s)",(token,)).fetchone()[0]:
+            raise LifecycleDenied("Sessão indisponível.")
+    return dict(revoked=True,ci_only=True)
+
+
+def _member_access(owner,actor,tenant):
+    """Require a verified, active member with canonical V2.3 consent.
+    Admission is separate; a suspended SaaS license must not erase member access.
+    This fixture grants no financial write authority.
+    """
+    rows=owner.execute(
+        "SELECT m.id FROM public.memberships m JOIN public.users u ON u.id=m.user_id "
+        "JOIN public.tenants t ON t.id=m.tenant_id "
+        "WHERE m.user_id=%s AND m.tenant_id=%s AND m.role='TENANT_MEMBER' "
+        "AND m.status='ATIVA' AND t.status='ATIVO' AND u.status='ACTIVE' "
+        "AND NOT u.is_master AND u.email_verified_at IS NOT NULL FOR SHARE OF m,u,t",
+        (actor,tenant)).fetchall()
+    if len(rows)!=1:
+        raise LifecycleDenied("Vínculo indisponível.")
+    consent=owner.execute(
+        "SELECT 1 FROM public.fr_v23_member_consent c "
+        "JOIN public.fr_v23_policy p ON p.cycle_id=c.cycle_id AND p.policy_hash=c.policy_hash "
+        "JOIN public.contract_acceptances a ON a.id=c.acceptance_id "
+        "JOIN public.contract_documents d ON d.id=a.document_id AND d.id=p.document_id "
+        "WHERE c.membership_id=%s AND c.actor=%s AND p.tenant_id=%s "
+        "AND a.user_id=c.actor AND a.tenant_id=p.tenant_id "
+        "AND a.document_kind='TENANT_MEMBERSHIP' AND d.document_kind='TENANT_MEMBERSHIP' "
+        "AND d.published_at IS NOT NULL AND a.accepted_at>=d.published_at LIMIT 1 FOR SHARE OF c,p,a,d",
+        (rows[0][0],actor,tenant)).fetchone()
+    if not consent:
+        raise LifecycleDenied("Consentimento indisponível.")
+
+
+def reauthenticate_member_ci(owner,*,email,password,tenant):
+    _guard(owner)
+    email=_email(email)
+    if not email.endswith("@example.invalid") or type(password) is not str or not 12<=len(password)<=256:
+        raise LifecycleDenied("Credenciais indisponíveis.")
+    key=_rate_key(email)
+    with _role_connection(owner,"frcaixinha_pg18_auth") as issuer, _role_connection(owner,"frcaixinha_pg18_verifier") as verifier:
+        with owner.transaction():
+            owner.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,41450))",(key,))
+            if issuer.execute("SELECT public.auth_login_rate_check(%s)",(key,)).fetchone()[0]!=0:
+                raise LifecycleDenied("Credenciais indisponíveis.")
+            identity=_verified_identity(verifier,email,password)
+            if identity is None:
+                issuer.execute("SELECT public.auth_login_rate_failure(%s)",(key,)).fetchone()
+                raise LifecycleDenied("Credenciais indisponíveis.")
+            actor,fingerprint=identity
+            cred=owner.execute("SELECT locked_until FROM public.credentials WHERE user_id=%s FOR SHARE",(actor,)).fetchone()
+            if not cred or (cred[0] is not None and cred[0]>datetime.now(timezone.utc)):
+                raise LifecycleDenied("Credenciais indisponíveis.")
+            _member_access(owner,actor,tenant)
+            proof=_proof(verifier,actor,fingerprint)
+            raw,expiry=_issue(issuer,actor,tenant,proof,key,role="TENANT_MEMBER")
+            return dict(session_token=raw,expires_at=expiry,user_id=actor,tenant_id=tenant,
+                        role="TENANT_MEMBER",ci_only=True,production_authorized=False)
+
+
+def member_logout_ci(owner,token,tenant):
+    _guard(owner)
+    if is_preliminary(token):
+        raise LifecycleDenied("Sessão incompatível.")
+    with _role_connection(owner,"frcaixinha_pg18_auth") as issuer:
+        with owner.transaction():
+            _session(owner,token,"TENANT_MEMBER",tenant)
         if not issuer.execute("SELECT public.auth_revoke_session(%s)",(token,)).fetchone()[0]:
             raise LifecycleDenied("Sessão indisponível.")
     return dict(revoked=True,ci_only=True)

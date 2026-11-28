@@ -22,6 +22,8 @@ def test_runtime_always_blocks_even_with_ci_environment(monkeypatch):
       ("/admin/preliminary-login",dict(email="ci@example.invalid",password="secret-CI-test-only")),
       (f"/tenants/{tenant}/preliminary-logout",{}),
       ("/admin/reauthenticate",dict(email="ci@example.invalid",password="secret-CI-test-only",tenant=tenant)),
+      ("/member/reauthenticate",dict(email="ci@example.invalid",password="secret-CI-test-only",tenant=tenant)),
+      (f"/tenants/{tenant}/member-logout",{}),
       (f"/tenants/{tenant}/administrator-logout",{}),
       (f"/tenants/{tenant}/checkout",dict(price_version=doc,period="MONTHLY",accepted_cents=100,accepted=True)),
       (f"/tenants/{tenant}/contract-b",dict(**document,accepted=True)),
@@ -61,3 +63,19 @@ def test_runtime_always_blocks_even_with_ci_environment(monkeypatch):
         response=client.post(prefix+f"/tenants/{tenant}/renewal",json={**renewal,**change})
         assert response.status_code==422 and response.headers["cache-control"]=="no-store"
     assert client.post(prefix+f"/tenants/{tenant}/renewal",json=renewal).status_code==401
+
+
+def test_m41700_member_login_rejects_client_role_and_redacts_password():
+    app=FastAPI()
+    app.include_router(api.router)
+    def never(*args):
+        raise AssertionError("invalid member input reached executor")
+    app.dependency_overrides[api.unreleased_onboarding]=lambda:never
+    client=TestClient(app)
+    body=dict(email="ci@example.invalid",password="private-CI-password",tenant=str(uuid4()))
+    for extra in ({"role":"MASTER"},{"user_id":str(uuid4())},{"session_token":"private-CI-token"}):
+        response=client.post("/v23/onboarding/member/reauthenticate",json={**body,**extra})
+        assert response.status_code==422 and response.headers["cache-control"]=="no-store"
+        assert "private-CI" not in response.text
+    response=client.post(f"/v23/onboarding/tenants/{body['tenant']}/member-logout")
+    assert response.status_code==401 and response.headers["cache-control"]=="no-store"
