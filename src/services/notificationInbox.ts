@@ -75,7 +75,7 @@ async function call(path: string, method:'GET'|'POST'='GET'): Promise<any> {
         Authorization:'Bearer '+snapshot.token,
         'X-Requested-With':'XMLHttpRequest','Cache-Control':'no-store',
       },
-      cache:'no-store',credentials:'include',
+      cache:'no-store',credentials:'include',redirect:'error',
     });
   } catch {
     if(!authService.isSessionSnapshotCurrent(snapshot))

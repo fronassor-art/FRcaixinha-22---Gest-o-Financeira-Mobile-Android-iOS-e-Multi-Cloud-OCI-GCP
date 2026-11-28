@@ -78,6 +78,7 @@ export async function requestSpecialCredit<T>(
     body: body === undefined ? undefined : JSON.stringify(body),
     credentials: 'include',
     cache: 'no-store',
+    redirect: 'error',
     });
   } catch {
     if (!transport.isCurrent(snapshot))

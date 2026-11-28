@@ -57,6 +57,7 @@ async function main(){
   globalThis.fetch=(async (path:any, opts?:RequestInit) => {
     const route=String(path);
     routeCalls.push(route);
+    assert.equal(opts?.redirect,'error','Autenticação não pode seguir redirects');
     if (route.endsWith('/login')) return response({
       token:'ci-token-not-real', user:initialUser,
       expires_at:new Date(Date.now()+900_000).toISOString(),
@@ -97,6 +98,17 @@ async function main(){
     throw new Error('Unexpected endpoint '+route);
   }) as typeof fetch;
   try {
+    const regularFetch=globalThis.fetch;
+    let redirectAttempts=0;
+    globalThis.fetch=(async (_path,opts)=>{
+      redirectAttempts++;
+      assert.equal(opts?.redirect,'error');
+      throw new TypeError('redirect rejected by transport');
+    }) as typeof fetch;
+    await assert.rejects(authService.login('ci@example.com','senha-de-testes-ci'));
+    assert.equal(redirectAttempts,1);
+    assert.equal(authService.isAuthenticated(),false);
+    globalThis.fetch=regularFetch;
     await authService.login('ci@example.com','senha-de-testes-ci');
     assert(authService.isAuthenticated());
     const expiry=authService.getExpiresAt()!;

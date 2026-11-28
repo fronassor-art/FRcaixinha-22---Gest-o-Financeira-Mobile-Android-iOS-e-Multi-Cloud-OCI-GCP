@@ -130,6 +130,7 @@ class FinancialApiService {
       response = await fetch(url, {
         ...options,
         headers,
+        redirect: 'error',
       });
     } catch (netErr: any) {
       assertSessionNotChanged(snapshot);

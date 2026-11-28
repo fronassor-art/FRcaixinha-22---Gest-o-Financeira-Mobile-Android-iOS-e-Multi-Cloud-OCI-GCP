@@ -199,6 +199,7 @@ class AuthService {
 
     try {
       const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/status`, {
+        redirect: 'error',
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
         credentials: 'include',
       });
@@ -238,6 +239,7 @@ class AuthService {
       }
 
       const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/me`, {
+        redirect: 'error',
         method: 'GET',
         headers,
         credentials: 'include',
@@ -304,6 +306,7 @@ class AuthService {
     if (typeof token !== 'string' || !token) return;
     try {
       await fetch(getApiBaseUrl() + '/api/v1/auth/logout', {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'Authorization': 'Bearer ' + token,
@@ -332,6 +335,7 @@ class AuthService {
 
     const generation = this.sessionGeneration;
     const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/login`, {
+      redirect: 'error',
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -372,6 +376,7 @@ class AuthService {
       let confirmed = false;
       try {
         const proof = await fetch(getApiBaseUrl() + '/api/v1/master/owner-access', {
+          redirect: 'error',
           method: 'GET',
           headers: {
             'Authorization': 'Bearer ' + data.token,
@@ -416,6 +421,7 @@ class AuthService {
     const token = this.token;
     const generation = this.sessionGeneration;
     const res = await fetch(getApiBaseUrl() + '/api/v1/auth/contexts', {
+      redirect: 'error',
       headers: { Authorization: 'Bearer ' + token, 'Cache-Control': 'no-store' },
     });
     if (generation !== this.sessionGeneration || token !== this.token) return [];
@@ -440,6 +446,7 @@ class AuthService {
     const expected=this.getUser();
     if(!expected||!snapshot.token)throw new Error('Sessão expirada.');
     const result=await fetch(getApiBaseUrl()+'/api/v1/auth/sessions',{
+      redirect: 'error',
       headers:{'Authorization':'Bearer '+snapshot.token,'Cache-Control':'no-store'},
       cache:'no-store',
     });
@@ -460,6 +467,7 @@ class AuthService {
     const token=this.token,generation=this.sessionGeneration;
     const result=await fetch(
       getApiBaseUrl()+'/api/v1/auth/sessions/'+encodeURIComponent(sessionId)+'/revoke',{
+        redirect: 'error',
         method:'POST',headers:{'Authorization':'Bearer '+token,
           'X-Requested-With':'XMLHttpRequest','Cache-Control':'no-store'},
       });
@@ -496,6 +504,7 @@ class AuthService {
     if (!token) return;
     try {
       await fetch(`${getApiBaseUrl()}/api/v1/auth/logout`, {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'X-Requested-With': 'XMLHttpRequest',
@@ -518,6 +527,7 @@ class AuthService {
     const baseUrl = getApiBaseUrl();
     if (!baseUrl) throw new Error('Servidor FR Finance indisponível.');
     const res = await fetch(`${baseUrl}/api/v1/auth/forgot-password`, {
+      redirect: 'error',
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       cache: 'no-store',
@@ -549,6 +559,7 @@ class AuthService {
     const base = getApiBaseUrl();
     if (!base) throw new Error('Servidor FR Finance indisponível.');
     const response = await fetch(`${base}/api/v1/invitations/verify-email`, {
+      redirect: 'error',
       method: 'POST', cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
@@ -576,6 +587,7 @@ class AuthService {
     const base = getApiBaseUrl();
     if (!base) throw new Error('Servidor FR Finance indisponível.');
     const response = await fetch(`${base}/api/v1/auth/reset-password`, {
+      redirect: 'error',
       method: 'POST', cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, new_password: newPassword }),

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {classifyApiOrigin} from '../services/apiOriginPolicy';
+import {classifyApiOrigin,isOciHttpsOrigin} from '../services/apiOriginPolicy';
 import {inspectMobileBackend} from '../services/mobileBackendDiagnostics';
 
 for(const [input,kind,origin] of [
@@ -32,12 +32,26 @@ for(const bad of [
  'https://internal.local','https://staging.example',
  'https://staging.invalid','https://staging.internal',
  'javascript:alert(1)','file:///etc/passwd',
+ 'https:staging.frfinance.com.br','https:///staging.frfinance.com.br',
+ 'https://staging.frfinance.com.br/.','https://staging.frfinance.com.br/x/..',
+ 'https://staging.frfinance.com.br/%2e','https://staging.frfinance.com.br?',
+ 'https://staging.frfinance.com.br/#','https://@staging.frfinance.com.br',
+ 'https://%73taging.frfinance.com.br','https://staging.frfinance.com.br:',
+ 'https://staging.frfinance.com.br:0443','http://127.1:8000',
+ 'http://2130706433:8000','http://0x7f000001:8000',
+ 'https://staging.test','https://staging.localhost',
+
  'https://staging.frfinance.com.br\nHost:evil',
 ]) {
  assert.equal(classifyApiOrigin(bad).kind,'BLOCKED',String(bad));
  assert.equal(classifyApiOrigin(bad).origin,'',String(bad));
  assert.equal(inspectMobileBackend(true,String(bad)).kind,'BLOCKED',String(bad));
 }
+for(const allowed of ['https://staging.frfinance.com.br','https://frfinance.com.br:443/'])
+ assert.equal(isOciHttpsOrigin(allowed),true,allowed);
+for(const denied of ['https://api.frfinance.com.br:8443/','http://127.0.0.1:8000',
+ 'https://staging.test','https://staging.frfinance.com.br/.','https://staging.frfinance.com.br?'])
+ assert.equal(isOciHttpsOrigin(denied),false,denied);
 const auth=readFileSync('src/services/authService.ts','utf8');
 const client=readFileSync('src/services/notificationInbox.ts','utf8');
 assert(auth.includes('classifyApiOrigin(declared).origin'));

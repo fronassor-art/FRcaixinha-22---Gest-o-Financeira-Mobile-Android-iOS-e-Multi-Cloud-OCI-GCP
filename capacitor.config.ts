@@ -1,4 +1,5 @@
 import type { CapacitorConfig } from '@capacitor/cli';
+import {isOciHttpsOrigin} from './src/services/apiOriginPolicy';
 
 /**
  * FR Finance — configuração Capacitor da aplicação
@@ -17,20 +18,7 @@ const localAndroidTest = process.env.FRCAIXINHA_ANDROID_LOCAL_TEST === '1';
 const releaseProfile = process.env.FR_FINANCE_ANDROID_RELEASE_PROFILE === '1';
 if (releaseProfile) {
   if (localAndroidTest) throw new Error('M21700: release não aceita Termux.');
-  const raw = process.env.VITE_API_URL;
-  if (!raw || raw !== raw.trim()) throw new Error('M21700: API HTTPS OCI ausente.');
-  let url: URL;
-  try { url = new URL(raw); }
-  catch { throw new Error('M21700: URL de API inválida.'); }
-  const host = url.hostname.toLowerCase();
-  if (url.protocol !== 'https:' || url.username || url.password ||
-      url.pathname !== '/' || url.search || url.hash ||
-      (url.port !== '' && url.port !== '443') || !host.includes('.') ||
-      host === 'localhost' || host === '127.0.0.1' || host === '[::1]' ||
-      host.endsWith('.local') || host.endsWith('.invalid') ||
-      host.endsWith('.internal') || host.endsWith('.example') ||
-      /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
-      !/^[a-z0-9.-]+$/.test(host)) {
+  if (!isOciHttpsOrigin(process.env.VITE_API_URL)) {
     throw new Error('M21700: release exige origem HTTPS pública sem credenciais.');
   }
 }

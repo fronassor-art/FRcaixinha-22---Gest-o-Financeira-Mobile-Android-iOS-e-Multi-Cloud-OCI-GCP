@@ -14,7 +14,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
+      - name: Confirm authorized repository and branch
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = 'fronassor-art/FRcaixinha-22---Gest-o-Financeira-Mobile-Android-iOS-e-Multi-Cloud-OCI-GCP'
+          test "$GITHUB_REF" = 'refs/heads/atualizacao-ai-studio-9b46a63187'
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Derive shared source versionCode
+        run: |
+          set -euo pipefail
+          version_code="$(python3 -B backend/scripts/frfinance_android_version_code.py "$GITHUB_SHA")"
+          if (( version_code < 4000048 || version_code > 2100000000 )); then exit 2; fi
+          echo "FRCAIXINHA_ANDROID_VERSION_CODE=$version_code" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -52,13 +67,13 @@ jobs:
           umask 077
           KEYSTORE="$RUNNER_TEMP/fr-finance-staging-debug.p12"
           printf '%s' "$SIGNING_B64" | base64 --decode > "$KEYSTORE"
-          keytool -list -keystore "$KEYSTORE" -storetype PKCS12 -alias "$KEY_ALIAS" -storepass "$STORE_PASSWORD" >/dev/null 2>&1
+          digest="$(keytool -list -v -storetype PKCS12 -keystore "$KEYSTORE" -alias "$KEY_ALIAS" -storepass:env STORE_PASSWORD | sed -n 's/^[[:space:]]*SHA256: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          test "$digest" = 'ab003bfd9a496e211370ff4dfcc5044ec19e1151b69ad488d7ec1b0f34ce31c7'
           echo "FRCAIXINHA_ANDROID_KEYSTORE_FILE=$KEYSTORE" >> "$GITHUB_ENV"
       - name: Build signed staging debug APK
         working-directory: android
         env:
           FRCAIXINHA_ANDROID_REQUIRE_STABLE_SIGNING: '1'
-          FRCAIXINHA_ANDROID_VERSION_CODE: ${{ github.run_number }}
           FRCAIXINHA_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FRCAIXINHA_ANDROID_STORE_PASSWORD }}
           FRCAIXINHA_ANDROID_KEY_ALIAS: ${{ secrets.FRCAIXINHA_ANDROID_KEY_ALIAS }}
           FRCAIXINHA_ANDROID_KEY_PASSWORD: ${{ secrets.FRCAIXINHA_ANDROID_KEY_PASSWORD }}
@@ -83,8 +98,12 @@ jobs:
           test -s "$APK"
           AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -1)"
           SIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
-          "$AAPT" dump badging "$APK" | grep -F "package: name='com.frcaixinha.app.aistudio'"
-          "$SIGNER" verify --verbose "$APK" | grep -F "Verified using v2 scheme (APK Signature Scheme v2): true"
+          "$AAPT" dump badging "$APK" > "$RUNNER_TEMP/frfinance-staging-badging.txt"
+          grep -F "package: name='com.frcaixinha.app.aistudio'" "$RUNNER_TEMP/frfinance-staging-badging.txt"
+          grep -F "versionCode='${FRCAIXINHA_ANDROID_VERSION_CODE}'" "$RUNNER_TEMP/frfinance-staging-badging.txt"
+          "$SIGNER" verify --verbose --print-certs "$APK" > "$RUNNER_TEMP/frfinance-staging-signing.txt"
+          grep -F "Verified using v2 scheme (APK Signature Scheme v2): true" "$RUNNER_TEMP/frfinance-staging-signing.txt"
+          grep -F "Signer: certificate SHA-256 digest: ab003bfd9a496e211370ff4dfcc5044ec19e1151b69ad488d7ec1b0f34ce31c7" "$RUNNER_TEMP/frfinance-staging-signing.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: fr-finance-oci-staging-debug
