@@ -1,5 +1,5 @@
 import type { CapacitorConfig } from '@capacitor/cli';
-import {isOciHttpsOrigin} from './src/services/apiOriginPolicy';
+import {isOciHttpsOrigin} from './src/services/apiOriginPolicy.ts';
 
 /**
  * FR Finance — configuração Capacitor da aplicação

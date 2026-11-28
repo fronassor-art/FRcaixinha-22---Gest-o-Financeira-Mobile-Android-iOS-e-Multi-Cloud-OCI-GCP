@@ -9,3 +9,7 @@ Base bdeed8b3b487f5265149cb6cd20741f475090fb4; M42050 CI 146/146, principal 7/7,
 - Sem SQL, escrita em banco, reinício, recarga, deploy, mudança de DNS/IAM/firewall ou flags. PIX_REAL/PAGAMENTOS_REAIS/ATIVACAO_REAL/comunicações reais OFF. M40840/M40930, issue #5 e PRODUCTION=BLOCKED.
 
 CP26-0076 -> apiOriginPolicy.ts/capacitor.config.ts/workflow staging -> testes M37974/M21900/M21700 -> SHA/run -> build remoto autorizado + assinatura/versionCode + atualização física e rede/TLS comprovados -> aceite humano. CP26-0022/0264/0274 permanecem pendentes de prova independente. Não alterar a matriz por evidência apenas de fonte.
+
+## Correção M42060 — importação nativa ESM
+
+O SHA f26fc6433ebf24ef0199fc727608dcf9bd39d0bd teve 144/146 workflows e CI principal 6/7. As duas falhas ocorreram na leitura de capacitor.config.ts pelo Node ESM (ERR_MODULE_NOT_FOUND para import sem extensão), não no motor financeiro. Runs 46190772980 e 46190774518, jobs 141122510669 e 141120814418. Importação explícita .ts, permitida pelo tsconfig existente, preserva o classificador compartilhado. Novo teste executa import nativo com Node 22 em processos isolados, sem tsx, 11 perfis positivos/negativos, sem rede. O CI normal continua exigindo ambos os APKs reais. Sem aprovação antecipada; nova CI integral no SHA corrigido.
