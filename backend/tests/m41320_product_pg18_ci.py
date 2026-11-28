@@ -541,11 +541,20 @@ async def main():
             assert expired_recon["active_pix_count"]==0 and expired_recon["terminal_pix_attempts"]==1
             assert expired_recon["status"]=="REVIEW_REQUIRED" and not expired_recon["manual_fallback_authorized"]
             await rejected(owner.execute("UPDATE public.pix_payment_intents SET status='PENDENTE' WHERE id=$1",intent))
-            new=(await post("/manual-receipts",new_receipt(obligation2,1000)))["receipt_id"]
+            # M41920: terminal labels do not prove cancellation, and no second attempt.
+            await post("/manual-receipts",new_receipt(obligation2,1000),h,409)
             await rejected(pix(obligation2))
+            await rejected(owner.execute("UPDATE public.pix_payment_intents SET status='REJEITADO' WHERE id=$1",intent))
+            await rejected(owner.execute("UPDATE public.pix_payment_intents SET reconciliation_proof='client assertion' WHERE id=$1",intent))
+            await rejected(owner.execute("UPDATE public.pix_payment_intents SET reconciled_at=now() WHERE id=$1",intent))
+            assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation2)==0
+            # Manual operation remains valid for a DISTINCT obligation without PSP history.
+            manual_ob=await owner.fetchval("SELECT id FROM public.contributions WHERE cycle_id=$1 AND membership_id=$2 AND id<>$3 ORDER BY due_date LIMIT 1",UUID(c2),ma,obligation2)
+            new=(await post("/manual-receipts",new_receipt(manual_ob,1000)))["receipt_id"]
+            await rejected(pix(manual_ob))
             pending_options=await get(opts(c2,"CONFIRM"))
             assert [x["id"] for x in pending_options["items"]]==[new]
-            assert pending_options["items"][0]["related_id"]==str(obligation2)
+            assert pending_options["items"][0]["related_id"]==str(manual_ob)
             assert (await get(opts(c,"CONFIRM")))["items"]==[]
             await get(opts(c2,"CONFIRM"),ha,403)
             await post(f"/manual-receipts/{new}/CONFIRM",{**review,"request_id":str(uuid4())})
@@ -557,18 +566,20 @@ async def main():
             await rejected(pix(obligation2))
             reconc=await get(recon_path,ha)
             assert reconc["manual_documented_cents"]==1000 and reconc["terminal_pix_attempts"]==1
-            assert reconc["historical_manual_overlap_count"]==1 and reconc["pix_obligation_count"]==1
+            assert reconc["historical_manual_overlap_count"]==0 and reconc["pix_obligation_count"]==1
             assert reconc["active_pix_cents"]==0 and reconc["unpaid_cents"]==reconc["obligation_cents"]-1000
             assert not reconc["bank_reconciled"] and not reconc["ledger_written"] and reconc["provider_verified_cents"] is None
             view=dict(op="RECON_VIEW",raw=reconc,scope={"userId":str(member_a),"tenantId":str(t),"role":"TENANT_MEMBER"},cycle=c2,member=str(ma),policyHash=reconc["policy_hash"])
             proc=await asyncio.to_thread(subprocess.run,[str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],input=json.dumps(view),text=True,capture_output=True,cwd=root,timeout=30)
             assert proc.returncode==0,"M41910_MOBILE_RECON_REJECTED"
-            assert json.loads(proc.stdout)["historical_manual_overlap_count"]==1
+            assert json.loads(proc.stdout)["historical_manual_overlap_count"]==0
+            print("M41920_EXPIRED_PSP_NO_RETRY_NO_MANUAL_FALLBACK_NO_FAKE_PROOF=PASS")
             print("M41910_CANONICAL_PIX_MANUAL_RECONCILIATION_NO_SETTLEMENT=PASS")
             # M41840: existing lifecycle queue, no membership or ledger change.
             xp=f"/cycles/{c2}/members/{ma}/exit-request"
             initial_exit=await get(xp,ha)
             assert initial_exit["status"]=="NOT_REQUESTED" and initial_exit["capital_documented_cents"]==1000
+            assert initial_exit["pending_pix_cases"]==1
             assert initial_exit["restitution_due_cents"] is None and initial_exit["legitimate_deduction_cents"] is None
             await get(xp,hb,403)
             await get(xp,ho,403)
@@ -599,7 +610,7 @@ async def main():
             await owner.execute("UPDATE public.saas_license_entitlements SET status='ACTIVE' WHERE id=$1",ent)
             print("M41840_EXISTING_EXIT_QUEUE_OWN_SCOPE_RACE_NO_FINANCIAL_EFFECT=PASS")
             # Race on another contribution: only one channel can claim it.
-            ob3=await owner.fetchval("SELECT id FROM public.contributions WHERE cycle_id=$1 AND membership_id=$2 AND id<>$3 ORDER BY due_date LIMIT 1",UUID(c2),ma,obligation2)
+            ob3=await owner.fetchval("SELECT id FROM public.contributions WHERE cycle_id=$1 AND membership_id=$2 AND id NOT IN ($3,$4) ORDER BY due_date LIMIT 1",UUID(c2),ma,obligation2,manual_ob)
             async def pix_attempt():
                 try: await pix(ob3)
                 except asyncpg.CheckViolationError: return 409

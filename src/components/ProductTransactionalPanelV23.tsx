@@ -140,7 +140,7 @@ export function ProductTransactionalPanelV23(scope:Scope){
    </div>}
    {workspace.items.length>0&&<div className="rounded-lg border p-3 space-y-2 text-sm">
     <h4 className="font-semibold">Conciliação documental — manual e Pix</h4>
-    <p>Selecione o vínculo no painel de pendências. Tentativas Pix não são valores recebidos.</p>
+    <p>Selecione o vínculo no painel de pendências. Tentativas Pix não são valores recebidos. Pix expirado ou rejeitado ainda exige prova independente antes de nova tentativa ou lançamento manual.</p>
     <button type="button" className={btn} disabled={busy||!positionMember} onClick={()=>void loadReconciliation()}>Consultar conciliação documental</button>
     {reconciliation&&<div role="status" className="space-y-1"><p>{reconciliation.status==='REVIEW_REQUIRED'?'Revisão necessária':'Somente documentação'} · {reconciliation.mode}</p><p>Obrigações: {money(reconciliation.obligation_cents)} · manual documentado: {money(reconciliation.manual_documented_cents)} · não pago: {money(reconciliation.unpaid_cents)}</p><p>Recebimentos manuais pendentes: {money(reconciliation.manual_pending_cents)} · contestados: {money(reconciliation.manual_contested_cents)}</p><p>Pix pendentes/processando: {reconciliation.active_pix_count} · valor solicitado: {money(reconciliation.active_pix_cents)}</p><p>Tentativas expiradas/rejeitadas: {reconciliation.terminal_pix_attempts} · obrigações com histórico Pix e manual: {reconciliation.historical_manual_overlap_count}</p><p className="font-semibold">Consulta Mercado Pago e extrato independente não comprovados. Nenhuma baixa, soma de tentativas ao saldo ou conversão manual autorizada por esta consulta.</p></div>}
    </div>}

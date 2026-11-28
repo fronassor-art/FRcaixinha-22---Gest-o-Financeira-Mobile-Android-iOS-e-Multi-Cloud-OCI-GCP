@@ -167,6 +167,9 @@ class SyntheticRlsDb:
             return f"INSERT 0 {len(self.outbox)}"
         if "INSERT INTO public.special_credit_preferences" in query:
             assert args[0:2] == (TENANT,MEMBER_USER)
+            assert "IS DISTINCT FROM EXCLUDED.opted_in" in query
+            if args[2] in self.prefs and self.prefs[args[2]] is args[3]:
+                return "INSERT 0 0"
             self.prefs[args[2]]=args[3]
             return "INSERT 0 1"
         raise AssertionError("execute SQL inesperado: " + query)
@@ -265,6 +268,14 @@ def test_admin_member_campaign_sandbox_happy_path(monkeypatch):
         "PUSH":True,"EMAIL":False,"WHATSAPP":False,"SMS":False
     }
     assert prefs["external_dispatch"] is False
+    before=len(state.audit)
+    assert member.post(PATH+"/preferences",json={"channel":"PUSH","opted_in":True}).status_code==200
+    assert len(state.audit)==before
+    assert member.post(PATH+"/preferences",json={"channel":"PUSH","opted_in":False}).status_code==200
+    assert len(state.audit)==before+1
+    assert member.post(PATH+"/preferences",json={"channel":"EMAIL","opted_in":True}).status_code==200
+    assert member.get(PATH+"/preferences").json()["preferences"]=={"PUSH":False,"EMAIL":True,"WHATSAPP":False,"SMS":False}
+    assert not state.outbox
     assert all("INSERT INTO public.loans" not in q for q in state.statements)
 
 

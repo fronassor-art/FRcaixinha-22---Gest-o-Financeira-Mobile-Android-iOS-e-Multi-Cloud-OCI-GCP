@@ -659,7 +659,7 @@ BEGIN
  AND (OLD.tenant_id,OLD.contribution_id,OLD.loan_installment_id,OLD.payer_user_id,OLD.amount_cents,OLD.idempotency_key)
  IS DISTINCT FROM (NEW.tenant_id,NEW.contribution_id,NEW.loan_installment_id,NEW.payer_user_id,NEW.amount_cents,NEW.idempotency_key)
  THEN RAISE EXCEPTION 'intent scope immutable' USING ERRCODE='23514'; END IF;
- IF OLD.status IN ('EXPIRADO','REJEITADO') AND NEW.status NOT IN ('EXPIRADO','REJEITADO')
+ IF OLD.status IN ('EXPIRADO','REJEITADO') AND NEW.status IS DISTINCT FROM OLD.status
  AND EXISTS(SELECT 1 FROM public.contributions co JOIN public.fr_v23_policy p ON p.cycle_id=co.cycle_id WHERE co.id=OLD.contribution_id)
  THEN RAISE EXCEPTION 'terminal intent' USING ERRCODE='23514'; END IF;
  END IF;
@@ -672,7 +672,13 @@ BEGIN
  IF NEW.tenant_id IS DISTINCT FROM c.tenant_id OR NEW.payer_user_id IS DISTINCT FROM c.user_id
  OR NEW.loan_installment_id IS NOT NULL OR c.mode='MANUAL' OR c.status<>'ABERTO'
  THEN RAISE EXCEPTION 'intent scope/mode' USING ERRCODE='23514'; END IF;
- IF NEW.status='LIQUIDADO_CONFIRMADO' THEN RAISE EXCEPTION 'trusted PSP settlement unavailable' USING ERRCODE='23514'; END IF;
+ -- M41920: no terminal label, clock expiry or client-supplied proof releases a claim.
+ IF NEW.status='LIQUIDADO_CONFIRMADO' OR NEW.reconciled_at IS NOT NULL OR NEW.reconciliation_proof IS NOT NULL
+ THEN RAISE EXCEPTION 'trusted PSP settlement unavailable' USING ERRCODE='23514'; END IF;
+ IF TG_OP='INSERT' THEN
+ IF NEW.status<>'PENDENTE' OR EXISTS(SELECT 1 FROM public.pix_payment_intents i WHERE i.contribution_id=c.id)
+ THEN RAISE EXCEPTION 'new attempt requires independent terminal evidence' USING ERRCODE='23514'; END IF;
+ END IF;
  IF NEW.status NOT IN ('EXPIRADO','REJEITADO') THEN
  IF EXISTS(SELECT 1 FROM public.fr_v23_receipts r WHERE r.contribution_id=c.id AND public.fr_v23_state(r.id)<>'REVERSED')
  OR EXISTS(SELECT 1 FROM public.pix_payment_intents i WHERE i.contribution_id=c.id AND i.id<>NEW.id AND i.status NOT IN ('EXPIRADO','REJEITADO'))
@@ -706,7 +712,8 @@ BEGIN
  OR p_method IS NULL OR p_method NOT IN ('DINHEIRO','PIX_EXTERNO','TRANSFERENCIA','DEPOSITO')
  OR p_ref IS NULL OR btrim(p_ref)<>p_ref OR length(p_ref) NOT BETWEEN 3 AND 100 OR p_evidence IS NULL OR btrim(p_evidence)<>p_evidence OR length(p_evidence) NOT BETWEEN 3 AND 160
  THEN RAISE EXCEPTION 'invalid receipt' USING ERRCODE='22023'; END IF;
- IF EXISTS(SELECT 1 FROM public.pix_payment_intents WHERE contribution_id=c.id AND status NOT IN ('EXPIRADO','REJEITADO')) THEN RAISE EXCEPTION 'PSP review' USING ERRCODE='23514'; END IF;
+ IF EXISTS(SELECT 1 FROM public.pix_payment_intents WHERE contribution_id=c.id)
+ THEN RAISE EXCEPTION 'PSP history requires independent reconciliation' USING ERRCODE='23514'; END IF;
  SELECT coalesce(sum(cents),0) INTO pending FROM public.fr_v23_receipts WHERE contribution_id=c.id AND public.fr_v23_state(id)='PENDING';
  IF p_cents+pending>(c.amount_due-c.amount_paid)*100 THEN RAISE EXCEPTION 'overpayment' USING ERRCODE='23514'; END IF;
  INSERT INTO public.fr_v23_receipts(tenant_id,cycle_id,contribution_id,request_id,actor,cents,method,occurred,reference,evidence)
@@ -735,7 +742,8 @@ BEGIN
  IF (p_action='CONFIRM' AND st<>'PENDING') OR (p_action='CONTEST' AND st<>'CONFIRMED') OR (p_action='REVERSE' AND st NOT IN ('CONFIRMED','CONTESTED'))
  THEN RAISE EXCEPTION 'transition' USING ERRCODE='23514'; END IF;
  IF p_action<>'CONTEST' THEN
- IF c.mode='MERCADO_PAGO' OR EXISTS(SELECT 1 FROM public.pix_payment_intents WHERE contribution_id=c.id AND status NOT IN ('EXPIRADO','REJEITADO'))
+ IF c.mode='MERCADO_PAGO' OR EXISTS(SELECT 1 FROM public.pix_payment_intents WHERE contribution_id=c.id
+ AND (p_action='CONFIRM' OR status NOT IN ('EXPIRADO','REJEITADO')))
  THEN RAISE EXCEPTION 'PSP review' USING ERRCODE='23514'; END IF;
  delta:=CASE WHEN p_action='CONFIRM' THEN r.cents ELSE -r.cents END;
  IF c.amount_paid*100+delta NOT BETWEEN 0 AND c.amount_due*100 THEN RAISE EXCEPTION 'balance' USING ERRCODE='23514'; END IF;
@@ -1245,7 +1253,7 @@ BEGIN
  SELECT coalesce(sum(c.amount_due)*100,0)::bigint,coalesce(sum(c.amount_paid)*100,0)::bigint INTO obligations,paid FROM public.contributions c WHERE c.tenant_id=p_tenant AND c.cycle_id=p_cycle AND c.membership_id=p_member;
  IF paid<>(v->>'current_capital_cents')::bigint OR paid>obligations THEN RAISE EXCEPTION 'capital mismatch' USING ERRCODE='23514'; END IF;
  SELECT count(*) INTO loans_count FROM public.loans l WHERE l.tenant_id=p_tenant AND l.cycle_id=p_cycle AND l.borrower_membership_id=p_member AND l.status<>'QUITADO';
- SELECT count(*) INTO pix_count FROM public.pix_payment_intents pi JOIN public.contributions c ON c.id=pi.contribution_id AND c.tenant_id=pi.tenant_id WHERE c.tenant_id=p_tenant AND c.cycle_id=p_cycle AND c.membership_id=p_member AND pi.status NOT IN ('EXPIRADO','REJEITADO','LIQUIDADO_CONFIRMADO');
+ SELECT count(*) INTO pix_count FROM public.pix_payment_intents pi JOIN public.contributions c ON c.id=pi.contribution_id AND c.tenant_id=pi.tenant_id WHERE c.tenant_id=p_tenant AND c.cycle_id=p_cycle AND c.membership_id=p_member AND pi.status<>'LIQUIDADO_CONFIRMADO';
  RETURN jsonb_build_object('tenant_id',p_tenant,'user_id',s.actor,'role',s.role_name,'cycle_id',p_cycle,'membership_id',p_member,
  'policy_hash',s.policy_hash,'document_id',s.document_id,'request_id',req,'legacy_cases',legacy_count,
  'basis','VOLUNTARY_EXIT_DOCUMENTARY_REVIEW','status',CASE WHEN req IS NOT NULL OR legacy_count>0 THEN 'PENDING_REVIEW' ELSE 'NOT_REQUESTED' END,
@@ -1354,7 +1362,8 @@ BEGIN
  SELECT re.id,re.occurred,re.cents,NULL::int,public.fr_v23_state(re.id),NULL::text,re.contribution_id
  FROM public.fr_v23_receipts re JOIN public.contributions c ON c.id=re.contribution_id AND c.tenant_id=re.tenant_id AND c.cycle_id=re.cycle_id
  WHERE re.tenant_id=p_tenant AND re.cycle_id=p_cycle AND
- ((p_kind='CONFIRM' AND public.fr_v23_state(re.id)='PENDING')
+ ((p_kind='CONFIRM' AND public.fr_v23_state(re.id)='PENDING'
+ AND NOT EXISTS(SELECT 1 FROM public.pix_payment_intents pi WHERE pi.contribution_id=re.contribution_id))
  OR (p_kind='REVERSE' AND public.fr_v23_state(re.id) IN ('CONFIRMED','CONTESTED'))
  OR (p_kind='CONTEST' AND c.membership_id=m AND public.fr_v23_state(re.id)='CONFIRMED'))
  UNION ALL

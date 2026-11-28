@@ -136,6 +136,25 @@ def main():
         assert state["preferences"]["PUSH"] is False
         assert state["external_dispatch"] is False
         counter+=3
+        # M41920: retry preserves consent timestamp/audit; opt-out is granular.
+        def pref_snapshot():
+            with psycopg.connect(host="127.0.0.1",port=5432,dbname=DB,user="postgres",password="postgres",connect_timeout=3) as p:
+                row=p.execute("SELECT opted_in,changed_at FROM public.special_credit_preferences WHERE tenant_id=%s AND user_id=%s AND channel='PUSH'",(A,ACTORS["member_a"])).fetchone()
+                audits=p.execute("SELECT count(*) FROM public.special_credit_audit WHERE tenant_id=%s AND actor_id=%s AND action='MARKETING_PREFERENCE_CHANGED'",(A,ACTORS["member_a"])).fetchone()[0]
+                queue=p.execute("SELECT count(*) FROM public.special_credit_outbox WHERE tenant_id=%s",(A,)).fetchone()[0]
+                return row,audits,queue
+        before_pref=pref_snapshot()
+        expect(api(client,"POST",A,"/preferences",member,{"channel":"PUSH","opted_in":False}),200,"same opt-out")
+        assert pref_snapshot()==before_pref
+        expect(api(client,"POST",A,"/preferences",member,{"channel":"EMAIL","opted_in":True}),200,"independent email consent")
+        assert pref_snapshot()[0]==before_pref[0] and pref_snapshot()[2]==before_pref[2]
+        expect(api(client,"POST",A,"/preferences",member,{"channel":"EMAIL","opted_in":False}),200,"email opt-out")
+        expect(api(client,"POST",A,"/preferences",member,{"channel":"PUSH","opted_in":True}),200,"new opt-in")
+        reopt=pref_snapshot()
+        assert reopt[0][0] is True and reopt[0][1]>before_pref[0][1] and reopt[2]==before_pref[2]
+        expect(api(client,"POST",A,"/preferences",member,{"channel":"PUSH","opted_in":False}),200,"final opt-out")
+        assert pref_snapshot()[0][0] is False and pref_snapshot()[2]==before_pref[2]
+        print("M41920_GRANULAR_CONSENT_IDEMPOTENT_REPLAY_NO_RETROACTIVE_QUEUE=PASS")
 
         current=datetime.now(timezone.utc)
         bad_grant={"member_ids":[str(RECIPIENT_A2)],

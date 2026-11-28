@@ -406,6 +406,8 @@ async def publish_campaign(tenant_id: UUID, campaign_id: UUID,
                            conn=Depends(get_rls_db_connection)):
     _authorize(tenant_id, session, "TENANT_ADMIN")
     await _check_admin(conn, tenant_id, session)
+    # M41920: publication snapshot and preference changes serialize in this API.
+    await _lock_credit_request(conn, tenant_id)
     c = await conn.fetchrow(
         "SELECT c.id,c.status,c.expires_at FROM public.special_credit_campaigns c "
         "WHERE c.id=$1 AND c.tenant_id=$2 "
@@ -553,21 +555,26 @@ async def set_preference(tenant_id: UUID, payload: MarketingPreference,
                          conn=Depends(get_rls_db_connection)):
     _authorize(tenant_id, session, "TENANT_MEMBER")
     user = _uid(session)
+    await _lock_credit_request(conn, tenant_id)
     active = await conn.fetchval(
         "SELECT EXISTS(SELECT 1 FROM public.memberships m WHERE m.tenant_id=$1 "
         "AND m.user_id=$2 AND m.role='TENANT_MEMBER' AND m.status='ATIVA')",
         tenant_id, user)
     if not active:
         raise HTTPException(403, "Vínculo de membro não ativo.")
-    await conn.execute(
+    outcome = await conn.execute(
         "INSERT INTO public.special_credit_preferences "
-        "(tenant_id,user_id,channel,opted_in) VALUES($1,$2,$3,$4) "
+        "(tenant_id,user_id,channel,opted_in,changed_at) VALUES($1,$2,$3,$4,clock_timestamp()) "
         "ON CONFLICT(tenant_id,user_id,channel) "
-        "DO UPDATE SET opted_in=EXCLUDED.opted_in,changed_at=now()",
+        "DO UPDATE SET opted_in=EXCLUDED.opted_in,changed_at=clock_timestamp() "
+        "WHERE special_credit_preferences.opted_in IS DISTINCT FROM EXCLUDED.opted_in",
         tenant_id, user, payload.channel, payload.opted_in)
-    await _audit(conn, tenant_id, user, "PREFERENCE", user,
-                 "MARKETING_PREFERENCE_CHANGED", payload.channel+":"+
-                 ("OPT_IN" if payload.opted_in else "OPT_OUT"))
+    if outcome not in ("INSERT 0 0", "INSERT 0 1"):
+        raise HTTPException(503, "Preferência não confirmada.")
+    if outcome == "INSERT 0 1":
+        await _audit(conn, tenant_id, user, "PREFERENCE", user,
+                     "MARKETING_PREFERENCE_CHANGED", payload.channel+":"+
+                     ("OPT_IN" if payload.opted_in else "OPT_OUT"))
     return {"channel":payload.channel,"opted_in":payload.opted_in,
             "external_dispatch":False}
 
