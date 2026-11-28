@@ -2,7 +2,9 @@
 
 This module does not create DBs, schemas, roles, directories or FastAPI apps.
 M047 must already have been reviewed and applied to the SAME original database.
-The live app does not install this module by default. Secrets never reach logs.
+M42200: operational installation and default dispatch remain hard NO-GO.
+The candidate transaction helpers are retained for isolated tests and review.
+Secrets never reach logs.
 Never confuse SMTP submission with recipient verification or account activation.
 """
 from __future__ import annotations
@@ -24,12 +26,12 @@ import asyncpg
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import HTTPException
 
-from .access_delivery_binding import AccessDeliveryBinding, AccessDeliveryReceipt
+from .access_delivery_binding import AccessDeliveryReceipt
 from .config import safe_public_https_origin
 from .dependencies import auth_database_url
 from .onboarding_mail_transport import (
     MailConfigurationBlocked, MailSubmissionFailed,
-    SmtpSubmissionConfig, submit_access_message, verify_smtp_configuration,
+    SmtpSubmissionConfig, verify_smtp_configuration,
     _mailbox,
 )
 
@@ -398,8 +400,15 @@ class Pg18AccessDelivery:
             await db.close()
 
     async def dispatch_one(self) -> str:
-        """Post-commit Brevo SMTP submission. Unknown result -> QUARANTINE, no
-        blind retries; a worker never activates accounts or credits money.
+        """Default runtime must not claim or quarantine mail while egress is OFF."""
+        raise AccessQueueBlocked("M42200_ACCESS_MAIL_DISPATCH_NO_GO")
+
+    async def _dispatch_one_with_submitter(self, submitter) -> str:
+        """Candidate transaction algorithm, exercised with isolated CI doubles.
+
+        No operational caller is installed. A Python callable is not an
+        independently attested transport; never expose this seam via config.
+        Unknown submission result -> quarantine, no blind retry.
         """
         db = await _connect(self.config)
         try:
@@ -420,7 +429,7 @@ class Pg18AccessDelivery:
                 ciphertext=bytes(row["sealed_message"]),
             )
             result = await asyncio.to_thread(
-                submit_access_message, config=self.config.smtp,
+                submitter, config=self.config.smtp,
                 recipient=recipient, token=token,
                 reset=row["kind"] == "RESET",
             )
@@ -440,28 +449,14 @@ class Pg18AccessDelivery:
 
 
 async def install_existing_access_delivery(app, env: Mapping[str, str]) -> bool:
-    """No-op unless explicitly reviewed; original app.state, not a new API."""
-    if env.get("FR_FINANCE_ACCESS_MAIL_ENABLE") != "REVIEWED_SINGLE_DB":
-        return False
-    config = require_reviewed_config(env)
-    await verify_existing_schema(config)
-    service = Pg18AccessDelivery(config)
-    redemption_approved = env.get("FR_FINANCE_ACCESS_REDEMPTION_048_VERIFIED") == "YES"
-    if redemption_approved:
-        await verify_existing_redemption_schema(config)
-    app.state.access_delivery_runtime = AccessDeliveryBinding(
-        invite=service.invite,
-        reset=service.reset,
-        verify_invitation_email=service.verify_invitation_email if redemption_approved else None,
-        complete_password_reset=service.complete_password_reset if redemption_approved else None,
-        original_db_verified=True,
-        segregated_worker_verified=True,
-        durable_outbox_verified=True,
-        scoped_audit_verified=True,
-        smtp_credential_protected=True,
-        external_delivery_authorized=True,
-    )
-    # Does not start a daemon. Explicit operator enables post-commit worker.
-    if env.get("FR_FINANCE_ACCESS_MAIL_WORKER") == "EXPLICITLY_APPROVED":
-        app.state.access_delivery_worker = service
-    return True
+    """No operational binding while M40820 blocks real SMTP.
+
+    A historical approval string is not external evidence. Fail before any
+    schema probe, secret parsing, queue mutation or app.state registration.
+    Explicitly disabled installations retain the existing no-op behavior.
+    Read-only catalog checks use the separate functions above.
+    """
+    if (env.get("FR_FINANCE_ACCESS_MAIL_ENABLE") == "REVIEWED_SINGLE_DB"
+            or env.get("FR_FINANCE_ACCESS_MAIL_WORKER") == "EXPLICITLY_APPROVED"):
+        raise AccessQueueBlocked("M42200_ACCESS_MAIL_INSTALL_NO_GO")
+    return False

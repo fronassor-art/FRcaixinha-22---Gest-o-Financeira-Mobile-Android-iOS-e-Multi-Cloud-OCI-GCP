@@ -20,3 +20,7 @@ A função `submit_access_message` rejeita agora as fábricas `smtplib.SMTP` e `
 - CI M40820 e CI geral devem aprovar o commit antes da sincronização source-only; nenhuma migração SQL foi introduzida por M40800–M40820.
 
 `MIGRATIONS=NONE`; `LOCAL_DB_WRITES=NONE`; `SERVICE_RESTARTS=NONE`; `PIX_REAL=OFF`; `PAGAMENTOS_REAIS=OFF`; `ATIVACAO_REAL=OFF`; `PRODUCTION=BLOCKED`; PR #2 Draft, main intacta.
+
+## M42200 — correção da composição com outbox
+
+O bloqueio de transporte isolado não impedia a instalação do runtime histórico nem o claim de mensagens antes de descobrir que o SMTP padrão estava proibido. M42200 bloqueia instalação operacional e dispatch padrão antes de qualquer acesso ao banco, preservando a lógica de claim/ack em testes sintéticos explícitos. As antigas strings de aprovação não liberam o worker. O modo de configuração e inspeções de catálogo somente leitura continuam separados. Não reativar por configuração: requer revisão de custódia, identidade, provedor e evidência operacional, além de autorização expressa.

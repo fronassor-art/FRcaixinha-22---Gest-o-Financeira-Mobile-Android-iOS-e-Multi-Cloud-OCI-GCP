@@ -239,8 +239,8 @@ async def test_smtp_dispatch_never_sends_without_queued_record(monkeypatch):
     import app.access_delivery_pg18 as m
     db = FakeDB(record=None)
     monkeypatch.setattr(m, "_connect", lambda c: asyncio.sleep(0, result=db))
-    monkeypatch.setattr(m, "submit_access_message", lambda **k: pytest.fail("SMTP"))
-    result = await Pg18AccessDelivery(require_reviewed_config(env())).dispatch_one()
+    result = await Pg18AccessDelivery(require_reviewed_config(env()))._dispatch_one_with_submitter(
+        lambda **k: pytest.fail("SMTP"))
     assert result == "IDLE"
 
 
@@ -267,8 +267,8 @@ async def test_smtp_acceptance_is_not_delivery_or_activation(monkeypatch):
         assert kwargs["token"] == token
         assert kwargs["reset"] is True
         return SimpleNamespace(smtp_accepted=True)
-    monkeypatch.setattr(m, "submit_access_message", fake_smtp)
-    assert await Pg18AccessDelivery(conf).dispatch_one() == "SMTP_ACCEPTED_NOT_DELIVERED"
+    assert await Pg18AccessDelivery(conf)._dispatch_one_with_submitter(
+        fake_smtp) == "SMTP_ACCEPTED_NOT_DELIVERED"
     assert ack.calls[0][1][1] is True
 
 
@@ -313,3 +313,82 @@ def test_service_off_by_default_in_existing_testclient(monkeypatch):
     with TestClient(app) as client:
         assert client.get("/api/health").status_code == 200
         assert not hasattr(app.state, "access_delivery_runtime")
+
+
+
+@pytest.mark.parametrize("change", [
+    {},
+    {"FR_FINANCE_ACCESS_MAIL_WORKER":"EXPLICITLY_APPROVED"},
+    {"FR_FINANCE_ACCESS_REDEMPTION_048_VERIFIED":"YES"},
+    {"FR_FINANCE_ACCESS_MAIL_ENABLE":"OFF",
+     "FR_FINANCE_ACCESS_MAIL_WORKER":"EXPLICITLY_APPROVED"},
+    {"EMAIL_REAL":"ON","PIX_REAL":"ON","ATIVACAO_REAL":"ON"},
+])
+@pytest.mark.asyncio
+async def test_m42200_historical_approval_cannot_install_mail_runtime(monkeypatch, change):
+    import app.access_delivery_pg18 as m
+    def forbidden(*a, **kw):
+        pytest.fail("no secrets, DB or schema probe before NO-GO")
+    for name in ("require_reviewed_config", "_connect", "verify_existing_schema",
+                 "verify_existing_redemption_schema"):
+        monkeypatch.setattr(m, name, forbidden)
+    target = SimpleNamespace(state=SimpleNamespace())
+    with pytest.raises(AccessQueueBlocked, match="M42200_ACCESS_MAIL_INSTALL_NO_GO"):
+        await install_existing_access_delivery(target, {**env(), **change})
+    assert vars(target.state) == {}
+
+
+@pytest.mark.asyncio
+async def test_m42200_disabled_install_noop(monkeypatch):
+    import app.access_delivery_pg18 as m
+    monkeypatch.setattr(m, "_connect", lambda *a: pytest.fail("DB"))
+    target = SimpleNamespace(state=SimpleNamespace())
+    assert await install_existing_access_delivery(target, {}) is False
+    assert vars(target.state) == {}
+
+
+@pytest.mark.asyncio
+async def test_m42200_default_dispatch_denies_before_claim_even_with_config(monkeypatch):
+    import app.access_delivery_pg18 as m
+    config = require_reviewed_config(env())
+    monkeypatch.setattr(m, "_connect", lambda *a: pytest.fail("claim/ack/DB"))
+    service = Pg18AccessDelivery(config)
+    with pytest.raises(AccessQueueBlocked, match="M42200_ACCESS_MAIL_DISPATCH_NO_GO"):
+        await service.dispatch_one()
+
+
+@pytest.mark.asyncio
+async def test_m42200_unknown_synthetic_submission_quarantines_without_retry(monkeypatch):
+    import app.access_delivery_pg18 as m
+    from app.onboarding_mail_transport import MailSubmissionFailed
+    from datetime import datetime, timedelta, timezone
+    conf = require_reviewed_config(env())
+    event = uuid4()
+    item = dict(event_id=event, kind="RESET",
+        sealed_message=_sealed(conf,event=event,kind="RESET",
+                               recipient="member@example.com",token="A"*56),
+        expires_at=datetime.now(timezone.utc)+timedelta(minutes=1))
+    claim, ack = FakeDB(record=item), FakeDB()
+    sequence = iter((claim, ack))
+    monkeypatch.setattr(m, "_connect", lambda c: asyncio.sleep(0,result=next(sequence)))
+    attempts = []
+    def submit(**kwargs):
+        attempts.append(1)
+        raise MailSubmissionFailed("synthetic unknown result")
+    result = await Pg18AccessDelivery(conf)._dispatch_one_with_submitter(submit)
+    assert result == "QUARANTINED_NO_RETRY"
+    assert attempts == [1]
+    assert ack.calls[0][1] == (event, False)
+    assert claim.closed and ack.closed
+
+
+def test_m42200_existing_api_startup_denies_optin_before_schema(monkeypatch):
+    import app.access_delivery_pg18 as m
+    monkeypatch.setenv("FR_FINANCE_ACCESS_MAIL_ENABLE","REVIEWED_SINGLE_DB")
+    monkeypatch.setenv("FR_FINANCE_ACCESS_MAIL_WORKER","EXPLICITLY_APPROVED")
+    monkeypatch.setattr(m,"_connect",lambda *a: pytest.fail("DB"))
+    with pytest.raises(AccessQueueBlocked,match="M42200_ACCESS_MAIL_INSTALL_NO_GO"):
+        with TestClient(app):
+            pytest.fail("startup must not proceed")
+    assert not hasattr(app.state,"access_delivery_runtime")
+    assert not hasattr(app.state,"access_delivery_worker_task")
