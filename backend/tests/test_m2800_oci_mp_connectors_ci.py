@@ -44,7 +44,8 @@ def draft():
 
 def secret_response(value):
     encoded=base64.b64encode(value.encode()).decode()
-    return SimpleNamespace(data=SimpleNamespace(
+    return SimpleNamespace(status=200, data=SimpleNamespace(
+        secret_id=SECRET_ID, version_number=7, stages=["CURRENT", "LATEST"],
         secret_bundle_content=SimpleNamespace(content=encoded,content_type="BASE64"),
     ))
 
@@ -218,3 +219,96 @@ def test_m2800_contract_is_dormant():
         "bank_reconciled","ledger_written","financial_closing_authorized",
         "real_payments_enabled"):
         assert d[key] is False
+
+
+# M42030: strict response binding on the dormant staging Vault read adapter.
+@pytest.mark.parametrize("target,key,value", [
+    ("response","status",403), ("response","status",True), ("response","status","200"),
+    ("data","secret_id","ocid1.vaultsecret.oc1.sa-saopaulo-1.othersecretabcdefghijkl"),
+    ("data","secret_id",None), ("data","version_number",True),
+    ("data","version_number",0), ("data","version_number",-1),
+    ("data","version_number","7"), ("data","version_number",1000000001),
+    ("data","stages",[]), ("data","stages",["LATEST"]),
+    ("data","stages",["CURRENT","PREVIOUS"]), ("data","stages",["CURRENT","PENDING"]),
+    ("data","stages",["CURRENT","DEPRECATED"]), ("data","stages",["CURRENT","CURRENT"]),
+    ("data","stages","CURRENT"), ("data","stages",[{}]),
+    ("data","stages",["CURRENT","LATEST","CURRENT"]),
+    ("content","content_type","PLAIN_TEXT"), ("content","content_type",None),
+    ("content","content","Zh=="), ("content","content","Zg==\n"),
+    ("content","content",b"Zg=="), ("content","content","SECRET_UNPRINTED"),
+])
+def test_m42030_rejects_mismatched_or_malformed_bundle(target,key,value):
+    response = secret_response("SECRET_UNPRINTED")
+    obj = {"response":response, "data":response.data,
+           "content":response.data.secret_bundle_content}[target]
+    setattr(obj,key,value)
+    calls=[]
+    class Client:
+        def get_secret_bundle(self,secret_id,stage):
+            calls.append((secret_id,stage))
+            return response
+    with pytest.raises(VaultUnavailable) as exc:
+        get_current_secret(secret_ocid=SECRET_ID,client=Client())
+    assert calls == [(SECRET_ID,"CURRENT")]
+    assert "SECRET_UNPRINTED" not in str(exc.value)
+    assert SECRET_ID not in str(exc.value)
+
+
+@pytest.mark.parametrize("target,key", [
+    ("response","status"), ("data","secret_id"), ("data","version_number"),
+    ("data","stages"), ("content","content_type"), ("content","content"),
+])
+def test_m42030_missing_provider_metadata_is_not_inferred(target,key):
+    response=secret_response("SECRET_UNPRINTED")
+    obj={"response":response,"data":response.data,
+         "content":response.data.secret_bundle_content}[target]
+    delattr(obj,key)
+    from app.oci_secret_bridge import decode_current_oci_secret
+    with pytest.raises(VaultUnavailable,match="OCI secret unavailable"):
+        decode_current_oci_secret(secret_ocid=SECRET_ID,response=response)
+
+
+def test_m42030_current_only_and_current_latest_are_accepted():
+    from app.oci_secret_bridge import decode_current_oci_secret
+    for stages in (["CURRENT"], ["LATEST","CURRENT"]):
+        response=secret_response("CI-TEST-SECRET")
+        response.data.stages=stages
+        result=decode_current_oci_secret(secret_ocid=SECRET_ID,response=response)
+        assert result.secret=="CI-TEST-SECRET"
+        assert "CI-TEST-SECRET" not in repr(result)
+
+
+def test_m42030_provider_exception_redacted_and_no_retry():
+    calls=[]
+    class Failing:
+        def get_secret_bundle(self,secret_id,stage):
+            calls.append((secret_id,stage))
+            raise RuntimeError("SECRET_UNPRINTED")
+    with pytest.raises(VaultUnavailable,match="OCI secret unavailable") as exc:
+        get_current_secret(secret_ocid=SECRET_ID,client=Failing())
+    assert "SECRET_UNPRINTED" not in str(exc.value)
+    assert calls==[(SECRET_ID,"CURRENT")]
+    class BrokenResponse:
+        @property
+        def status(self):
+            raise RuntimeError("SECRET_UNPRINTED")
+    from app.oci_secret_bridge import decode_current_oci_secret
+    with pytest.raises(VaultUnavailable,match="OCI secret unavailable"):
+        decode_current_oci_secret(secret_ocid=SECRET_ID,response=BrokenResponse())
+
+
+def test_m42030_parallel_independent_reads_do_not_share_secret_binding():
+    from concurrent.futures import ThreadPoolExecutor
+    from app.oci_secret_bridge import decode_current_oci_secret
+    other="ocid1.vaultsecret.oc1.sa-saopaulo-1.othersecretabcdefghijkl"
+    def read(i):
+        target=SECRET_ID if i%2==0 else other
+        response=secret_response("CI-SECRET-"+str(i))
+        response.data.secret_id=target
+        assert decode_current_oci_secret(secret_ocid=target,response=response).secret=="CI-SECRET-"+str(i)
+        wrong=other if target==SECRET_ID else SECRET_ID
+        with pytest.raises(VaultUnavailable):
+            decode_current_oci_secret(secret_ocid=wrong,response=response)
+        return True
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(read,range(20)))

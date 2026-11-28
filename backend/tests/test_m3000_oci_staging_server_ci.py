@@ -47,7 +47,8 @@ class FakeOCI:
         else:
             raise RuntimeError("invalid mock OCID")
         raw=base64.b64encode(value.encode()).decode()
-        return SimpleNamespace(data=SimpleNamespace(
+        return SimpleNamespace(status=200, data=SimpleNamespace(
+            secret_id=secret_ocid, version_number=7, stages=["CURRENT"],
             secret_bundle_content=SimpleNamespace(content=raw,content_type="BASE64")
         ))
 

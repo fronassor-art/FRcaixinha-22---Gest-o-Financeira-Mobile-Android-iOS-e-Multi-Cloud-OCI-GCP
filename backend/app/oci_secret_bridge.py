@@ -7,7 +7,6 @@ a secret, token, ledger or financial transaction.
 from __future__ import annotations
 
 import base64
-import binascii
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -37,21 +36,36 @@ def decode_current_oci_secret(*, secret_ocid: str, response: Any) -> SecretValue
     if type(secret_ocid) is not str or not _OCID.fullmatch(secret_ocid):
         raise VaultUnavailable("Invalid OCI secret reference")
     try:
+        # M42030: bind returned bytes to the exact request.
+        if type(response.status) is not int or response.status != 200:
+            raise ValueError("Invalid status")
         data = response.data
+        if (type(data.secret_id) is not str or data.secret_id != secret_ocid
+                or type(data.version_number) is not int
+                or not 1 <= data.version_number <= 1_000_000_000):
+            raise ValueError("Invalid secret binding")
+        stages = data.stages
+        if (type(stages) is not list or not 1 <= len(stages) <= 2
+                or any(type(stage) is not str
+                       or stage not in ("CURRENT", "LATEST") for stage in stages)
+                or len(set(stages)) != len(stages) or "CURRENT" not in stages):
+            raise ValueError("Invalid stage")
         current = data.secret_bundle_content
-        if getattr(current, "content_type", "BASE64") != "BASE64":
+        if current.content_type != "BASE64":
             raise ValueError("Not BASE64")
         encoded = current.content
         if type(encoded) is not str or not 0 < len(encoded) <= 16000:
             raise ValueError("Encoded secret invalid")
         decoded = base64.b64decode(encoded, validate=True)
-        if not 0 < len(decoded) <= _MAX_SECRET_BYTES:
-            raise ValueError("Secret size invalid")
+        if (not 0 < len(decoded) <= _MAX_SECRET_BYTES
+                or base64.b64encode(decoded).decode("ascii") != encoded):
+            raise ValueError("Secret encoding or size invalid")
         value = decoded.decode("utf-8")
         if not value.strip() or "\x00" in value:
             raise ValueError("Invalid secret")
         return SecretValue(value)
-    except (AttributeError, UnicodeError, ValueError, TypeError, binascii.Error):
+    except Exception:
+        # Redact errors even if provider object properties raise.
         raise VaultUnavailable("OCI secret unavailable") from None
 
 
