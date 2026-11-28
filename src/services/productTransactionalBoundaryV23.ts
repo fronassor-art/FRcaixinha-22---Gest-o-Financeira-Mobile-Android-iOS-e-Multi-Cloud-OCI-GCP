@@ -49,7 +49,7 @@ export function parseWorkspace(v:unknown,s:Scope,cycle:string,offset:number){
  if(z.bank_available_cents!==0)fail();off(z.bank_reconciled);off(z.payout_authorized);
  reserves={documented_cents:num(z.documented_cents),contested_cents:num(z.contested_cents),reserved_cents:num(z.reserved_cents),unreserved_documented_cents:num(z.unreserved_documented_cents),reserve_deficit_cents:num(z.reserve_deficit_cents)};
  const {documented_cents:d,contested_cents:c,reserved_cents:r,unreserved_documented_cents:u,reserve_deficit_cents:f}=reserves;
- if(c>d||u!==Math.max(d-c-r,0)||f!==Math.max(r-(d-c),0)||d!==summary?.manual_documented_cents)fail();
+ if(u!==Math.max(d-c-r,0)||f!==Math.max(r-(d-c),0)||d!==summary?.manual_documented_cents)fail();
  }else if(x.reserves!==null)fail();
  const seen=new Set<string>();const items=p.items.map(v=>{const z=exact(v,'contribution_id membership_id competence due_date due_cents paid_cents payment_status pending_manual_cents');const id=uuid(z.contribution_id),member=uuid(z.membership_id),due=date(z.due_date),a=num(z.due_cents,1),b=num(z.paid_cents),pending=num(z.pending_manual_cents),status=one(z.payment_status,['PENDENTE','PARCIAL','QUITADA'] as const);
  if(seen.has(id)||(!admin&&member!==m)||due<policy.first_due||due>policy.last_due||z.competence!==due.slice(0,7)||b>a||pending>a-b||(status==='QUITADA'?b!==a:status==='PENDENTE'?b!==0:b<=0||b>=a))fail();seen.add(id);
@@ -75,6 +75,15 @@ export function parseContributionPosition(v:unknown,s:Scope,cycle:string,member:
  return Object.freeze({reference_date:reference,oldest_overdue:oldest,overdue_cents:overdue,pending_overdue_cents:pending,overdue_days:days,unpaid_competences:count,consecutive_competences:streak,late_days:lateDays,late_competences:lateCompetences,days_threshold_reached:days>=lateDays,competences_threshold_reached:streak>=lateCompetences,eligibility_decided:false as const,bank_reconciled:false as const,production_authorized:false as const});
 }
 export type ContributionPosition=ReturnType<typeof parseContributionPosition>;
+/** M41810: document accounting is not bank reconciliation or profit eligibility. */
+export function parseExpenseSummary(v:unknown,s:Scope,cycle:string){
+ const x=exact(v,'tenant_id user_id role cycle_id pending_cents documented_cents reversed_cents bank_reconciled profit_eligible production_authorized');
+ sameScope(x,s);
+ if(s.role!=='TENANT_ADMIN'||uuid(x.cycle_id)!==uuid(cycle))fail();
+ off(x.bank_reconciled);off(x.profit_eligible);off(x.production_authorized);
+ return Object.freeze({pending_cents:num(x.pending_cents),documented_cents:num(x.documented_cents),reversed_cents:num(x.reversed_cents),bank_reconciled:false as const,profit_eligible:false as const,production_authorized:false as const});
+}
+export type ExpenseSummary=ReturnType<typeof parseExpenseSummary>;
 export type Directory=ReturnType<typeof parseDirectory>;
 export type Workspace=ReturnType<typeof parseWorkspace>;
 export type OptionKind='DOCUMENT'|'ADMIT'|'CONFIRM'|'REVERSE'|'CONTEST'|'RELEASE';
@@ -96,12 +105,13 @@ export function parseFormOptions(v:unknown,s:Scope,kind:OptionKind,cycle:string|
  return {kind,cycle_id:cycle===null?null:uuid(cycle),scope:{userId:uuid(s.userId),tenantId:uuid(s.tenantId),role:s.role},items,has_more:p.has_more,offset};
 }
 export type FormOptions=ReturnType<typeof parseFormOptions>;
-type Read={kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
+type Read={kind:'expenses';cycleId:string}|{kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
 export async function readV23(t:Transport,s:Scope,q:Read){
  const tenant=uuid(s.tenantId),userId=uuid(s.userId);if(s.role!=='TENANT_ADMIN'&&s.role!=='TENANT_MEMBER')fail();
  const snapshot=t.captureSession(),u=t.getUser();if(!snapshot.token||!u||!t.isCurrent(snapshot)||uuid(u.id)!==userId||!u.tenantId||uuid(u.tenantId)!==tenant||u.role!==s.role)throw Error('Sessão ou caixinha alterada.');
  const origin=classifyApiOrigin(t.origin());if(origin.kind==='BLOCKED')throw Error('Servidor FR Finance não configurado.');
  let path='/capabilities';if(q.kind==='directory')path='/cycles?offset='+num(q.offset,0,10000);if(q.kind==='workspace')path='/cycles/'+uuid(q.cycleId)+'/workspace?offset='+num(q.offset,0,10000);
+ if(q.kind==='expenses'){if(s.role!=='TENANT_ADMIN')fail();path='/cycles/'+uuid(q.cycleId)+'/expenses';}
  if(q.kind==='position')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/contribution-position?reference_date='+date(q.reference);
  if(q.kind==='options'){
   if((q.optionKind==='DOCUMENT')!==(q.cycleId===null)||(q.optionKind==='CONTEST'?s.role!=='TENANT_MEMBER':s.role!=='TENANT_ADMIN'))fail();
@@ -116,5 +126,5 @@ export async function readV23(t:Transport,s:Scope,q:Read){
  if(res.status===404)throw Error('Rota V2.3 ausente (HTTP 404). Verifique a versão do servidor.');
  if(!res.ok)throw Error('Consulta V2.3 recusada (HTTP '+res.status+').');
  const v:unknown=await res.json();if(!t.isCurrent(snapshot))throw Error('Sessão alterada durante consulta.');
- return q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
+ return q.kind==='expenses'?parseExpenseSummary(v,s,q.cycleId):q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
 }

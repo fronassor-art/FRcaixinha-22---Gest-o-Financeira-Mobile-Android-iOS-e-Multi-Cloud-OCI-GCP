@@ -202,7 +202,8 @@ ALTER TABLE public.ledger_accounts ADD CHECK(
  (cycle_id IS NULL AND cycle_account_kind IS NULL) OR
  (cycle_id IS NOT NULL AND cycle_account_kind IS NOT NULL AND
   ((cycle_account_kind='MANUAL_DOCUMENTED' AND account_type='ASSET') OR
-   (cycle_account_kind='MEMBER_CAPITAL' AND account_type='EQUITY'))));
+   (cycle_account_kind='MEMBER_CAPITAL' AND account_type='EQUITY') OR
+   (cycle_account_kind='DOCUMENTED_EXPENSE' AND account_type='EXPENSE'))));
 ALTER TABLE public.ledger_transactions ADD COLUMN cycle_id uuid;
 ALTER TABLE public.ledger_transactions ADD FOREIGN KEY(cycle_id,tenant_id) REFERENCES public.cycles(id,tenant_id);
 CREATE FUNCTION public.fr_v23_ledger_scope_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public,pg_temp AS $$
@@ -332,10 +333,27 @@ CREATE TABLE public.fr_v23_reservation_events(
  FOREIGN KEY(related_hold,tenant_id,cycle_id) REFERENCES public.fr_v23_reservation_events(id,tenant_id,cycle_id),
  CHECK((action='HOLD')=(related_hold IS NULL))
 );
+-- M41810: immutable expense evidence metadata; the only journal is ledger_*.
+CREATE TABLE public.fr_v23_expense_events(
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),tenant_id uuid NOT NULL,cycle_id uuid NOT NULL,
+ request_id uuid NOT NULL,actor uuid NOT NULL REFERENCES public.users(id),
+ action text NOT NULL CHECK(action IN ('RECORD','CONFIRM','REVERSE')),
+ original_id uuid,cents bigint NOT NULL CHECK(cents BETWEEN 1 AND 100000000),
+ occurred date NOT NULL,reference text NOT NULL CHECK(length(reference) BETWEEN 3 AND 100),
+ evidence text NOT NULL CHECK(length(evidence) BETWEEN 3 AND 160),
+ ledger_id uuid UNIQUE, recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ UNIQUE(tenant_id,request_id),UNIQUE(id,tenant_id,cycle_id),UNIQUE(original_id,action),
+ FOREIGN KEY(cycle_id,tenant_id) REFERENCES public.cycles(id,tenant_id),
+ FOREIGN KEY(original_id,tenant_id,cycle_id) REFERENCES public.fr_v23_expense_events(id,tenant_id,cycle_id),
+ FOREIGN KEY(ledger_id,tenant_id) REFERENCES public.ledger_transactions(id,tenant_id),
+ CHECK((action='RECORD')=(original_id IS NULL)),
+ CHECK((action='RECORD')=(ledger_id IS NULL))
+);
+CREATE UNIQUE INDEX fr_v23_expense_reference ON public.fr_v23_expense_events(tenant_id,reference) WHERE action='RECORD';
 CREATE FUNCTION public.fr_v23_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public,pg_temp AS $$
 BEGIN RAISE EXCEPTION 'immutable V23'; END $$;
 DO $$ DECLARE t regclass; BEGIN
- FOR t IN SELECT unnest(ARRAY['public.fr_v23_policy'::regclass,'public.fr_v23_member_consent'::regclass,'public.fr_v23_admission'::regclass,'public.fr_v23_receipts'::regclass,'public.fr_v23_events'::regclass,'public.fr_v23_reservation_events'::regclass,'public.fr_v23_cycle_invites'::regclass,'public.fr_v23_cycle_invite_revocations'::regclass,'public.fr_v23_identity_invite_bindings'::regclass,'public.fr_v23_admin_invite_bindings'::regclass]) LOOP
+ FOR t IN SELECT unnest(ARRAY['public.fr_v23_policy'::regclass,'public.fr_v23_member_consent'::regclass,'public.fr_v23_admission'::regclass,'public.fr_v23_receipts'::regclass,'public.fr_v23_events'::regclass,'public.fr_v23_reservation_events'::regclass,'public.fr_v23_expense_events'::regclass,'public.fr_v23_cycle_invites'::regclass,'public.fr_v23_cycle_invite_revocations'::regclass,'public.fr_v23_identity_invite_bindings'::regclass,'public.fr_v23_admin_invite_bindings'::regclass]) LOOP
  EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY',t);
  EXECUTE format('ALTER TABLE %s FORCE ROW LEVEL SECURITY',t);
  EXECUTE format('REVOKE ALL ON %s FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role',t);
@@ -787,6 +805,84 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp A
  )
  SELECT d,c,r,greatest(d-c-r,0),greatest(r-(d-c),0),0::bigint,false,false FROM amounts
 $$;
+-- M41810: only synthetic documented expenses, never a transfer or eligible-profit decision.
+CREATE FUNCTION public.fr_v23_expense_event(p_token text,p_tenant uuid,p_cycle uuid,p_request uuid,
+ p_action text,p_original uuid,p_cents bigint,p_date date,p_reference text,p_evidence text)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE a uuid;pol record;prior record;o record;s record;eid uuid;tx uuid;cash uuid;expense uuid;delta bigint;
+BEGIN
+ a:=public.fr_v23_actor(p_token,p_tenant,true);
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
+ SELECT p.mode,c.status,c.start_date,c.settlement_date INTO pol FROM public.fr_v23_policy p
+ JOIN public.cycles c ON c.id=p.cycle_id AND c.tenant_id=p.tenant_id
+ WHERE p.tenant_id=p_tenant AND p.cycle_id=p_cycle FOR SHARE OF c,p;
+ IF NOT FOUND THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
+ IF p_request IS NULL OR p_action IS NULL OR p_action NOT IN ('RECORD','CONFIRM','REVERSE')
+ OR (p_action='RECORD')<>(p_original IS NULL) OR p_cents IS NULL OR p_cents NOT BETWEEN 1 AND 100000000
+ OR p_date IS NULL OR p_date NOT BETWEEN pol.start_date AND pol.settlement_date
+ OR p_reference IS NULL OR btrim(p_reference)<>p_reference OR length(p_reference) NOT BETWEEN 3 AND 100
+ OR p_evidence IS NULL OR btrim(p_evidence)<>p_evidence OR length(p_evidence) NOT BETWEEN 3 AND 160
+ THEN RAISE EXCEPTION 'invalid expense' USING ERRCODE='22023'; END IF;
+ SELECT * INTO prior FROM public.fr_v23_expense_events WHERE tenant_id=p_tenant AND request_id=p_request;
+ IF FOUND THEN
+ IF (prior.actor,prior.cycle_id,prior.action,prior.original_id,prior.cents,prior.occurred,prior.reference,prior.evidence)
+ IS DISTINCT FROM (a,p_cycle,p_action,p_original,p_cents,p_date,p_reference,p_evidence)
+ THEN RAISE EXCEPTION 'expense replay conflict' USING ERRCODE='23505'; END IF;
+ RETURN prior.id; END IF;
+ IF pol.status<>'ABERTO' OR pol.mode='MERCADO_PAGO'
+ THEN RAISE EXCEPTION 'expense mode or cycle' USING ERRCODE='23514'; END IF;
+ IF p_action IN ('RECORD','CONFIRM') THEN PERFORM * FROM public.fr_v23_license(p_tenant,a); END IF;
+ IF p_action<>'RECORD' THEN
+ SELECT * INTO o FROM public.fr_v23_expense_events WHERE id=p_original AND tenant_id=p_tenant AND cycle_id=p_cycle AND action='RECORD';
+ IF NOT FOUND THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
+ IF p_cents<>o.cents OR p_reference<>o.reference OR p_date<o.occurred OR p_evidence=o.evidence
+ OR EXISTS(SELECT 1 FROM public.fr_v23_expense_events WHERE original_id=o.id AND action=p_action)
+ OR (p_action='REVERSE' AND NOT EXISTS(SELECT 1 FROM public.fr_v23_expense_events WHERE original_id=o.id AND action='CONFIRM' AND occurred<=p_date AND evidence<>p_evidence))
+ THEN RAISE EXCEPTION 'expense transition' USING ERRCODE='23514'; END IF;
+ IF p_action='CONFIRM' THEN
+ SELECT * INTO s FROM public.fr_v23_reserve_snapshot(p_tenant,p_cycle);
+ IF p_cents>s.unreserved_documented_cents THEN RAISE EXCEPTION 'insufficient documented cash' USING ERRCODE='23514'; END IF;
+ END IF;
+ INSERT INTO public.ledger_accounts(tenant_id,cycle_id,cycle_account_kind,account_code,account_name,account_type,balance_cents)
+ VALUES(p_tenant,p_cycle,'DOCUMENTED_EXPENSE','V23E'||left(replace(p_cycle::text,'-',''),16),'Despesas documentadas (não conciliadas)','EXPENSE',0)
+ ON CONFLICT(tenant_id,cycle_id,cycle_account_kind) DO NOTHING;
+ SELECT id INTO cash FROM public.ledger_accounts WHERE tenant_id=p_tenant AND cycle_id=p_cycle AND cycle_account_kind='MANUAL_DOCUMENTED' AND account_type='ASSET' FOR UPDATE;
+ SELECT id INTO expense FROM public.ledger_accounts WHERE tenant_id=p_tenant AND cycle_id=p_cycle AND cycle_account_kind='DOCUMENTED_EXPENSE' AND account_type='EXPENSE' FOR UPDATE;
+ delta:=CASE WHEN p_action='CONFIRM' THEN p_cents ELSE -p_cents END;
+ IF cash IS NULL OR expense IS NULL OR EXISTS(SELECT 1 FROM public.ledger_accounts WHERE (id=cash AND balance_cents<delta) OR (id=expense AND balance_cents< -delta))
+ THEN RAISE EXCEPTION 'expense balance' USING ERRCODE='23514'; END IF;
+ INSERT INTO public.ledger_transactions(tenant_id,cycle_id,transaction_date,description,reference_id)
+ VALUES(p_tenant,p_cycle,p_date::timestamp AT TIME ZONE 'America/Belem','V2.3 despesa documentada CI sem conciliação','V23E:'||p_original||':'||p_action) RETURNING id INTO tx;
+ INSERT INTO public.ledger_entries(tenant_id,transaction_id,account_id,entry_type,amount_cents) VALUES
+ (p_tenant,tx,expense,CASE WHEN delta>0 THEN 'DR' ELSE 'CR' END,p_cents),
+ (p_tenant,tx,cash,CASE WHEN delta>0 THEN 'CR' ELSE 'DR' END,p_cents);
+ UPDATE public.ledger_accounts SET balance_cents=balance_cents-delta WHERE id=cash;
+ UPDATE public.ledger_accounts SET balance_cents=balance_cents+delta WHERE id=expense;
+ END IF;
+ INSERT INTO public.fr_v23_expense_events(tenant_id,cycle_id,request_id,actor,action,original_id,cents,occurred,reference,evidence,ledger_id)
+ VALUES(p_tenant,p_cycle,p_request,a,p_action,p_original,p_cents,p_date,p_reference,p_evidence,tx) RETURNING id INTO eid;
+ RETURN eid;
+END $$;
+CREATE FUNCTION public.fr_v23_expense_summary(p_token text,p_tenant uuid,p_cycle uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE a uuid;pending bigint;documented bigint;reversed bigint;accounted bigint;
+BEGIN
+ a:=public.fr_v23_actor(p_token,p_tenant,true);
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
+ IF NOT EXISTS(SELECT 1 FROM public.fr_v23_policy WHERE tenant_id=p_tenant AND cycle_id=p_cycle)
+ THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
+ SELECT coalesce(sum(o.cents) FILTER(WHERE c.id IS NULL),0),coalesce(sum(o.cents) FILTER(WHERE c.id IS NOT NULL AND r.id IS NULL),0),
+ coalesce(sum(o.cents) FILTER(WHERE r.id IS NOT NULL),0) INTO pending,documented,reversed
+ FROM public.fr_v23_expense_events o
+ LEFT JOIN public.fr_v23_expense_events c ON c.original_id=o.id AND c.action='CONFIRM'
+ LEFT JOIN public.fr_v23_expense_events r ON r.original_id=o.id AND r.action='REVERSE'
+ WHERE o.tenant_id=p_tenant AND o.cycle_id=p_cycle AND o.action='RECORD';
+ SELECT coalesce(sum(balance_cents),0) INTO accounted FROM public.ledger_accounts WHERE tenant_id=p_tenant AND cycle_id=p_cycle AND cycle_account_kind='DOCUMENTED_EXPENSE';
+ IF accounted<>documented THEN RAISE EXCEPTION 'expense ledger mismatch' USING ERRCODE='23514'; END IF;
+ RETURN jsonb_build_object('tenant_id',p_tenant,'user_id',a,'role','TENANT_ADMIN','cycle_id',p_cycle,
+ 'pending_cents',pending,'documented_cents',documented,'reversed_cents',reversed,'bank_reconciled',false,'profit_eligible',false,'production_authorized',false);
+END $$;
+
 CREATE FUNCTION public.fr_v23_reserves(p_token text,p_tenant uuid,p_cycle uuid)
 RETURNS TABLE(documented_cents bigint,contested_cents bigint,reserved_cents bigint,unreserved_documented_cents bigint,
  reserve_deficit_cents bigint,bank_available_cents bigint,bank_reconciled boolean,payout_authorized boolean)
@@ -1093,5 +1189,6 @@ GRANT EXECUTE ON FUNCTION public.fr_v23_cycle(text,uuid,uuid,date,date,date,date
  public.fr_v23_reserves(text,uuid,uuid),public.fr_v23_reserve_event(text,uuid,uuid,uuid,text,bigint,uuid,text),
  public.fr_v23_cycle_directory(text,uuid,int),public.fr_v23_workspace(text,uuid,uuid,int),public.fr_v23_form_options(text,uuid,uuid,text,int),
  public.fr_v23_invite(text,uuid,uuid,uuid,date,int,timestamptz),public.fr_v23_revoke_invite(text,uuid,uuid,uuid),
- public.fr_v23_contribution_position(text,uuid,uuid,uuid,date) TO frcaixinha_pg18_app;
+ public.fr_v23_contribution_position(text,uuid,uuid,uuid,date),
+ public.fr_v23_expense_event(text,uuid,uuid,uuid,text,uuid,bigint,date,text,text),public.fr_v23_expense_summary(text,uuid,uuid) TO frcaixinha_pg18_app;
 COMMIT;

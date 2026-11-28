@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
+import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,parseExpenseSummary,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
 import type {AuthenticatedUser} from '../services/authService';
 const id=(n:number)=>'aaaaaaaa-aaaa-4aaa-8aaa-'+String(n).padStart(12,'0');
 const s:Scope={tenantId:id(1),userId:id(2),role:'TENANT_ADMIN'},cycle=id(3),member=id(4);
@@ -52,3 +52,17 @@ current=true;response=Response.json(position);
 transport.send=async(url,options)=>{assert.equal(options.method,'GET');assert.equal(options.cache,'no-store');assert.equal(url,'https://api.frfinance.com.br/api/v1/tenants/'+s.tenantId+'/v23/cycles/'+cycle+'/members/'+member+'/contribution-position?reference_date=2027-03-11');return response.clone();};
 assert.deepEqual(await readV23(transport,s,{kind:'position',cycleId:cycle,membershipId:member,reference:position.reference_date,policyHash:policy.policy_hash}),parse(position));
 console.log('M41800_POSITION_SCENARIO_SCOPE_THRESHOLDS_NO_ELIGIBILITY=PASS');
+
+const expenseSummary={tenant_id:s.tenantId,user_id:s.userId,role:s.role,cycle_id:cycle,pending_cents:3000,documented_cents:3000,reversed_cents:0,bank_reconciled:false,profit_eligible:false,production_authorized:false};
+assert.equal(parseExpenseSummary(expenseSummary,s,cycle).documented_cents,3000);
+for(const patch of [{tenant_id:id(9)},{cycle_id:id(9)},{role:'TENANT_MEMBER'},{documented_cents:-1},{pending_cents:0.5},{profit_eligible:true},{production_authorized:true},{bank_reconciled:true}])assert.throws(()=>parseExpenseSummary({...expenseSummary,...patch},s,cycle));
+assert.throws(()=>parseExpenseSummary({...expenseSummary,role:ms.role},ms,cycle));
+const deficit={...ws,reserves:{...reserves,documented_cents:1000,contested_cents:2000,reserved_cents:400,unreserved_documented_cents:0,reserve_deficit_cents:1400}};
+assert.equal(parseWorkspace(deficit,s,cycle,0).reserves?.reserve_deficit_cents,1400);
+assert.throws(()=>parseWorkspace({...deficit,reserves:{...deficit.reserves,reserve_deficit_cents:0}},s,cycle,0));
+let expenseReads=0;
+transport.send=async(url,options)=>{expenseReads++;assert.equal(options.method,'GET');assert.equal(options.cache,'no-store');assert.equal(url,'https://api.frfinance.com.br/api/v1/tenants/'+s.tenantId+'/v23/cycles/'+cycle+'/expenses');return Response.json(expenseSummary);};
+assert.equal((await readV23(transport,s,{kind:'expenses',cycleId:cycle}) as ReturnType<typeof parseExpenseSummary>).documented_cents,3000);
+user={...user,role:ms.role};
+await assert.rejects(readV23(transport,ms,{kind:'expenses',cycleId:cycle}));assert.equal(expenseReads,1);
+console.log('M41810_EXPENSE_READBACK_SCOPE_DEFICIT_NO_PAYOUT=PASS');

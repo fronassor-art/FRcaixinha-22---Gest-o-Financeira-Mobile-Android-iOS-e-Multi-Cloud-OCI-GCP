@@ -97,6 +97,16 @@ class ReservationInput(Strict):
     related_hold: UUID|None=None
     reason: str=Field(min_length=8,max_length=160)
 
+class ExpenseInput(Strict):
+    request_id: UUID
+    action: Literal["RECORD","CONFIRM","REVERSE"]
+    original_id: UUID|None=None
+    cents: int=Field(strict=True,gt=0,le=100000000)
+    occurred: date
+    reference: str=Field(min_length=3,max_length=100)
+    evidence_ref: str=Field(min_length=3,max_length=160)
+    accepted: Accepted
+
 class ReviewInput(Strict):
     request_id: UUID
     occurred: date
@@ -185,6 +195,17 @@ async def member_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depen
 async def contribution_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,reference_date:date,request:Request,conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_contribution_position($1,$2,$3,$4,$5)::text AS payload",
         bearer_token(request),tenant_id,cycle_id,membership_id,reference_date))
+    return readback_payload(row)
+
+@router.post("/cycles/{cycle_id}/expenses")
+async def expense_event(tenant_id:UUID,cycle_id:UUID,p:ExpenseInput,request:Request,conn=Depends(unreleased_transaction)):
+    return await call(conn.fetchrow("SELECT public.fr_v23_expense_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS event_id",
+        bearer_token(request),tenant_id,cycle_id,p.request_id,p.action,p.original_id,p.cents,p.occurred,p.reference,p.evidence_ref))
+
+@router.get("/cycles/{cycle_id}/expenses")
+async def expense_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+    row=await call(conn.fetchrow("SELECT public.fr_v23_expense_summary($1,$2,$3)::text AS payload",
+        bearer_token(request),tenant_id,cycle_id))
     return readback_payload(row)
 
 @router.get("/cycles/{cycle_id}/reserves")

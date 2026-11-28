@@ -2,7 +2,7 @@ import {OnboardingGateV23} from './OnboardingGateV23';
 import React,{useEffect,useRef,useState} from 'react';
 import {authService} from '../services/authService';
 import {productTransactionalApiV23 as api} from '../services/productTransactionalApiV23';
-import type {Scope,Directory,Workspace,ContributionPosition} from '../services/productTransactionalBoundaryV23';
+import type {Scope,Directory,Workspace,ContributionPosition,ExpenseSummary} from '../services/productTransactionalBoundaryV23';
 import {formatBRL} from '../services/financialEngine';
 import {ProductTransactionalFormsV23} from './ProductTransactionalFormsV23';
 const money=(n:number)=>formatBRL(n/100);
@@ -14,13 +14,14 @@ export function ProductTransactionalPanelV23(scope:Scope){
  const [cycle,setCycle]=useState(''),[offset,setOffset]=useState(0),[directoryOffset,setDirectoryOffset]=useState(0);
  const [busy,setBusy]=useState(false),[message,setMessage]=useState(''),[cap,setCap]=useState(false);
  const [position,setPosition]=useState<ContributionPosition|null>(null),[positionMember,setPositionMember]=useState(''),[reference,setReference]=useState('');
+ const [expenses,setExpenses]=useState<ExpenseSummary|null>(null);
  const seq=useRef(0),mounted=useRef(true);
- useEffect(()=>{mounted.current=true;const clear=()=>{seq.current++;setDirectory(null);setWorkspace(null);setPosition(null);setPositionMember('');setReference('');setCycle('');setCap(false);setBusy(false);setMessage('Sessão alterada. Consulte novamente.');};
+ useEffect(()=>{mounted.current=true;const clear=()=>{seq.current++;setDirectory(null);setWorkspace(null);setExpenses(null);setPosition(null);setPositionMember('');setReference('');setCycle('');setCap(false);setBusy(false);setMessage('Sessão alterada. Consulte novamente.');};
  const unsubscribe=authService.subscribe(clear);return()=>{mounted.current=false;seq.current++;unsubscribe();};},[userId,tenantId,role]);
  async function load(kind:'directory'|'workspace',page:number,id=''){
   const n=++seq.current,snapshot=authService.captureSession();
   const current=()=>mounted.current&&seq.current===n&&authService.isSessionSnapshotCurrent(snapshot);
-  setBusy(true);setMessage('');setWorkspace(null);setPosition(null);setPositionMember('');setReference('');
+  setBusy(true);setMessage('');setWorkspace(null);setExpenses(null);setPosition(null);setPositionMember('');setReference('');
   if(kind==='directory'){setDirectory(null);setCycle('');setCap(false);}
   try{
    if(kind==='directory'){await api.capabilities(scope);if(!current())return;setCap(true);
@@ -41,7 +42,16 @@ export function ProductTransactionalPanelV23(scope:Scope){
   catch(e){if(current())setMessage(e instanceof Error?e.message:'Consulta indisponível.');}
   finally{if(current())setBusy(false);}
  }
- const choose=(id:string)=>{setCycle(id);setWorkspace(null);setOffset(0);if(id)void load('workspace',0,id);};
+ async function loadExpenses(){
+  if(role!=='TENANT_ADMIN'||!workspace||workspace.cycle_id!==cycle)return;
+  const n=++seq.current,snapshot=authService.captureSession();
+  const current=()=>mounted.current&&seq.current===n&&authService.isSessionSnapshotCurrent(snapshot);
+  setBusy(true);setMessage('');setExpenses(null);
+  try{const value=await api.expenses(scope,cycle);if(current())setExpenses(value);}
+  catch(e){if(current())setMessage(e instanceof Error?e.message:'Consulta de despesas indisponível.');}
+  finally{if(current())setBusy(false);}
+ }
+ const choose=(id:string)=>{setCycle(id);setWorkspace(null);setExpenses(null);setOffset(0);if(id)void load('workspace',0,id);};
  return <section className="rounded-xl border border-emerald-200 bg-white p-4 space-y-3" aria-label="Gestão transacional V2.3">
   <h3 className="font-bold text-emerald-950">Ciclos V2.3 — servidor</h3>
   <p className="text-sm">Consulta autenticada, separada da demonstração. Abertura, aceites, adesões, recebimentos e reservas ainda não autorizados para gravação neste ambiente.</p>
@@ -71,6 +81,11 @@ export function ProductTransactionalPanelV23(scope:Scope){
     {position&&<div role="status" className="space-y-1"><p>Vencido não quitado: {money(position.overdue_cents)} · pendente de conferência: {money(position.pending_overdue_cents)}.</p><p>Maior atraso: {position.overdue_days} dias · competências não quitadas: {position.unpaid_competences} · maior sequência: {position.consecutive_competences}.</p><p>Limite de dias ({position.late_days}): {position.days_threshold_reached?'atingido':'não atingido'} · limite de competências ({position.late_competences}): {position.competences_threshold_reached?'atingido':'não atingido'}.</p><p className="font-medium">Nenhuma decisão de elegibilidade ou pagamento autorizada.</p></div>}
    </div>}
    {workspace.reserves&&<div className="rounded-lg bg-slate-50 p-3 text-sm space-y-1"><h4 className="font-semibold">Reservas gerenciais</h4><p>Documentado {money(workspace.reserves.documented_cents)} · contestado {money(workspace.reserves.contested_cents)} · reservado {money(workspace.reserves.reserved_cents)}.</p><p>Não reservado {money(workspace.reserves.unreserved_documented_cents)} · déficit {money(workspace.reserves.reserve_deficit_cents)}.</p><p className="font-semibold">Disponibilidade bancária autorizada: R$ 0,00. Sem conciliação.</p></div>}
+   {role==='TENANT_ADMIN'&&<div className="rounded-lg border border-slate-200 p-3 space-y-2 text-sm">
+    <h4 className="font-semibold">Despesas do ciclo — documentadas</h4>
+    <button type="button" className={btn} disabled={busy} onClick={()=>void loadExpenses()}>Consultar despesas</button>
+    {expenses&&<div role="status"><p>Pendentes de conferência: {money(expenses.pending_cents)}</p><p>Documentadas líquidas de estorno: {money(expenses.documented_cents)}</p><p>Histórico estornado: {money(expenses.reversed_cents)}</p><p className="font-medium">Sem conciliação bancária, autorização de pagamento ou reconhecimento de lucro elegível.</p></div>}
+   </div>}
    {workspace.items.map(x=><article className="rounded border p-2 text-sm" key={x.contribution_id}><p className="font-medium">{x.due_date} · {x.payment_status}</p>{role==='TENANT_ADMIN'&&<p className="break-all text-xs">Vínculo {x.membership_id}</p>}<p>Devido {money(x.due_cents)} · pago {money(x.paid_cents)} · pendente de conferência {money(x.pending_manual_cents)}</p></article>)}
    <div className="flex flex-wrap gap-2"><button className={btn} disabled={busy} onClick={()=>void load('workspace',offset,cycle)}>Atualizar ciclo</button>{offset>0&&<button className={btn} disabled={busy} onClick={()=>void load('workspace',offset-50,cycle)}>Competências anteriores</button>}{workspace.has_more&&offset<10000&&<button className={btn} disabled={busy} onClick={()=>void load('workspace',offset+50,cycle)}>Mais competências</button>}</div>
   </>}

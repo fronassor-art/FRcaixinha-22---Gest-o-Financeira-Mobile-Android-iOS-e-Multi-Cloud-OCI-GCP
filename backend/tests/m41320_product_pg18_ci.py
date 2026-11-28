@@ -359,6 +359,72 @@ async def main():
             assert (await get(first))["paid_cents"]==0
             await owner.execute("UPDATE public.saas_license_entitlements SET status='ACTIVE' WHERE id=$1",ent)
             print("M41470_SUSPENSION_NEW_COMMITMENTS_DENIED_CONTINUITY_PRESERVED=PASS")
+            # M41810: existing journal only, no payout or profit eligibility.
+            ep=f"/cycles/{c}/expenses"
+            await get(ep,ha,403)
+            await get(ep,ho,403)
+            initial=await get(ep)
+            assert initial["pending_cents"]==initial["documented_cents"]==initial["reversed_cents"]==0
+            fund=(await post("/manual-receipts",new_receipt(obligation,6000)))["receipt_id"]
+            await post(f"/manual-receipts/{fund}/CONFIRM",{**review,"request_id":str(uuid4())})
+            reservation={**hold,"request_id":str(uuid4()),"cents":2000}
+            hold_id=(await post(res1,reservation))["event_id"]
+            exp=dict(request_id=str(uuid4()),action="RECORD",original_id=None,cents=3000,occurred="2027-01-10",reference="CI-EXP-"+uuid4().hex,evidence_ref="CI-DESPESA-RECIBO",accepted=True)
+            await post(ep,exp,ha,403)
+            await post(ep,exp,ho,403)
+            tx_before=await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1 AND cycle_id=$2",t,UUID(c))
+            one=(await post(ep,exp))["event_id"]
+            assert (await post(ep,exp))["event_id"]==one
+            await post(ep,{**exp,"cents":3001},h,409)
+            await post(ep,{**exp,"request_id":str(uuid4())},h,409)
+            two_exp={**exp,"request_id":str(uuid4()),"reference":"CI-EXP-"+uuid4().hex}
+            two=(await post(ep,two_exp))["event_id"]
+            assert (await get(ep))["pending_cents"]==6000
+            assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1 AND cycle_id=$2",t,UUID(c))==tx_before
+            confirms=[{**x,"request_id":str(uuid4()),"action":"CONFIRM","original_id":eid,"evidence_ref":"CI-DESPESA-CONFERIDA"} for x,eid in ((exp,one),(two_exp,two))]
+            await post(f"/cycles/{c2}/expenses",confirms[0],h,403)
+            await post(ep,{**confirms[0],"action":"REVERSE","request_id":str(uuid4())},h,409)
+            await post(ep,{**confirms[0],"cents":2999},h,409)
+            outcomes=await asyncio.gather(*[client.post(prefix+ep,json=x,headers=h) for x in confirms])
+            assert sorted(x.status_code for x in outcomes)==[200,409]
+            won=next(i for i,x in enumerate(outcomes) if x.status_code==200)
+            assert (await post(ep,confirms[won]))==outcomes[won].json()
+            snapshot=await get(ep)
+            assert snapshot["pending_cents"]==3000 and snapshot["documented_cents"]==3000 and snapshot["profit_eligible"] is False
+            assert (await get(res1))["unreserved_documented_cents"]==1000
+            assert (await get(first))["member_capital_documented_cents"]==6000
+            assert (await get(first))["manual_documented_cents"]==3000
+            assert (await get(f"/cycles/{c2}/expenses"))["documented_cents"]==0
+            view=dict(op="EXPENSE_VIEW",raw=snapshot,scope=admin_scope,cycle=c)
+            proc=await asyncio.to_thread(subprocess.run,[str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],
+                input=json.dumps(view),text=True,capture_output=True,cwd=root,timeout=30)
+            assert proc.returncode==0,"M41810_MOBILE_EXPENSE_REJECTED"
+            assert json.loads(proc.stdout)["documented_cents"]==3000
+            # A later contest may exceed cash left after the expense: expose deficit.
+            await post(f"/manual-receipts/{fund}/CONTEST",{**review,"request_id":str(uuid4())},ha)
+            deficit=await get(res1)
+            assert deficit["contested_cents"]==6000 and deficit["documented_cents"]==3000
+            assert deficit["unreserved_documented_cents"]==0 and deficit["reserve_deficit_cents"]==5000
+            await owner.execute("UPDATE public.saas_license_entitlements SET status='SUSPENDED' WHERE id=$1",ent)
+            await post(ep,{**exp,"request_id":str(uuid4()),"reference":"CI-EXP-"+uuid4().hex},h,403)
+            reverse={**confirms[won],"request_id":str(uuid4()),"action":"REVERSE","occurred":"2027-01-11","evidence_ref":"CI-DESPESA-ESTORNO"}
+            reversal=(await post(ep,reverse))["event_id"]
+            assert (await post(ep,reverse))["event_id"]==reversal
+            await post(ep,{**reverse,"request_id":str(uuid4())},h,409)
+            assert (await get(ep))["documented_cents"]==0 and (await get(ep))["reversed_cents"]==3000
+            assert (await get(res1))["unreserved_documented_cents"]==0
+            assert (await get(res1))["reserve_deficit_cents"]==2000
+            assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1 AND cycle_id=$2",t,UUID(c))==tx_before+2
+            assert await owner.fetchval("SELECT count(*) FROM (SELECT transaction_id FROM public.ledger_entries WHERE tenant_id=$1 GROUP BY transaction_id HAVING sum(CASE WHEN entry_type='DR' THEN amount_cents ELSE -amount_cents END)<>0) q",t)==0
+            async with pool.acquire() as db:
+                try: await db.fetchval("SELECT count(*) FROM public.fr_v23_expense_events")
+                except asyncpg.InsufficientPrivilegeError: pass
+                else: raise AssertionError("direct expense metadata access")
+            await post(res1,{**reservation,"request_id":str(uuid4()),"action":"RELEASE","related_hold":hold_id})
+            await post(f"/manual-receipts/{fund}/REVERSE",{**rev,"request_id":str(uuid4())})
+            await owner.execute("UPDATE public.saas_license_entitlements SET status='ACTIVE' WHERE id=$1",ent)
+            assert (await get(first))["paid_cents"]==0
+            print("M41810_EXPENSE_PENDING_CONFIRM_RACE_LEDGER_REVERSAL=PASS")
             # Synthetic canonical intent only: no provider call, no settlement.
             async def pix(ob,tenant_id=t,payer=member_a):
                 return await owner.fetchval("INSERT INTO public.pix_payment_intents(tenant_id,contribution_id,payer_user_id,amount_cents,idempotency_key,pix_copy_paste,expires_at) VALUES($1,$2,$3,1000,$4,'CI_NOT_A_PIX_CODE',now()+interval '10 minutes') RETURNING id",tenant_id,ob,payer,uuid4().hex)
