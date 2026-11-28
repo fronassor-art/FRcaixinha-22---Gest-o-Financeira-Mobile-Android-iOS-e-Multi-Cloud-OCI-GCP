@@ -99,6 +99,19 @@ export function parseCapitalDaysScenario(v:unknown,s:Scope,cycle:string,member:s
  return Object.freeze({cycle_start:start,joined,cutoff_exclusive:cutoff,capital_at_cutoff_cents:capital,current_capital_cents:current,capital_days_cents:raw,current_contested_cents:contested,current_pending_cents:pending,cutoff_approved:false as const,eligibility_decided:false as const,bank_reconciled:false as const,payout_authorized:false as const,production_authorized:false as const});
 }
 export type CapitalDaysScenario=ReturnType<typeof parseCapitalDaysScenario>;
+/** M41830: only documentary evidence; no inferred zero or recognized net profit. */
+export function parseClosingBasis(v:unknown,s:Scope,cycle:string,cutoff:string,policyHash:string){
+ const x=exact(v,'tenant_id user_id role cycle_id policy_hash cycle_start cutoff_exclusive basis admin_bps member_bps admitted_members capital_days_cents capital_at_cutoff_cents current_capital_cents current_documented_cash_cents current_documented_expense_cents pending_expense_cents reversed_expense_cents pending_receipt_cents contested_receipt_cents reserved_cents reserve_deficit_cents journal_transactions journal_at_or_after_cutoff realized_revenue_cents recognized_loss_cents eligible_net_profit_cents admin_distribution_cents member_distribution_cents cutoff_approved eligibility_decided bank_reconciled payout_authorized production_authorized');
+ sameScope(x,s);
+ if(s.role!=='TENANT_ADMIN'||uuid(x.cycle_id)!==uuid(cycle)||hash(x.policy_hash)!==hash(policyHash)||date(x.cutoff_exclusive)!==date(cutoff)||date(x.cycle_start)>=cutoff||x.basis!=='DOCUMENTARY_CLOSING_REVIEW_CURRENT_EVIDENCE')fail();
+ for(const k of ['cutoff_approved','eligibility_decided','bank_reconciled','payout_authorized','production_authorized'])off(x[k]);
+ for(const k of ['realized_revenue_cents','recognized_loss_cents','eligible_net_profit_cents','admin_distribution_cents','member_distribution_cents'])if(x[k]!==null)fail();
+ const admin=num(x.admin_bps,0,10000),member=num(x.member_bps,0,10000),n=num(x.admitted_members),capital=num(x.current_capital_cents),cutCapital=num(x.capital_at_cutoff_cents),cash=num(x.current_documented_cash_cents),expense=num(x.current_documented_expense_cents),pendingExpense=num(x.pending_expense_cents),reversed=num(x.reversed_expense_cents),pending=num(x.pending_receipt_cents),contested=num(x.contested_receipt_cents),reserved=num(x.reserved_cents),deficit=num(x.reserve_deficit_cents),tx=num(x.journal_transactions),outside=num(x.journal_at_or_after_cutoff),weight=x.capital_days_cents;
+ if(typeof weight!=='string'||!/^(0|[1-9][0-9]{0,29})$/.test(weight))return fail();
+ if(admin+member!==10000||cash!==capital-expense||contested>capital||BigInt(deficit)!==(BigInt(reserved)+BigInt(contested)>BigInt(cash)?BigInt(reserved)+BigInt(contested)-BigInt(cash):0n)||outside>tx||BigInt(weight)<BigInt(cutCapital)||(n===0&&(capital!==0||cutCapital!==0||pending!==0||weight!=='0')))fail();
+ return Object.freeze({cycle_start:date(x.cycle_start),cutoff_exclusive:cutoff,admin_bps:admin,member_bps:member,admitted_members:n,capital_days_cents:weight,capital_at_cutoff_cents:cutCapital,current_capital_cents:capital,current_documented_cash_cents:cash,current_documented_expense_cents:expense,pending_expense_cents:pendingExpense,reversed_expense_cents:reversed,pending_receipt_cents:pending,contested_receipt_cents:contested,reserved_cents:reserved,reserve_deficit_cents:deficit,journal_transactions:tx,journal_at_or_after_cutoff:outside,realized_revenue_cents:null,recognized_loss_cents:null,eligible_net_profit_cents:null,admin_distribution_cents:null,member_distribution_cents:null,cutoff_approved:false as const,eligibility_decided:false as const,bank_reconciled:false as const,payout_authorized:false as const,production_authorized:false as const});
+}
+export type ClosingBasis=ReturnType<typeof parseClosingBasis>;
 export type Directory=ReturnType<typeof parseDirectory>;
 export type Workspace=ReturnType<typeof parseWorkspace>;
 export type OptionKind='DOCUMENT'|'ADMIT'|'CONFIRM'|'REVERSE'|'CONTEST'|'RELEASE';
@@ -120,13 +133,14 @@ export function parseFormOptions(v:unknown,s:Scope,kind:OptionKind,cycle:string|
  return {kind,cycle_id:cycle===null?null:uuid(cycle),scope:{userId:uuid(s.userId),tenantId:uuid(s.tenantId),role:s.role},items,has_more:p.has_more,offset};
 }
 export type FormOptions=ReturnType<typeof parseFormOptions>;
-type Read={kind:'capital-days';cycleId:string;membershipId:string;cutoff:string;policyHash:string}|{kind:'expenses';cycleId:string}|{kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
+type Read={kind:'closing-basis';cycleId:string;cutoff:string;policyHash:string}|{kind:'capital-days';cycleId:string;membershipId:string;cutoff:string;policyHash:string}|{kind:'expenses';cycleId:string}|{kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
 export async function readV23(t:Transport,s:Scope,q:Read){
  const tenant=uuid(s.tenantId),userId=uuid(s.userId);if(s.role!=='TENANT_ADMIN'&&s.role!=='TENANT_MEMBER')fail();
  const snapshot=t.captureSession(),u=t.getUser();if(!snapshot.token||!u||!t.isCurrent(snapshot)||uuid(u.id)!==userId||!u.tenantId||uuid(u.tenantId)!==tenant||u.role!==s.role)throw Error('Sessão ou caixinha alterada.');
  const origin=classifyApiOrigin(t.origin());if(origin.kind==='BLOCKED')throw Error('Servidor FR Finance não configurado.');
  let path='/capabilities';if(q.kind==='directory')path='/cycles?offset='+num(q.offset,0,10000);if(q.kind==='workspace')path='/cycles/'+uuid(q.cycleId)+'/workspace?offset='+num(q.offset,0,10000);
  if(q.kind==='expenses'){if(s.role!=='TENANT_ADMIN')fail();path='/cycles/'+uuid(q.cycleId)+'/expenses';}
+ if(q.kind==='closing-basis'){if(s.role!=='TENANT_ADMIN')fail();path='/cycles/'+uuid(q.cycleId)+'/closing-basis?cutoff_exclusive='+date(q.cutoff);}
  if(q.kind==='capital-days')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/capital-days-scenario?cutoff_exclusive='+date(q.cutoff);
  if(q.kind==='position')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/contribution-position?reference_date='+date(q.reference);
  if(q.kind==='options'){
@@ -142,5 +156,5 @@ export async function readV23(t:Transport,s:Scope,q:Read){
  if(res.status===404)throw Error('Rota V2.3 ausente (HTTP 404). Verifique a versão do servidor.');
  if(!res.ok)throw Error('Consulta V2.3 recusada (HTTP '+res.status+').');
  const v:unknown=await res.json();if(!t.isCurrent(snapshot))throw Error('Sessão alterada durante consulta.');
- return q.kind==='capital-days'?parseCapitalDaysScenario(v,s,q.cycleId,q.membershipId,q.cutoff,q.policyHash):q.kind==='expenses'?parseExpenseSummary(v,s,q.cycleId):q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
+ return q.kind==='closing-basis'?parseClosingBasis(v,s,q.cycleId,q.cutoff,q.policyHash):q.kind==='capital-days'?parseCapitalDaysScenario(v,s,q.cycleId,q.membershipId,q.cutoff,q.policyHash):q.kind==='expenses'?parseExpenseSummary(v,s,q.cycleId):q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
 }

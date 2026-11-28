@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,parseExpenseSummary,parseCapitalDaysScenario,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
+import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,parseExpenseSummary,parseCapitalDaysScenario,parseClosingBasis,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
 import type {AuthenticatedUser} from '../services/authService';
 const id=(n:number)=>'aaaaaaaa-aaaa-4aaa-8aaa-'+String(n).padStart(12,'0');
 const s:Scope={tenantId:id(1),userId:id(2),role:'TENANT_ADMIN'},cycle=id(3),member=id(4);
@@ -75,3 +75,15 @@ user={...user,role:s.role};
 transport.send=async(url,options)=>{assert.equal(options.method,'GET');assert.equal(options.cache,'no-store');assert.equal(url,'https://api.frfinance.com.br/api/v1/tenants/'+s.tenantId+'/v23/cycles/'+cycle+'/members/'+member+'/capital-days-scenario?cutoff_exclusive=2027-01-12');return Response.json(capScenario);};
 assert.deepEqual(await readV23(transport,s,{kind:'capital-days',cycleId:cycle,membershipId:member,cutoff:capScenario.cutoff_exclusive,policyHash:policy.policy_hash}),parseCapital(capScenario));
 console.log('M41820_CAPITAL_DAYS_DOCUMENTARY_SCENARIO_SCOPE_NO_ELIGIBILITY=PASS');
+
+const closing={tenant_id:s.tenantId,user_id:s.userId,role:s.role,cycle_id:cycle,policy_hash:policy.policy_hash,cycle_start:dates.start_date,cutoff_exclusive:'2027-01-12',basis:'DOCUMENTARY_CLOSING_REVIEW_CURRENT_EVIDENCE',admin_bps:1300,member_bps:8700,admitted_members:1,capital_days_cents:'21100',capital_at_cutoff_cents:6000,current_capital_cents:6000,current_documented_cash_cents:3000,current_documented_expense_cents:3000,pending_expense_cents:3000,reversed_expense_cents:0,pending_receipt_cents:0,contested_receipt_cents:0,reserved_cents:2000,reserve_deficit_cents:0,journal_transactions:8,journal_at_or_after_cutoff:0,realized_revenue_cents:null,recognized_loss_cents:null,eligible_net_profit_cents:null,admin_distribution_cents:null,member_distribution_cents:null,cutoff_approved:false,eligibility_decided:false,bank_reconciled:false,payout_authorized:false,production_authorized:false};
+const parseClosing=(v:unknown)=>parseClosingBasis(v,s,cycle,closing.cutoff_exclusive,policy.policy_hash);
+assert.equal(parseClosing(closing).eligible_net_profit_cents,null);
+assert.equal(parseClosing({...closing,contested_receipt_cents:6000,reserve_deficit_cents:5000}).reserve_deficit_cents,5000);
+for(const patch of [{tenant_id:id(9)},{cycle_id:id(9)},{policy_hash:'c'.repeat(64)},{admin_bps:1500},{member_bps:8500},{current_documented_cash_cents:6000},{reserve_deficit_cents:1},{journal_at_or_after_cutoff:9},{realized_revenue_cents:0},{eligible_net_profit_cents:0},{admin_distribution_cents:1},{member_distribution_cents:1},{cutoff_approved:true},{eligibility_decided:true},{bank_reconciled:true},{production_authorized:true}])assert.throws(()=>parseClosing({...closing,...patch}));
+let closingReads=0;
+transport.send=async(url,options)=>{closingReads++;assert.equal(options.method,'GET');assert.equal(options.cache,'no-store');assert.equal(url,'https://api.frfinance.com.br/api/v1/tenants/'+s.tenantId+'/v23/cycles/'+cycle+'/closing-basis?cutoff_exclusive=2027-01-12');return Response.json(closing);};
+assert.deepEqual(await readV23(transport,s,{kind:'closing-basis',cycleId:cycle,cutoff:closing.cutoff_exclusive,policyHash:policy.policy_hash}),parseClosing(closing));
+user={...user,role:ms.role};
+await assert.rejects(readV23(transport,ms,{kind:'closing-basis',cycleId:cycle,cutoff:closing.cutoff_exclusive,policyHash:policy.policy_hash}));assert.equal(closingReads,1);
+console.log('M41830_CLOSING_BASIS_NO_FAKE_PROFIT_OR_DISTRIBUTION=PASS');

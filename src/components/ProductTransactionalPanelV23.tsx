@@ -2,7 +2,7 @@ import {OnboardingGateV23} from './OnboardingGateV23';
 import React,{useEffect,useRef,useState} from 'react';
 import {authService} from '../services/authService';
 import {productTransactionalApiV23 as api} from '../services/productTransactionalApiV23';
-import type {Scope,Directory,Workspace,ContributionPosition,ExpenseSummary,CapitalDaysScenario} from '../services/productTransactionalBoundaryV23';
+import type {Scope,Directory,Workspace,ContributionPosition,ExpenseSummary,CapitalDaysScenario,ClosingBasis} from '../services/productTransactionalBoundaryV23';
 import {formatBRL} from '../services/financialEngine';
 import {ProductTransactionalFormsV23} from './ProductTransactionalFormsV23';
 const money=(n:number)=>formatBRL(n/100);
@@ -16,13 +16,14 @@ export function ProductTransactionalPanelV23(scope:Scope){
  const [position,setPosition]=useState<ContributionPosition|null>(null),[positionMember,setPositionMember]=useState(''),[reference,setReference]=useState('');
  const [expenses,setExpenses]=useState<ExpenseSummary|null>(null);
  const [capital,setCapital]=useState<CapitalDaysScenario|null>(null),[cutoff,setCutoff]=useState('');
+ const [closingBasis,setClosingBasis]=useState<ClosingBasis|null>(null),[closingCutoff,setClosingCutoff]=useState('');
  const seq=useRef(0),mounted=useRef(true);
- useEffect(()=>{mounted.current=true;const clear=()=>{seq.current++;setDirectory(null);setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setPosition(null);setPositionMember('');setReference('');setCycle('');setCap(false);setBusy(false);setMessage('Sessão alterada. Consulte novamente.');};
+ useEffect(()=>{mounted.current=true;const clear=()=>{seq.current++;setDirectory(null);setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setClosingBasis(null);setClosingCutoff('');setPosition(null);setPositionMember('');setReference('');setCycle('');setCap(false);setBusy(false);setMessage('Sessão alterada. Consulte novamente.');};
  const unsubscribe=authService.subscribe(clear);return()=>{mounted.current=false;seq.current++;unsubscribe();};},[userId,tenantId,role]);
  async function load(kind:'directory'|'workspace',page:number,id=''){
   const n=++seq.current,snapshot=authService.captureSession();
   const current=()=>mounted.current&&seq.current===n&&authService.isSessionSnapshotCurrent(snapshot);
-  setBusy(true);setMessage('');setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setPosition(null);setPositionMember('');setReference('');
+  setBusy(true);setMessage('');setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setClosingBasis(null);setClosingCutoff('');setPosition(null);setPositionMember('');setReference('');
   if(kind==='directory'){setDirectory(null);setCycle('');setCap(false);}
   try{
    if(kind==='directory'){await api.capabilities(scope);if(!current())return;setCap(true);
@@ -62,7 +63,17 @@ export function ProductTransactionalPanelV23(scope:Scope){
   catch(e){if(current())setMessage(e instanceof Error?e.message:'Consulta de Capital-Dias indisponível.');}
   finally{if(current())setBusy(false);}
  }
- const choose=(id:string)=>{setCycle(id);setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setOffset(0);if(id)void load('workspace',0,id);};
+ async function loadClosingBasis(){
+  if(role!=='TENANT_ADMIN'||!workspace||workspace.cycle_id!==cycle||!closingCutoff)return;
+  const n=++seq.current,snapshot=authService.captureSession();
+  const current=()=>mounted.current&&seq.current===n&&authService.isSessionSnapshotCurrent(snapshot);
+  setBusy(true);setMessage('');setClosingBasis(null);
+  try{const value=await api.closingBasis(scope,cycle,closingCutoff,workspace.policy.policy_hash);
+   if(current()){if(value.cycle_start!==workspace.policy.start_date||value.admin_bps!==workspace.policy.admin_bps)throw Error('Política alterada. Atualize o ciclo.');setClosingBasis(value);}}
+  catch(e){if(current())setMessage(e instanceof Error?e.message:'Pré-fechamento indisponível.');}
+  finally{if(current())setBusy(false);}
+ }
+ const choose=(id:string)=>{setCycle(id);setWorkspace(null);setExpenses(null);setCapital(null);setCutoff('');setClosingBasis(null);setClosingCutoff('');setOffset(0);if(id)void load('workspace',0,id);};
  return <section className="rounded-xl border border-emerald-200 bg-white p-4 space-y-3" aria-label="Gestão transacional V2.3">
   <h3 className="font-bold text-emerald-950">Ciclos V2.3 — servidor</h3>
   <p className="text-sm">Consulta autenticada, separada da demonstração. Abertura, aceites, adesões, recebimentos e reservas ainda não autorizados para gravação neste ambiente.</p>
@@ -103,6 +114,13 @@ export function ProductTransactionalPanelV23(scope:Scope){
     <h4 className="font-semibold">Despesas do ciclo — documentadas</h4>
     <button type="button" className={btn} disabled={busy} onClick={()=>void loadExpenses()}>Consultar despesas</button>
     {expenses&&<div role="status"><p>Pendentes de conferência: {money(expenses.pending_cents)}</p><p>Documentadas líquidas de estorno: {money(expenses.documented_cents)}</p><p>Histórico estornado: {money(expenses.reversed_cents)}</p><p className="font-medium">Sem conciliação bancária, autorização de pagamento ou reconhecimento de lucro elegível.</p></div>}
+   </div>}
+   {role==='TENANT_ADMIN'&&<div className="rounded-lg border border-slate-200 p-3 space-y-2 text-sm">
+    <h4 className="font-semibold">Base documental de pré-fechamento</h4>
+    <p>Capital e peso no corte explícito; caixa, despesas e reservas atuais. Não constitui resultado financeiro do período nem autorização de fechamento.</p>
+    <label className="block">Corte exclusivo do cenário<input type="date" className={field} value={closingCutoff} disabled={busy} onChange={e=>{setClosingCutoff(e.target.value);setClosingBasis(null);}}/></label>
+    <button type="button" className={btn} disabled={busy||!closingCutoff} onClick={()=>void loadClosingBasis()}>Conferir base do ciclo</button>
+    {closingBasis&&<div role="status" className="space-y-1"><p>Vínculos admitidos: {closingBasis.admitted_members} · política registrada: {closingBasis.admin_bps/100}% / {closingBasis.member_bps/100}%</p><p>Capital no corte: {money(closingBasis.capital_at_cutoff_cents)} · peso documental: {closingBasis.capital_days_cents} centavos × dias</p><p>Capital atual: {money(closingBasis.current_capital_cents)} · caixa documental: {money(closingBasis.current_documented_cash_cents)} · despesas documentadas: {money(closingBasis.current_documented_expense_cents)}</p><p>Despesas pendentes: {money(closingBasis.pending_expense_cents)} · recebimentos pendentes: {money(closingBasis.pending_receipt_cents)} · contestados: {money(closingBasis.contested_receipt_cents)}</p><p>Reservas: {money(closingBasis.reserved_cents)} · déficit: {money(closingBasis.reserve_deficit_cents)}</p><p>Partidas conferidas em {closingBasis.journal_transactions} transações; {closingBasis.journal_at_or_after_cutoff} no corte ou após.</p><p className="font-semibold">Receitas conciliadas, perdas reconhecidas, lucro elegível e parcelas de rateio: não determinados. Sem liquidação autorizada.</p></div>}
    </div>}
    {workspace.items.map(x=><article className="rounded border p-2 text-sm" key={x.contribution_id}><p className="font-medium">{x.due_date} · {x.payment_status}</p>{role==='TENANT_ADMIN'&&<p className="break-all text-xs">Vínculo {x.membership_id}</p>}<p>Devido {money(x.due_cents)} · pago {money(x.paid_cents)} · pendente de conferência {money(x.pending_manual_cents)}</p></article>)}
    <div className="flex flex-wrap gap-2"><button className={btn} disabled={busy} onClick={()=>void load('workspace',offset,cycle)}>Atualizar ciclo</button>{offset>0&&<button className={btn} disabled={busy} onClick={()=>void load('workspace',offset-50,cycle)}>Competências anteriores</button>}{workspace.has_more&&offset<10000&&<button className={btn} disabled={busy} onClick={()=>void load('workspace',offset+50,cycle)}>Mais competências</button>}</div>

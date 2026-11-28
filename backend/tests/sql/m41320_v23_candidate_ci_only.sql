@@ -1116,6 +1116,84 @@ BEGIN
  'cutoff_approved',false,'eligibility_decided',false,'bank_reconciled',false,'payout_authorized',false,'production_authorized',false);
 END $$;
 
+-- M41830: atomic documentary pre-closing basis. No recognized profit or distribution.
+CREATE FUNCTION public.fr_v23_closing_basis(p_token text,p_tenant uuid,p_cycle uuid,p_cutoff date)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE a uuid;pol record;m record;v jsonb;expenses jsonb;s record;cs record;
+ n int:=0;weight numeric:=0;cutoff_capital numeric:=0;capital numeric:=0;
+ pending numeric:=0;contested numeric:=0;unknown_tx bigint;tx_count bigint;outside_count bigint;
+BEGIN
+ a:=public.fr_v23_actor(p_token,p_tenant,true);
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
+ SELECT p.policy_hash,p.admin_bps,c.start_date,c.settlement_date INTO pol
+ FROM public.fr_v23_policy p JOIN public.cycles c ON c.id=p.cycle_id AND c.tenant_id=p.tenant_id
+ WHERE p.tenant_id=p_tenant AND p.cycle_id=p_cycle;
+ IF NOT FOUND THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
+ IF p_cutoff IS NULL OR p_cutoff<=pol.start_date OR p_cutoff>pol.settlement_date+1
+ THEN RAISE EXCEPTION 'explicit scenario cutoff' USING ERRCODE='22023'; END IF;
+ -- Do not ignore obligations outside the admitted roster.
+ IF EXISTS(SELECT 1 FROM public.contributions co WHERE co.tenant_id=p_tenant AND co.cycle_id=p_cycle
+ AND NOT EXISTS(SELECT 1 FROM public.fr_v23_admission ad WHERE ad.cycle_id=p_cycle AND ad.membership_id=co.membership_id))
+ THEN RAISE EXCEPTION 'unexplained admission' USING ERRCODE='23514'; END IF;
+ FOR m IN SELECT ad.membership_id FROM public.fr_v23_admission ad WHERE ad.cycle_id=p_cycle ORDER BY ad.membership_id LOOP
+ v:=public.fr_v23_capital_days_scenario(p_token,p_tenant,p_cycle,m.membership_id,p_cutoff);
+ n:=n+1;weight:=weight+(v->>'capital_days_cents')::numeric;
+ cutoff_capital:=cutoff_capital+(v->>'capital_at_cutoff_cents')::numeric;
+ capital:=capital+(v->>'current_capital_cents')::numeric;
+ pending:=pending+(v->>'current_pending_cents')::numeric;
+ contested:=contested+(v->>'current_contested_cents')::numeric;
+ END LOOP;
+ expenses:=public.fr_v23_expense_summary(p_token,p_tenant,p_cycle);
+ SELECT * INTO s FROM public.fr_v23_reserve_snapshot(p_tenant,p_cycle);
+ SELECT * INTO cs FROM public.fr_v23_cycle_summary(p_token,p_tenant,p_cycle);
+ IF capital<>cs.member_capital_documented_cents OR capital<>cs.paid_cents OR pending<>cs.manual_pending_cents
+ OR contested<>s.contested_cents OR s.documented_cents<>capital-(expenses->>'documented_cents')::numeric
+ THEN RAISE EXCEPTION 'documentary closing mismatch' USING ERRCODE='23514'; END IF;
+ -- Reconcile every cache against its actual scoped double entries.
+ IF EXISTS(SELECT 1 FROM public.ledger_accounts la WHERE la.tenant_id=p_tenant AND la.cycle_id=p_cycle
+ AND la.balance_cents IS DISTINCT FROM (SELECT coalesce(sum(CASE WHEN
+ (la.account_type IN ('ASSET','EXPENSE') AND le.entry_type='DR') OR
+ (la.account_type IN ('EQUITY','LIABILITY','REVENUE') AND le.entry_type='CR')
+ THEN le.amount_cents ELSE -le.amount_cents END),0)
+ FROM public.ledger_entries le JOIN public.ledger_transactions tx ON tx.id=le.transaction_id
+ WHERE le.account_id=la.id AND le.tenant_id=p_tenant AND tx.tenant_id=p_tenant AND tx.cycle_id=p_cycle))
+ THEN RAISE EXCEPTION 'account journal mismatch' USING ERRCODE='23514'; END IF;
+ IF EXISTS(SELECT 1 FROM public.ledger_transactions tx WHERE tx.tenant_id=p_tenant AND tx.cycle_id=p_cycle
+ AND ((SELECT count(*) FROM public.ledger_entries le WHERE le.transaction_id=tx.id)<2 OR
+ (SELECT coalesce(sum(CASE WHEN le.entry_type='DR' THEN le.amount_cents ELSE -le.amount_cents END),0) FROM public.ledger_entries le WHERE le.transaction_id=tx.id)<>0))
+ THEN RAISE EXCEPTION 'unbalanced journal' USING ERRCODE='23514'; END IF;
+ -- A documented expense must match its own canonical journal, not merely the total.
+ IF EXISTS(SELECT 1 FROM public.fr_v23_expense_events e
+ LEFT JOIN public.ledger_transactions tx ON tx.id=e.ledger_id AND tx.tenant_id=p_tenant AND tx.cycle_id=p_cycle
+ WHERE e.tenant_id=p_tenant AND e.cycle_id=p_cycle AND e.action IN ('CONFIRM','REVERSE')
+ AND (tx.id IS NULL OR tx.reference_id IS DISTINCT FROM ('V23E:'||e.original_id||':'||e.action)
+ OR (tx.transaction_date AT TIME ZONE 'America/Belem')::date<>e.occurred
+ OR (SELECT count(*) FROM public.ledger_entries le WHERE le.transaction_id=tx.id)<>2
+ OR (SELECT count(DISTINCT la.cycle_account_kind) FROM public.ledger_entries le JOIN public.ledger_accounts la ON la.id=le.account_id
+ WHERE le.transaction_id=tx.id AND le.tenant_id=p_tenant AND la.tenant_id=p_tenant AND la.cycle_id=p_cycle AND le.amount_cents=e.cents
+ AND ((la.cycle_account_kind='DOCUMENTED_EXPENSE' AND le.entry_type=CASE WHEN e.action='CONFIRM' THEN 'DR' ELSE 'CR' END)
+ OR (la.cycle_account_kind='MANUAL_DOCUMENTED' AND le.entry_type=CASE WHEN e.action='CONFIRM' THEN 'CR' ELSE 'DR' END)))<>2))
+ THEN RAISE EXCEPTION 'expense journal mismatch' USING ERRCODE='23514'; END IF;
+ SELECT count(*),count(*) FILTER(WHERE (tx.transaction_date AT TIME ZONE 'America/Belem')::date>=p_cutoff),
+ count(*) FILTER(WHERE NOT EXISTS(SELECT 1 FROM public.fr_v23_events e JOIN public.fr_v23_receipts re ON re.id=e.receipt_id
+ WHERE e.ledger_id=tx.id AND e.tenant_id=p_tenant AND re.cycle_id=p_cycle)
+ AND NOT EXISTS(SELECT 1 FROM public.fr_v23_expense_events e WHERE e.ledger_id=tx.id AND e.tenant_id=p_tenant AND e.cycle_id=p_cycle))
+ INTO tx_count,outside_count,unknown_tx FROM public.ledger_transactions tx WHERE tx.tenant_id=p_tenant AND tx.cycle_id=p_cycle;
+ IF unknown_tx<>0 THEN RAISE EXCEPTION 'unclassified journal' USING ERRCODE='23514'; END IF;
+ RETURN jsonb_build_object('tenant_id',p_tenant,'user_id',a,'role','TENANT_ADMIN','cycle_id',p_cycle,
+ 'policy_hash',pol.policy_hash,'cycle_start',pol.start_date,'cutoff_exclusive',p_cutoff,
+ 'basis','DOCUMENTARY_CLOSING_REVIEW_CURRENT_EVIDENCE','admin_bps',pol.admin_bps,'member_bps',10000-pol.admin_bps,
+ 'admitted_members',n,'capital_days_cents',weight::text,'capital_at_cutoff_cents',cutoff_capital,
+ 'current_capital_cents',capital,'current_documented_cash_cents',s.documented_cents,
+ 'current_documented_expense_cents',(expenses->>'documented_cents')::bigint,
+ 'pending_expense_cents',(expenses->>'pending_cents')::bigint,'reversed_expense_cents',(expenses->>'reversed_cents')::bigint,
+ 'pending_receipt_cents',pending,'contested_receipt_cents',contested,'reserved_cents',s.reserved_cents,
+ 'reserve_deficit_cents',s.reserve_deficit_cents,'journal_transactions',tx_count,'journal_at_or_after_cutoff',outside_count,
+ 'realized_revenue_cents',NULL,'recognized_loss_cents',NULL,'eligible_net_profit_cents',NULL,
+ 'admin_distribution_cents',NULL,'member_distribution_cents',NULL,
+ 'cutoff_approved',false,'eligibility_decided',false,'bank_reconciled',false,'payout_authorized',false,'production_authorized',false);
+END $$;
+
 -- M41380: minimal, paginated selection references, candidate CI only.
 CREATE FUNCTION public.fr_v23_form_options(p_token text,p_tenant uuid,p_cycle uuid,p_kind text,p_offset int)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
@@ -1258,5 +1336,6 @@ GRANT EXECUTE ON FUNCTION public.fr_v23_cycle(text,uuid,uuid,date,date,date,date
  public.fr_v23_invite(text,uuid,uuid,uuid,date,int,timestamptz),public.fr_v23_revoke_invite(text,uuid,uuid,uuid),
  public.fr_v23_contribution_position(text,uuid,uuid,uuid,date),
  public.fr_v23_expense_event(text,uuid,uuid,uuid,text,uuid,bigint,date,text,text),public.fr_v23_expense_summary(text,uuid,uuid),
- public.fr_v23_capital_days_scenario(text,uuid,uuid,uuid,date) TO frcaixinha_pg18_app;
+ public.fr_v23_capital_days_scenario(text,uuid,uuid,uuid,date),
+ public.fr_v23_closing_basis(text,uuid,uuid,date) TO frcaixinha_pg18_app;
 COMMIT;

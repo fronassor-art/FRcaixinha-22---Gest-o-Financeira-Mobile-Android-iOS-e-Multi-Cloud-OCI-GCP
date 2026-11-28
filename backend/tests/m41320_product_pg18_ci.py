@@ -1,7 +1,7 @@
 """Real FastAPI route and SQL transactions; canonical schema in disposable PG18."""
 import asyncio,os,json,subprocess
 from pathlib import Path
-from datetime import datetime,timedelta,timezone
+from datetime import date,datetime,timedelta,timezone
 from uuid import UUID,uuid4
 import asyncpg
 import httpx
@@ -399,6 +399,18 @@ async def main():
             ep=f"/cycles/{c}/expenses"
             await get(ep,ha,403)
             await get(ep,ho,403)
+            async def closing_basis(cid=c,headers=h,cutoff="2027-01-12",status=200):
+                response=await client.get(prefix+f"/cycles/{cid}/closing-basis",params={"cutoff_exclusive":cutoff},headers=headers)
+                assert response.status_code==status,(status,response.status_code,response.text)
+                assert response.headers["cache-control"]=="no-store"
+                return response.json()
+            initial_basis=await closing_basis()
+            assert initial_basis["current_capital_cents"]==0
+            assert initial_basis["eligible_net_profit_cents"] is None
+            await closing_basis(headers=ha,status=403)
+            await closing_basis(headers=ho,status=403)
+            await closing_basis(cid=str(uuid4()),status=403)
+            await closing_basis(cutoff="2026-12-10",status=422)
             initial=await get(ep)
             assert initial["pending_cents"]==initial["documented_cents"]==initial["reversed_cents"]==0
             fund=(await post("/manual-receipts",new_receipt(obligation,6000)))["receipt_id"]
@@ -432,6 +444,33 @@ async def main():
             assert (await capital_days("2027-01-12"))["capital_days_cents"]=="21100"
             assert (await capital_days("2027-01-12"))["current_capital_cents"]==6000
             assert (await get(first))["manual_documented_cents"]==3000
+            basis=await closing_basis()
+            assert basis["current_capital_cents"]==6000 and basis["capital_at_cutoff_cents"]==6000 and basis["capital_days_cents"]=="21100"
+            assert basis["current_documented_cash_cents"]==3000 and basis["current_documented_expense_cents"]==3000 and basis["pending_expense_cents"]==3000
+            assert basis["reserved_cents"]==2000 and basis["reserve_deficit_cents"]==0
+            assert basis["admin_bps"]==1300 and basis["member_bps"]==8700
+            assert all(basis[k] is None for k in ("realized_revenue_cents","recognized_loss_cents","eligible_net_profit_cents","admin_distribution_cents","member_distribution_cents"))
+            assert all(basis[k] is False for k in ("cutoff_approved","eligibility_decided","bank_reconciled","payout_authorized","production_authorized"))
+            assert (await closing_basis(cid=c2))["current_capital_cents"]==0
+            assert (await closing_basis(cutoff="2027-01-10"))["capital_days_cents"]=="0"
+            assert (await closing_basis(cutoff="2027-01-10"))["journal_at_or_after_cutoff"]==basis["journal_transactions"]
+            # CI-only adversarial test: tamper with a cached balance inside rollback.
+            probe=owner.transaction()
+            await probe.start()
+            try:
+                await owner.execute("UPDATE public.ledger_accounts SET balance_cents=balance_cents+1 WHERE tenant_id=$1 AND cycle_id=$2 AND cycle_account_kind='MANUAL_DOCUMENTED'",t,UUID(c))
+                try:
+                    await owner.fetchval("SELECT public.fr_v23_closing_basis($1,$2,$3,$4)",h["Authorization"].split(" ",1)[1],t,UUID(c),date(2027,1,12))
+                except asyncpg.CheckViolationError: pass
+                else: raise AssertionError("closing accepted divergent journal")
+            finally:
+                await probe.rollback()
+            assert (await closing_basis())==basis
+            view=dict(op="CLOSING_BASIS_VIEW",raw=basis,scope=admin_scope,cycle=c,cutoff="2027-01-12",policyHash=payload["policy_hash"])
+            proc=await asyncio.to_thread(subprocess.run,[str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],
+                input=json.dumps(view),text=True,capture_output=True,cwd=root,timeout=30)
+            assert proc.returncode==0,"M41830_MOBILE_CLOSING_BASIS_REJECTED"
+            assert json.loads(proc.stdout)["eligible_net_profit_cents"] is None
             assert (await get(f"/cycles/{c2}/expenses"))["documented_cents"]==0
             view=dict(op="EXPENSE_VIEW",raw=snapshot,scope=admin_scope,cycle=c)
             proc=await asyncio.to_thread(subprocess.run,[str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],
@@ -443,6 +482,9 @@ async def main():
             deficit=await get(res1)
             assert deficit["contested_cents"]==6000 and deficit["documented_cents"]==3000
             assert deficit["unreserved_documented_cents"]==0 and deficit["reserve_deficit_cents"]==5000
+            blocked_basis=await closing_basis()
+            assert blocked_basis["contested_receipt_cents"]==6000 and blocked_basis["reserve_deficit_cents"]==5000
+            assert blocked_basis["eligible_net_profit_cents"] is None
             await owner.execute("UPDATE public.saas_license_entitlements SET status='SUSPENDED' WHERE id=$1",ent)
             await post(ep,{**exp,"request_id":str(uuid4()),"reference":"CI-EXP-"+uuid4().hex},h,403)
             reverse={**confirms[won],"request_id":str(uuid4()),"action":"REVERSE","occurred":"2027-01-11","evidence_ref":"CI-DESPESA-ESTORNO"}
@@ -462,6 +504,11 @@ async def main():
             await post(f"/manual-receipts/{fund}/REVERSE",{**rev,"request_id":str(uuid4())})
             await owner.execute("UPDATE public.saas_license_entitlements SET status='ACTIVE' WHERE id=$1",ent)
             assert (await get(first))["paid_cents"]==0
+            final_basis=await closing_basis()
+            assert final_basis["current_capital_cents"]==final_basis["current_documented_cash_cents"]==final_basis["current_documented_expense_cents"]==0
+            assert final_basis["reversed_expense_cents"]==3000 and final_basis["pending_expense_cents"]==3000
+            assert final_basis["eligible_net_profit_cents"] is None
+            print("M41830_CLOSING_BASIS_CAPITAL_EXPENSE_RESERVES_NO_DISTRIBUTION=PASS")
             print("M41810_EXPENSE_PENDING_CONFIRM_RACE_LEDGER_REVERSAL=PASS")
             # Synthetic canonical intent only: no provider call, no settlement.
             async def pix(ob,tenant_id=t,payer=member_a):
