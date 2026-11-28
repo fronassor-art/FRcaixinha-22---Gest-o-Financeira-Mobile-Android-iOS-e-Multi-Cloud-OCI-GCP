@@ -353,3 +353,112 @@ def test_m42010_malformed_or_secret_bearing_observation_rejected(snapshot):
 def test_m42010_fragment_drift_rejected_even_if_snapshot_looks_valid():
     with pytest.raises(UnitEvidenceBlocked, match="FRAGMENT_UNREVIEWED"):
         review_unit_snapshot(_UNIT_SHOW, _unit_fragment()+b"\n# drift\n")
+
+
+# M42020 — process evidence is synthetic, not a runtime authorization.
+from copy import deepcopy
+from app.oci_staging_process_evidence import ProcessEvidenceBlocked, review_process_observations
+
+
+def _process_fixture():
+    reference = dict(host_fingerprint="a"*64, boot_id="12345678-1234-1234-1234-123456789abc",
+                     source_sha="b"*40, release_digest="c"*64, exe_digest="d"*64,
+                     exe_path="/usr/bin/python3.12", uid=1001, gid=1001,
+                     argv0="/opt/fr-finance/venv/bin/python")
+    sample = dict(reference, pid=4102, main_pid=4102, start_ticks=9001,
+                  uid_set=[1001]*4, gid_set=[1001]*4, groups=[1001],
+                  cwd="/opt/fr-finance/current/backend",
+                  cgroup="/system.slice/fr-finance-staging-api.service",
+                  argv=[reference["argv0"], "/opt/fr-finance/venv/bin/uvicorn", "app.main:app",
+                        "--host", "127.0.0.1", "--port", "8000", "--workers", "1"],
+                  netns=8001, no_new_privs=True, cap_effective=0, cap_permitted=0, cap_ambient=0,
+                  listeners=[dict(protocol="tcp", address="127.0.0.1", port=8000,
+                                  pid=4102, inode=5001, netns=8001)])
+    return dict(reference=reference, before=sample, after=deepcopy(sample),
+                unit_snapshot=_UNIT_SHOW.replace("pid=0", "pid=4102"), unit_fragment=_unit_fragment())
+
+
+def test_m42020_consistency_never_authorizes():
+    result = review_process_observations(**_process_fixture())
+    assert result.sample_count == 2 and result.snapshot_consistent
+    assert not result.live_attested and not result.production_authorized and not result.deployment_authorized
+
+
+@pytest.mark.parametrize("key,value", [
+    ("pid", 4103), ("main_pid", 4103), ("pid", True),
+    ("uid_set", [0]*4), ("gid_set", [0]*4), ("groups", [1001,27]),
+    ("uid_set", [1001,0,1001,1001]), ("groups", [True]), ("cwd", "/tmp"),
+    ("cgroup", "/user.slice/fake"), ("argv", ["/tmp/fake"]), ("no_new_privs", False),
+    ("cap_effective", 1), ("cap_permitted", 1), ("cap_ambient", True),
+    ("source_sha", "f"*40), ("release_digest", "f"*64), ("exe_digest", "f"*64),
+    ("host_fingerprint", "f"*64), ("boot_id", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+    ("start_ticks", 0), ("netns", 0), ("listeners", []),
+])
+def test_m42020_rejects_inconsistent_process(key,value):
+    d = _process_fixture()
+    for name in ("before","after"):
+        d[name][key] = value
+    with pytest.raises(ProcessEvidenceBlocked):
+        review_process_observations(**d)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("protocol","udp"), ("address","0.0.0.0"), ("address","::"), ("port",5433),
+    ("port","8000"), ("pid",4103), ("inode",0), ("netns",8002),
+])
+def test_m42020_rejects_listener_mismatch(key,value):
+    d = _process_fixture()
+    for name in ("before","after"):
+        d[name]["listeners"][0][key] = value
+    with pytest.raises(ProcessEvidenceBlocked):
+        review_process_observations(**d)
+
+
+@pytest.mark.parametrize("key,value", [("start_ticks",9002), ("netns",8002), ("groups",[])])
+def test_m42020_rejects_observation_change(key,value):
+    d = _process_fixture()
+    d["after"][key] = value
+    if key == "netns":
+        d["after"]["listeners"][0]["netns"] = value
+    with pytest.raises(ProcessEvidenceBlocked, match="OBSERVATION_CHANGED"):
+        review_process_observations(**d)
+
+
+def test_m42020_rejects_socket_replacement():
+    d = _process_fixture()
+    d["after"]["listeners"][0]["inode"] += 1
+    with pytest.raises(ProcessEvidenceBlocked, match="OBSERVATION_CHANGED"):
+        review_process_observations(**d)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("uid",0), ("gid",True), ("exe_path","/tmp/python"), ("argv0","/tmp/python"), ("source_sha","latest"),
+])
+def test_m42020_rejects_bad_reference(key,value):
+    d = _process_fixture()
+    d["reference"][key] = value
+    with pytest.raises(ProcessEvidenceBlocked):
+        review_process_observations(**d)
+
+
+def test_m42020_stopped_unit_and_unreviewed_fragment():
+    d = _process_fixture()
+    d["unit_snapshot"] = _UNIT_SHOW
+    with pytest.raises(ProcessEvidenceBlocked, match="UNIT_NOT_RUNNING"):
+        review_process_observations(**d)
+    d = _process_fixture()
+    d["unit_fragment"] += b"\n# unexpected\n"
+    with pytest.raises(UnitEvidenceBlocked, match="FRAGMENT_UNREVIEWED"):
+        review_process_observations(**d)
+
+
+def test_m42020_unknown_or_missing_field_no_secret_echo():
+    d = _process_fixture()
+    d["before"]["Environment"] = "SECRET_EXAMPLE"
+    with pytest.raises(ProcessEvidenceBlocked) as error:
+        review_process_observations(**d)
+    assert "SECRET_EXAMPLE" not in str(error.value)
+    d = _process_fixture()
+    del d["after"]["start_ticks"]
+    with pytest.raises(ProcessEvidenceBlocked, match="FIELDS"):
+        review_process_observations(**d)
