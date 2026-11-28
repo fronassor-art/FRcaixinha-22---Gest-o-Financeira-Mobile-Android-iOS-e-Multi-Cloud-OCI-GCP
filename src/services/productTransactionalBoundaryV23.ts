@@ -62,6 +62,19 @@ export function parseWorkspace(v:unknown,s:Scope,cycle:string,offset:number){
  }
  return {cycle_id:uuid(cycle),scope:{userId:uuid(s.userId),tenantId:uuid(s.tenantId),role:s.role},policy,summary,reserves,items,has_more:p.has_more,invitation};
 }
+/** M41800: current-balance scenario, not an as-of historical statement. */
+export function parseContributionPosition(v:unknown,s:Scope,cycle:string,member:string,reference:string,expectedHash:string){
+ const x=exact(v,'tenant_id user_id role cycle_id membership_id policy_hash reference_date basis oldest_overdue overdue_cents pending_overdue_cents overdue_days unpaid_competences consecutive_competences late_days late_competences days_threshold_reached competences_threshold_reached eligibility_decided bank_reconciled production_authorized');
+ sameScope(x,s);
+ if(uuid(x.cycle_id)!==uuid(cycle)||uuid(x.membership_id)!==uuid(member)||hash(x.policy_hash)!==hash(expectedHash)||date(x.reference_date)!==date(reference)||x.basis!=='CURRENT_DOCUMENTED_BALANCES_SCENARIO')fail();
+ off(x.eligibility_decided);off(x.bank_reconciled);off(x.production_authorized);
+ const oldest=x.oldest_overdue===null?null:date(x.oldest_overdue);
+ const overdue=num(x.overdue_cents),pending=num(x.pending_overdue_cents),days=num(x.overdue_days,0,36500),count=num(x.unpaid_competences,0,120),streak=num(x.consecutive_competences,0,120),lateDays=num(x.late_days,1,3650),lateCompetences=num(x.late_competences,1,120);
+ if(pending>overdue||streak>count||(count===0)!==(overdue===0)||(count===0)!==(oldest===null)||(count===0)!==(streak===0)||(oldest===null?days!==0:oldest>=reference||days!==civilDateDayNumberV22(reference)-civilDateDayNumberV22(oldest)))fail();
+ if(boolean(x.days_threshold_reached)!==(days>=lateDays)||boolean(x.competences_threshold_reached)!==(streak>=lateCompetences))fail();
+ return Object.freeze({reference_date:reference,oldest_overdue:oldest,overdue_cents:overdue,pending_overdue_cents:pending,overdue_days:days,unpaid_competences:count,consecutive_competences:streak,late_days:lateDays,late_competences:lateCompetences,days_threshold_reached:days>=lateDays,competences_threshold_reached:streak>=lateCompetences,eligibility_decided:false as const,bank_reconciled:false as const,production_authorized:false as const});
+}
+export type ContributionPosition=ReturnType<typeof parseContributionPosition>;
 export type Directory=ReturnType<typeof parseDirectory>;
 export type Workspace=ReturnType<typeof parseWorkspace>;
 export type OptionKind='DOCUMENT'|'ADMIT'|'CONFIRM'|'REVERSE'|'CONTEST'|'RELEASE';
@@ -83,12 +96,13 @@ export function parseFormOptions(v:unknown,s:Scope,kind:OptionKind,cycle:string|
  return {kind,cycle_id:cycle===null?null:uuid(cycle),scope:{userId:uuid(s.userId),tenantId:uuid(s.tenantId),role:s.role},items,has_more:p.has_more,offset};
 }
 export type FormOptions=ReturnType<typeof parseFormOptions>;
-type Read={kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
+type Read={kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
 export async function readV23(t:Transport,s:Scope,q:Read){
  const tenant=uuid(s.tenantId),userId=uuid(s.userId);if(s.role!=='TENANT_ADMIN'&&s.role!=='TENANT_MEMBER')fail();
  const snapshot=t.captureSession(),u=t.getUser();if(!snapshot.token||!u||!t.isCurrent(snapshot)||uuid(u.id)!==userId||!u.tenantId||uuid(u.tenantId)!==tenant||u.role!==s.role)throw Error('Sessão ou caixinha alterada.');
  const origin=classifyApiOrigin(t.origin());if(origin.kind==='BLOCKED')throw Error('Servidor FR Finance não configurado.');
  let path='/capabilities';if(q.kind==='directory')path='/cycles?offset='+num(q.offset,0,10000);if(q.kind==='workspace')path='/cycles/'+uuid(q.cycleId)+'/workspace?offset='+num(q.offset,0,10000);
+ if(q.kind==='position')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/contribution-position?reference_date='+date(q.reference);
  if(q.kind==='options'){
   if((q.optionKind==='DOCUMENT')!==(q.cycleId===null)||(q.optionKind==='CONTEST'?s.role!=='TENANT_MEMBER':s.role!=='TENANT_ADMIN'))fail();
   const pageOffset=num(q.offset,0,10000);
@@ -102,5 +116,5 @@ export async function readV23(t:Transport,s:Scope,q:Read){
  if(res.status===404)throw Error('Rota V2.3 ausente (HTTP 404). Verifique a versão do servidor.');
  if(!res.ok)throw Error('Consulta V2.3 recusada (HTTP '+res.status+').');
  const v:unknown=await res.json();if(!t.isCurrent(snapshot))throw Error('Sessão alterada durante consulta.');
- return q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
+ return q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
 }

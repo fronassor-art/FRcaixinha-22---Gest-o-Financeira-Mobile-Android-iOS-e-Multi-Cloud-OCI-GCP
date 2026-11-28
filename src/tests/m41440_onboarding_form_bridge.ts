@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import {parseAdminReauthentication,parseAdministratorReadiness,parseMemberReauthentication} from '../services/administratorReadinessV23';
 import {preliminaryContext,parsePreliminaryJourney} from '../services/preliminaryJourneyV23';
 import {webcrypto} from 'node:crypto';
-import {parseWorkspace,parseFormOptions} from '../services/productTransactionalBoundaryV23';
+import {parseWorkspace,parseFormOptions,parseContributionPosition} from '../services/productTransactionalBoundaryV23';
 import {prepareSelectedV23} from '../services/productTransactionalSelectionV23';
 import {masterInviteForm,adminBForm,memberInviteForm,invitationProofForm,registrationForm,checkoutForm} from '../services/onboardingFormsV23';
 if(!globalThis.crypto)Object.defineProperty(globalThis,'crypto',{value:webcrypto});
@@ -23,6 +23,7 @@ try{
   case 'MEMBER_REAUTH_VIEW':{const c=parseMemberReauthentication(x.raw,x.scope);request=c.identity;c.discard();break;}
   case 'ADMIN_REAUTH_VIEW':{const c=parseAdminReauthentication(x.raw,x.scope);request=c.identity;c.discard();break;}
   case 'ADMIN_READINESS_VIEW':request=await parseAdministratorReadiness(x.raw,x.scope,x.id);break;
+  case 'POSITION_VIEW':request=parseContributionPosition(x.raw,x.scope,x.cycle,x.member,x.reference,x.policyHash);break;
   case 'PRODUCT_FORM':{
    const workspace=parseWorkspace(x.workspace,x.scope,x.cycle,0);
    const options=x.options===null?null:parseFormOptions(x.options,x.scope,x.kind,x.cycle,0);

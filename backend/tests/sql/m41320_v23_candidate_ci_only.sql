@@ -907,6 +907,52 @@ BEGIN
  || CASE WHEN inv IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('invitation',inv) END;
 END $$;
 
+-- M41800: current balances compared with a scenario date, not historical reconstruction.
+CREATE FUNCTION public.fr_v23_contribution_position(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_reference date)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE a uuid;r text;pol record;oldest date;n int;streak int;days int;outstanding bigint;pending bigint;
+BEGIN
+ a:=public.fr_v23_actor(p_token,p_tenant,false);
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
+ SELECT s.active_role INTO r FROM public.sessions s WHERE s.token_hash=encode(public.digest(p_token,'sha256'),'hex');
+ SELECT p.policy_hash,p.late_days,p.late_competences,c.start_date,c.settlement_date INTO pol
+ FROM public.fr_v23_policy p JOIN public.cycles c ON c.id=p.cycle_id AND c.tenant_id=p.tenant_id
+ WHERE p.tenant_id=p_tenant AND p.cycle_id=p_cycle;
+ IF NOT FOUND OR NOT EXISTS(
+ SELECT 1 FROM public.fr_v23_admission ad JOIN public.memberships m ON m.id=ad.membership_id
+ WHERE ad.cycle_id=p_cycle AND m.id=p_member AND m.tenant_id=p_tenant AND m.role='TENANT_MEMBER'
+ AND (r='TENANT_ADMIN' OR (r='TENANT_MEMBER' AND m.user_id=a AND m.status='ATIVA')))
+ THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
+ IF p_reference IS NULL OR p_reference NOT BETWEEN pol.start_date AND pol.settlement_date
+ THEN RAISE EXCEPTION 'scenario date' USING ERRCODE='22023'; END IF;
+ WITH overdue AS (
+ SELECT co.due_date,((co.amount_due-co.amount_paid)*100)::bigint AS remaining,
+ (SELECT coalesce(sum(re.cents),0)::bigint FROM public.fr_v23_receipts re
+ WHERE re.tenant_id=p_tenant AND re.cycle_id=p_cycle AND re.contribution_id=co.id AND public.fr_v23_state(re.id)='PENDING') AS awaiting
+ FROM public.contributions co
+ WHERE co.tenant_id=p_tenant AND co.cycle_id=p_cycle AND co.membership_id=p_member
+ AND co.due_date<p_reference AND co.amount_paid<co.amount_due
+ ), months AS (
+ SELECT DISTINCT extract(year FROM due_date)::int*12+extract(month FROM due_date)::int AS month_key FROM overdue
+ ), runs AS (
+ SELECT count(*)::int AS run_length FROM (
+ SELECT month_key-row_number() OVER(ORDER BY month_key) AS grp FROM months
+ ) q GROUP BY grp
+ )
+ SELECT min(due_date),coalesce(sum(remaining),0)::bigint,coalesce(sum(awaiting),0)::bigint,
+ (SELECT count(*)::int FROM months),(SELECT coalesce(max(run_length),0) FROM runs)
+ INTO oldest,outstanding,pending,n,streak FROM overdue;
+ days:=coalesce(p_reference-oldest,0);
+ IF pending>outstanding THEN RAISE EXCEPTION 'inconsistent balance' USING ERRCODE='23514'; END IF;
+ RETURN jsonb_build_object('tenant_id',p_tenant,'user_id',a,'role',r,'cycle_id',p_cycle,'membership_id',p_member,
+ 'policy_hash',pol.policy_hash,'reference_date',p_reference,'basis','CURRENT_DOCUMENTED_BALANCES_SCENARIO',
+ 'oldest_overdue',oldest,'overdue_cents',outstanding,'pending_overdue_cents',pending,
+ 'overdue_days',days,'unpaid_competences',n,'consecutive_competences',streak,
+ 'late_days',pol.late_days,'late_competences',pol.late_competences,
+ 'days_threshold_reached',days>=pol.late_days,'competences_threshold_reached',streak>=pol.late_competences,
+ 'eligibility_decided',false,'bank_reconciled',false,'production_authorized',false);
+END $$;
+
 -- M41380: minimal, paginated selection references, candidate CI only.
 CREATE FUNCTION public.fr_v23_form_options(p_token text,p_tenant uuid,p_cycle uuid,p_kind text,p_offset int)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
@@ -1046,5 +1092,6 @@ GRANT EXECUTE ON FUNCTION public.fr_v23_cycle(text,uuid,uuid,date,date,date,date
  public.fr_v23_cycle_summary(text,uuid,uuid),public.fr_v23_member_summary(text,uuid,uuid),
  public.fr_v23_reserves(text,uuid,uuid),public.fr_v23_reserve_event(text,uuid,uuid,uuid,text,bigint,uuid,text),
  public.fr_v23_cycle_directory(text,uuid,int),public.fr_v23_workspace(text,uuid,uuid,int),public.fr_v23_form_options(text,uuid,uuid,text,int),
- public.fr_v23_invite(text,uuid,uuid,uuid,date,int,timestamptz),public.fr_v23_revoke_invite(text,uuid,uuid,uuid) TO frcaixinha_pg18_app;
+ public.fr_v23_invite(text,uuid,uuid,uuid,date,int,timestamptz),public.fr_v23_revoke_invite(text,uuid,uuid,uuid),
+ public.fr_v23_contribution_position(text,uuid,uuid,uuid,date) TO frcaixinha_pg18_app;
 COMMIT;

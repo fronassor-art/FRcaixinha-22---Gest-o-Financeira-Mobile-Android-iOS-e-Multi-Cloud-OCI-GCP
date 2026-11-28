@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {parseCapabilities,parseDirectory,parseWorkspace,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
+import {parseCapabilities,parseDirectory,parseWorkspace,parseContributionPosition,readV23,type Scope,type Transport} from '../services/productTransactionalBoundaryV23';
 import type {AuthenticatedUser} from '../services/authService';
 const id=(n:number)=>'aaaaaaaa-aaaa-4aaa-8aaa-'+String(n).padStart(12,'0');
 const s:Scope={tenantId:id(1),userId:id(2),role:'TENANT_ADMIN'},cycle=id(3),member=id(4);
@@ -43,3 +43,12 @@ await assert.rejects(readV23(transport,s,{kind:'directory',offset:0}),/alterada/
 assert.match(readFileSync('src/components/ContributionsView.tsx','utf8'),/<ProductTransactionalPanelV23/);
 assert.match(readFileSync('src/components/ProductTransactionalPanelV23.tsx','utf8'),/authService.isSessionSnapshotCurrent/);
 console.log('M41360_MOBILE_V23_SCOPE_CENTS_HTTP_NO_FALLBACK=PASS');
+
+const position={tenant_id:s.tenantId,user_id:s.userId,role:s.role,cycle_id:cycle,membership_id:member,policy_hash:policy.policy_hash,reference_date:'2027-03-11',basis:'CURRENT_DOCUMENTED_BALANCES_SCENARIO',oldest_overdue:'2027-01-10',overdue_cents:13000,pending_overdue_cents:2000,overdue_days:60,unpaid_competences:3,consecutive_competences:3,late_days:75,late_competences:2,days_threshold_reached:false,competences_threshold_reached:true,eligibility_decided:false,bank_reconciled:false,production_authorized:false};
+const parse=(v:unknown)=>parseContributionPosition(v,s,cycle,member,position.reference_date,policy.policy_hash);
+assert.equal(parse(position).overdue_days,60);
+for(const patch of [{tenant_id:id(9)},{membership_id:id(9)},{policy_hash:'c'.repeat(64)},{overdue_days:61},{pending_overdue_cents:13001},{consecutive_competences:4},{days_threshold_reached:true},{eligibility_decided:true},{bank_reconciled:true},{production_authorized:true},{basis:'HISTORICAL'}])assert.throws(()=>parse({...position,...patch}));
+current=true;response=Response.json(position);
+transport.send=async(url,options)=>{assert.equal(options.method,'GET');assert.equal(options.cache,'no-store');assert.equal(url,'https://api.frfinance.com.br/api/v1/tenants/'+s.tenantId+'/v23/cycles/'+cycle+'/members/'+member+'/contribution-position?reference_date=2027-03-11');return response.clone();};
+assert.deepEqual(await readV23(transport,s,{kind:'position',cycleId:cycle,membershipId:member,reference:position.reference_date,policyHash:policy.policy_hash}),parse(position));
+console.log('M41800_POSITION_SCENARIO_SCOPE_THRESHOLDS_NO_ELIGIBILITY=PASS');

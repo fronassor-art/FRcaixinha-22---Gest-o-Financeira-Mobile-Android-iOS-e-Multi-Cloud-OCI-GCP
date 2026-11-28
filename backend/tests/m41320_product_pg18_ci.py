@@ -181,6 +181,25 @@ async def main():
                     input=json.dumps(payload),text=True,capture_output=True,cwd=root,timeout=30)
                 assert proc.returncode==0,"M41660_MOBILE_FORM_REJECTED"
                 return json.loads(proc.stdout)
+            async def position(reference,headers=h,member=ma,cid=c,status=200):
+                response=await client.get(prefix+f"/cycles/{cid}/members/{member}/contribution-position",
+                    params={"reference_date":reference},headers=headers)
+                assert response.status_code==status and response.headers["cache-control"]=="no-store"
+                return response.json()
+            empty=await position("2027-01-10")
+            assert empty["overdue_cents"]==0 and empty["oldest_overdue"] is None
+            january=await position("2027-01-11")
+            assert january["overdue_cents"]==10000 and january["overdue_days"]==1
+            await position("2027-01-11",hb,status=403)
+            await position("2027-01-11",ho,status=403)
+            await position("2027-01-11",ha,member=mb,status=403)
+            await position("2026-12-09",status=422)
+            await position("2027-12-21",status=422)
+            march=await position("2027-03-11",ha)
+            assert march["overdue_days"]==60 and march["unpaid_competences"]==march["consecutive_competences"]==3
+            assert march["days_threshold_reached"] is False and march["competences_threshold_reached"] is True
+            assert march["overdue_cents"]==30000 and march["eligibility_decided"] is False
+            assert (await position("2027-03-26"))["days_threshold_reached"] is True
             prepared=await mobile_form("RECEIPT",dict(contribution_id=str(obligation),amount="60,00",
                 method=row["method"],occurred=row["occurred"],reference=row["reference"],
                 evidence_ref=row["evidence_ref"]),row["request_id"],admin_scope,h)
@@ -195,6 +214,8 @@ async def main():
             selected=(row,row2)[winner];rid=responses[winner].json()["receipt_id"]
             assert (await post("/manual-receipts",selected))["receipt_id"]==rid
             assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==0
+            waiting=await position("2027-01-11")
+            assert waiting["overdue_cents"]==10000 and waiting["pending_overdue_cents"]==6000
             assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",t)==0
             review=dict(request_id=str(uuid4()),occurred="2027-01-10",evidence_ref="CI-CONFERENCIA")
             prepared_review=await mobile_form("CONFIRM",dict(receipt_id=rid,occurred=review["occurred"],
@@ -204,6 +225,13 @@ async def main():
             assert (await post(f"/manual-receipts/{rid}/CONFIRM",review))["state"]=="CONFIRMED"
             assert (await post(f"/manual-receipts/{rid}/CONFIRM",review))["state"]=="CONFIRMED"
             assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==60
+            partial=await position("2027-01-11",ha)
+            assert partial["overdue_cents"]==4000 and partial["pending_overdue_cents"]==0
+            view=dict(op="POSITION_VIEW",raw=partial,scope={"userId":str(member_a),"tenantId":str(t),"role":"TENANT_MEMBER"},cycle=c,member=str(ma),reference="2027-01-11",policyHash=payload["policy_hash"])
+            proc=await asyncio.to_thread(subprocess.run,[str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],
+                input=json.dumps(view),text=True,capture_output=True,cwd=root,timeout=30)
+            assert proc.returncode==0,"M41800_MOBILE_POSITION_REJECTED"
+            assert json.loads(proc.stdout)["overdue_cents"]==4000
             assert await owner.fetchval("SELECT payment_status FROM public.contributions WHERE id=$1",obligation)=="PARCIAL"
             receipt=await client.get(prefix+f"/manual-receipts/{rid}",headers=ha)
             assert receipt.status_code==200 and receipt.json()["bank_reconciled"] is False
@@ -212,6 +240,8 @@ async def main():
             assert (await post(f"/manual-receipts/{rid}/CONTEST",{**review,"request_id":str(uuid4())},ha))["state"]=="CONTESTED"
             rev={**review,"request_id":str(uuid4()),"occurred":"2027-01-11"}
             assert (await post(f"/manual-receipts/{rid}/REVERSE",rev))["state"]=="REVERSED"
+            assert (await position("2027-01-11"))["overdue_cents"]==10000
+            assert (await position("2027-01-11",cid=c2))["overdue_cents"]==10000
             assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==0
             assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",t)==2
             assert await owner.fetchval("SELECT count(*) FROM public.ledger_entries WHERE tenant_id=$1",t)==4
@@ -473,6 +503,7 @@ async def main():
             await owner.execute("UPDATE public.sessions SET revoked_at=now() WHERE token_hash=encode(public.digest($1,'sha256'),'hex')",h["Authorization"].split()[1])
             await post("/manual-receipts",selected,h,403)
             await get("/form-options",h,403)
+        print("M41800_CONTRIBUTION_POSITION_SCOPE_PARTIAL_REVERSE_DISTINCT_THRESHOLDS=PASS")
         print("M41700_MEMBER_PASSWORD_PROOF_SESSION_ADMISSION_SCOPE_LOGOUT=PASS")
         print("M41660_ANDROID_SELECTED_RECEIPT_CONFIRM_HTTP_PG18_DISPOSABLE=PASS")
         print("M41320_CANONICAL_PG18_API_CYCLE_ADMISSION_MANUAL_CONCURRENCY=PASS")

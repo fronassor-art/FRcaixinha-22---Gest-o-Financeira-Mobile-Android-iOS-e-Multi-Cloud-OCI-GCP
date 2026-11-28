@@ -181,6 +181,12 @@ async def cycle_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depend
 async def member_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
     return await call(conn.fetchrow("SELECT * FROM public.fr_v23_member_summary($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
 
+@router.get("/cycles/{cycle_id}/members/{membership_id}/contribution-position")
+async def contribution_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,reference_date:date,request:Request,conn=Depends(unreleased_transaction)):
+    row=await call(conn.fetchrow("SELECT public.fr_v23_contribution_position($1,$2,$3,$4,$5)::text AS payload",
+        bearer_token(request),tenant_id,cycle_id,membership_id,reference_date))
+    return readback_payload(row)
+
 @router.get("/cycles/{cycle_id}/reserves")
 async def read_reserves(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
     return await call(conn.fetchrow("SELECT * FROM public.fr_v23_reserves($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
