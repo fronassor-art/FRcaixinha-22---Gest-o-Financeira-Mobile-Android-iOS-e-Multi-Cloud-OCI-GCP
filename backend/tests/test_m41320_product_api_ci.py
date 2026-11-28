@@ -38,3 +38,48 @@ def test_routes_fail_closed_without_provider():
     assert client.post(prefix+f"/cycles/{c}/invitations/{r}/revoke",json={}).status_code==503
     with pytest.raises(ValidationError):
         product_v23.CycleInvitationInput(membership_id=r,joined="2026-12-10",quotas=1,expires_at="2027-01-01T00:00:00")
+
+def test_m41660_private_product_boundary_and_ambiguous_transport():
+    app=FastAPI()
+    app.include_router(product_v23.router)
+    client=TestClient(app)
+    tenant,cycle,receipt=map(str,(uuid4(),uuid4(),uuid4()))
+    prefix=f"/tenants/{tenant}/v23"
+    assert client.get(prefix+"/capabilities").headers["cache-control"]=="no-store"
+    assert client.get(prefix+"/cycles").headers["cache-control"]=="no-store"
+
+    class Connection:
+        calls=0
+        result={"payload":"{}"}
+        failure=None
+        async def fetchrow(self,*args):
+            self.calls+=1
+            if self.failure:
+                raise self.failure
+            return self.result
+
+    conn=Connection()
+    app.dependency_overrides[product_v23.unreleased_transaction]=lambda:conn
+    headers={"Authorization":"Bearer "+"a"*64}
+    body=dict(request_id=receipt,contribution_id=cycle,cents=50,method="DINHEIRO",
+              occurred="2026-12-10",reference="private-CI-reference",evidence_ref="private-CI-evidence")
+    invalid=client.post(prefix+"/manual-receipts",json={**body,"cents":"private-CI-value"},headers=headers)
+    assert invalid.status_code==422 and invalid.headers["cache-control"]=="no-store"
+    assert "private-CI" not in invalid.text and conn.calls==0
+    unauth=client.get(prefix+"/cycles")
+    assert unauth.status_code==401 and unauth.headers["cache-control"]=="no-store"
+    assert conn.calls==0
+    for payload in ("not-json","[]","null",None):
+        conn.result={"payload":payload}
+        response=client.get(prefix+"/cycles",headers=headers)
+        assert response.status_code==503 and response.headers["cache-control"]=="no-store"
+        assert "not-json" not in response.text
+    conn.result={"payload":"{}"}
+    response=client.get(prefix+"/cycles",headers=headers)
+    assert response.status_code==200 and response.headers["cache-control"]=="no-store"
+    for failure in (TimeoutError("private-CI-DSN"),OSError("private-CI-secret")):
+        conn.failure=failure
+        before=conn.calls
+        response=client.post(prefix+"/manual-receipts",json=body,headers=headers)
+        assert response.status_code==503 and response.headers["cache-control"]=="no-store"
+        assert "private-CI" not in response.text and conn.calls==before+1

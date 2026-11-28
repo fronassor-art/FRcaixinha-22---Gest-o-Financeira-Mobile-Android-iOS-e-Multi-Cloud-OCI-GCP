@@ -3,6 +3,8 @@ import {readFileSync} from 'node:fs';
 import {parseAdminReauthentication,parseAdministratorReadiness} from '../services/administratorReadinessV23';
 import {preliminaryContext,parsePreliminaryJourney} from '../services/preliminaryJourneyV23';
 import {webcrypto} from 'node:crypto';
+import {parseWorkspace,parseFormOptions} from '../services/productTransactionalBoundaryV23';
+import {prepareSelectedV23} from '../services/productTransactionalSelectionV23';
 import {masterInviteForm,adminBForm,memberInviteForm,invitationProofForm,registrationForm,checkoutForm} from '../services/onboardingFormsV23';
 if(!globalThis.crypto)Object.defineProperty(globalThis,'crypto',{value:webcrypto});
 try{
@@ -20,6 +22,11 @@ try{
   case 'PRELIMINARY_JOURNEY_VIEW':request=parsePreliminaryJourney(x.raw,x.scope);break;
   case 'ADMIN_REAUTH_VIEW':{const c=parseAdminReauthentication(x.raw,x.scope);request=c.identity;c.discard();break;}
   case 'ADMIN_READINESS_VIEW':request=await parseAdministratorReadiness(x.raw,x.scope,x.id);break;
+  case 'PRODUCT_FORM':{
+   const workspace=parseWorkspace(x.workspace,x.scope,x.cycle,0);
+   const options=x.options===null?null:parseFormOptions(x.options,x.scope,x.kind,x.cycle,0);
+   request=prepareSelectedV23(x.scope,x.kind,x.fields,x.id,x.accepted,x.cycle,workspace,options);break;
+  }
   default:throw Error();
  }
  process.stdout.write(JSON.stringify(request));

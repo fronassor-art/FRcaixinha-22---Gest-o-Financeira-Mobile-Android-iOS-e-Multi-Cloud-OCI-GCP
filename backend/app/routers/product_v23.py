@@ -7,10 +7,32 @@ from typing import Annotated, Literal
 from uuid import UUID
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field
 from ..dependencies import bearer_token
 
-router=APIRouter(prefix="/tenants/{tenant_id}/v23",tags=["FR Finance V2.3"])
+class PrivateProductRoute(APIRoute):
+    """Do not echo evidence references or cache private V2.3 responses."""
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def guarded(request):
+            try:
+                response = await handler(request)
+            except RequestValidationError:
+                raise HTTPException(422, "Dados financeiros inválidos.",
+                                    headers={"Cache-Control": "no-store"}) from None
+            except HTTPException as exc:
+                raise HTTPException(exc.status_code, exc.detail,
+                                    headers={**(exc.headers or {}), "Cache-Control": "no-store"}) from None
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        return guarded
+
+
+router=APIRouter(prefix="/tenants/{tenant_id}/v23",tags=["FR Finance V2.3"],
+                 route_class=PrivateProductRoute)
 
 async def unreleased_transaction():
     raise HTTPException(503,"Integração V2.3 aguardando autorização transacional e migração revisada.")
@@ -88,8 +110,25 @@ async def call(operation):
         if exc.sqlstate in ("23505","23514","P0001"): raise HTTPException(409,"Conflito ou pendência financeira.") from None
         if exc.sqlstate=="22023": raise HTTPException(422,"Dados incompatíveis com a política do ciclo.") from None
         raise HTTPException(503,"Integração transacional indisponível.") from None
+    except (OSError, TimeoutError, asyncpg.InterfaceError):
+        # A transport failure may follow an unknown commit outcome. Never retry here.
+        raise HTTPException(503,"Resultado transacional não confirmado.") from None
     if result is None: raise HTTPException(503,"Resultado transacional não confirmado.")
-    return dict(result)
+    try:
+        return dict(result)
+    except (TypeError, ValueError):
+        raise HTTPException(503,"Resultado transacional não confirmado.") from None
+
+
+def readback_payload(row):
+    """Return only an object from SQL readback; never leak a malformed payload."""
+    try:
+        value = json.loads(row["payload"])
+        if type(value) is not dict:
+            raise ValueError("invalid readback")
+        return value
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(503,"Resultado transacional não confirmado.") from None
 
 @router.get("/capabilities")
 async def capabilities(tenant_id:UUID):
@@ -154,22 +193,22 @@ async def reserve_event(tenant_id:UUID,cycle_id:UUID,p:ReservationInput,request:
 @router.get("/cycles")
 async def cycle_directory(tenant_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_cycle_directory($1,$2,$3)::text AS payload",bearer_token(request),tenant_id,offset))
-    return json.loads(row["payload"])
+    return readback_payload(row)
 
 @router.get("/cycles/{cycle_id}/workspace")
 async def workspace(tenant_id:UUID,cycle_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload",bearer_token(request),tenant_id,cycle_id,offset))
-    return json.loads(row["payload"])
+    return readback_payload(row)
 
 @router.get("/form-options")
 async def document_options(tenant_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_form_options($1,$2,NULL::uuid,'DOCUMENT',$3)::text AS payload",bearer_token(request),tenant_id,offset))
-    return json.loads(row["payload"])
+    return readback_payload(row)
 
 @router.get("/cycles/{cycle_id}/form-options")
 async def cycle_form_options(tenant_id:UUID,cycle_id:UUID,kind:Literal["ADMIT","CONFIRM","REVERSE","CONTEST","RELEASE"],request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_form_options($1,$2,$3,$4,$5)::text AS payload",bearer_token(request),tenant_id,cycle_id,kind,offset))
-    return json.loads(row["payload"])
+    return readback_payload(row)
 @router.post("/cycles/{cycle_id}/invitations")
 async def invite_cycle(tenant_id:UUID,cycle_id:UUID,p:CycleInvitationInput,request:Request,conn=Depends(unreleased_transaction)):
     return await call(conn.fetchrow("SELECT public.fr_v23_invite($1,$2,$3,$4,$5,$6,$7) AS invitation_id",

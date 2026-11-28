@@ -1,5 +1,6 @@
 """Real FastAPI route and SQL transactions; canonical schema in disposable PG18."""
-import asyncio,os
+import asyncio,os,json,subprocess
+from pathlib import Path
 from datetime import datetime,timedelta,timezone
 from uuid import UUID,uuid4
 import asyncpg
@@ -161,6 +162,30 @@ async def main():
             assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_member_consent WHERE cycle_id=$1 AND id=$2",UUID(c),UUID(consent_id))==1
             obligation=await owner.fetchval("SELECT id FROM public.contributions WHERE cycle_id=$1 AND membership_id=$2 ORDER BY due_date LIMIT 1",UUID(c),ma)
             row=dict(request_id=str(uuid4()),contribution_id=str(obligation),cents=6000,method="DINHEIRO",occurred="2027-01-10",reference="CI-"+uuid4().hex,evidence_ref="CI-RECIBO-001")
+            # M41660: the same selection and centavo preparation used by Android,
+            # fed with actual scoped API readback. No network or secrets in Node.
+            root=Path(__file__).resolve().parents[2]
+            admin_scope={"userId":str(admin),"tenantId":str(t),"role":"TENANT_ADMIN"}
+            async def mobile_form(kind,fields,request_id,scope,headers,options_kind=None):
+                workspace=await client.get(prefix+f"/cycles/{c}/workspace",headers=headers)
+                assert workspace.status_code==200 and workspace.headers["cache-control"]=="no-store"
+                options=None
+                if options_kind:
+                    response=await client.get(prefix+f"/cycles/{c}/form-options?kind={options_kind}",headers=headers)
+                    assert response.status_code==200 and response.headers["cache-control"]=="no-store"
+                    options=response.json()
+                payload=dict(op="PRODUCT_FORM",scope=scope,cycle=c,workspace=workspace.json(),
+                             options=options,kind=kind,fields=fields,id=request_id,accepted=True)
+                proc=await asyncio.to_thread(subprocess.run,
+                    [str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],
+                    input=json.dumps(payload),text=True,capture_output=True,cwd=root,timeout=30)
+                assert proc.returncode==0,"M41660_MOBILE_FORM_REJECTED"
+                return json.loads(proc.stdout)
+            prepared=await mobile_form("RECEIPT",dict(contribution_id=str(obligation),amount="60,00",
+                method=row["method"],occurred=row["occurred"],reference=row["reference"],
+                evidence_ref=row["evidence_ref"]),row["request_id"],admin_scope,h)
+            assert prepared["path"]=="/manual-receipts" and prepared["body"]==row
+            row=prepared["body"]
             await post("/manual-receipts",row,ha,403)
             await post("/manual-receipts",row,ho,403)
             row2={**row,"request_id":str(uuid4()),"reference":"CI-"+uuid4().hex}
@@ -172,6 +197,10 @@ async def main():
             assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==0
             assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",t)==0
             review=dict(request_id=str(uuid4()),occurred="2027-01-10",evidence_ref="CI-CONFERENCIA")
+            prepared_review=await mobile_form("CONFIRM",dict(receipt_id=rid,occurred=review["occurred"],
+                evidence_ref=review["evidence_ref"]),review["request_id"],admin_scope,h,"CONFIRM")
+            assert prepared_review["path"]==f"/manual-receipts/{rid}/CONFIRM" and prepared_review["body"]==review
+            review=prepared_review["body"]
             assert (await post(f"/manual-receipts/{rid}/CONFIRM",review))["state"]=="CONFIRMED"
             assert (await post(f"/manual-receipts/{rid}/CONFIRM",review))["state"]=="CONFIRMED"
             assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==60
@@ -435,6 +464,7 @@ async def main():
             await owner.execute("UPDATE public.sessions SET revoked_at=now() WHERE token_hash=encode(public.digest($1,'sha256'),'hex')",h["Authorization"].split()[1])
             await post("/manual-receipts",selected,h,403)
             await get("/form-options",h,403)
+        print("M41660_ANDROID_SELECTED_RECEIPT_CONFIRM_HTTP_PG18_DISPOSABLE=PASS")
         print("M41320_CANONICAL_PG18_API_CYCLE_ADMISSION_MANUAL_CONCURRENCY=PASS")
         print("M41330_CANONICAL_LEDGER_CYCLE_SCOPE_SUMMARIES_REVERSAL=PASS")
         print("M41340_CANONICAL_POLICY_CONSENT_LICENSE_CAPACITY_RACE=PASS")
