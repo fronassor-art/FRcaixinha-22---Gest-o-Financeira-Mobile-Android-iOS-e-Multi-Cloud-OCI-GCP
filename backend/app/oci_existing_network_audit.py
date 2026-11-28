@@ -103,8 +103,27 @@ def _covers_public_source(raw: object) -> bool:
         return False
 
 
-def _port_exposed(rule: dict, port: int) -> bool:
-    if not _covers_public_source(rule.get("source")):
+# A restricted internet CIDR is still an external database exposure candidate.
+# Do not equate ipaddress.is_private (which includes special-use ranges) with
+# the reviewed private routing architecture.
+_INTERNAL_NETWORKS = tuple(ip_network(value) for value in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+))
+
+
+def _port_exposed(rule: dict, port: int, *, any_external: bool=False) -> bool:
+    source = rule.get("source")
+    if type(source) is not str or rule.get("source-type", "CIDR_BLOCK") != "CIDR_BLOCK":
+        _blocked("OCI_NETWORK_INGRESS_SOURCE_UNATTESTED")
+    try:
+        cidr = ip_network(source, strict=True)
+    except ValueError:
+        raise NetworkAuditBlocked("OCI_NETWORK_INGRESS_SOURCE_UNATTESTED") from None
+    if any_external:
+        if any(cidr.version == private.version and cidr.subnet_of(private)
+               for private in _INTERNAL_NETWORKS):
+            return False
+    elif not _covers_public_source(source):
         return False
     proto=str(rule.get("protocol"))
     if proto in ("all","-1"):
@@ -199,10 +218,15 @@ def inspect_existing_root_network(tenancy_id: str, region: str, query: Callable)
             _blocked("OCI_NETWORK_SECURITY_LIST_INVALID")
         inbound.extend(items)
 
-    p80=any(_port_exposed(x,80) for x in inbound)
-    p443=any(_port_exposed(x,443) for x in inbound)
-    p22=any(_port_exposed(x,22) for x in inbound)
-    db=any(_port_exposed(x,p) for x in inbound for p in (5432,5433))
+    # Materialize each rule evaluation so a prior broad match cannot hide
+    # a malformed rule later in the same security list.
+    candidates = [tuple(_port_exposed(rule, port, any_external=port in (5432,5433))
+                        for port in (80,443,22,5432,5433))
+                  for rule in inbound]
+    p80,p443,p22,p5432,p5433 = (
+        any(row[i] for row in candidates) for i in range(5)
+    )
+    db = p5432 or p5433
     if db or p22:
         state="NETWORK_PUBLIC_ADMIN_OR_DATABASE_EXPOSURE_REVIEW"
     elif public_flag:

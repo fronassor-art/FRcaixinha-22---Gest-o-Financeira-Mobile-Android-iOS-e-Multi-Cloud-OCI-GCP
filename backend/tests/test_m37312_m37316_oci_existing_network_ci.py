@@ -312,3 +312,56 @@ def test_mutating_code_paths_not_present():
                   "create_internet_gateway(","update_security_list(",
                   "terminate_instance(","terraform apply"):
         assert token not in code
+
+
+@pytest.mark.parametrize("source",["8.8.8.8/32","8.8.8.0/24","0.0.0.0/1",
+                                   "2606:4700::/32","::ffff:8.8.8.8/128","100.64.0.0/10"])
+@pytest.mark.parametrize("port",[5432,5433])
+def test_m42040_restricted_external_db_ingress_requires_review(source,port):
+    obj=data(rule_ports=(443,))
+    obj[("network","security-list","get")]["data"]["ingress-security-rules"].append(
+        {"source":source,"source-type":"CIDR_BLOCK","protocol":"6",
+         "tcp-options":{"destination-port-range":{"min":port,"max":port}}})
+    query,_=make_query(obj)
+    result=inspect_existing_root_network(TEN,"sa-saopaulo-1",query)
+    assert result.public_db_port_exposure and result.public_tcp_443_rule_present
+    assert result.state=="NETWORK_PUBLIC_ADMIN_OR_DATABASE_EXPOSURE_REVIEW"
+    assert not result.deployment_authorized
+
+
+@pytest.mark.parametrize("source",["10.1.0.0/16","172.16.0.0/12","192.168.1.0/24","fd00::/8"])
+def test_m42040_private_db_rule_does_not_claim_public_exposure(source):
+    obj=data(rule_ports=(443,))
+    obj[("network","security-list","get")]["data"]["ingress-security-rules"].append(
+        {"source":source,"protocol":"6",
+         "tcp-options":{"destination-port-range":{"min":5432,"max":5433}}})
+    query,_=make_query(obj)
+    result=inspect_existing_root_network(TEN,"sa-saopaulo-1",query)
+    assert not result.public_db_port_exposure
+    assert not result.host_firewall_verified and not result.deployment_authorized
+
+
+@pytest.mark.parametrize("rule",[
+    {"source":"8.8.8.1/24","protocol":"6"},
+    {"source":"bad","protocol":"6"},
+    {"source":None,"protocol":"all"},
+    {"source":"opaque","source-type":"SERVICE_CIDR_BLOCK","protocol":"all"},
+])
+def test_m42040_unreviewed_ingress_source_is_not_silently_ignored(rule):
+    obj=data(rule_ports=(443,))
+    obj[("network","security-list","get")]["data"]["ingress-security-rules"].append(rule)
+    query,_=make_query(obj)
+    with pytest.raises(NetworkAuditBlocked,match="INGRESS_SOURCE_UNATTESTED"):
+        inspect_existing_root_network(TEN,"sa-saopaulo-1",query)
+
+
+
+def test_m42040_broad_first_rule_cannot_hide_invalid_later_rule():
+    obj=data()
+    obj[("network","security-list","get")]["data"]["ingress-security-rules"]=[
+        {"source":"0.0.0.0/0","protocol":"all"},
+        {"source":"malformed","protocol":"6"},
+    ]
+    query,_=make_query(obj)
+    with pytest.raises(NetworkAuditBlocked,match="INGRESS_SOURCE_UNATTESTED"):
+        inspect_existing_root_network(TEN,"sa-saopaulo-1",query)

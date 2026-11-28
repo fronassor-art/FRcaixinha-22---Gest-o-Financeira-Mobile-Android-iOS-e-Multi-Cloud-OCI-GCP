@@ -14,7 +14,8 @@ from app.public_https_attestation import (
 
 def make_answer(*ips):
     return [(socket.AF_INET6 if ":" in ip else socket.AF_INET,
-             socket.SOCK_STREAM,6,"",(ip,443)) for ip in ips]
+             socket.SOCK_STREAM,6,"",(ip,443,0,0) if ":" in ip
+             else (ip,443)) for ip in ips]
 
 
 def test_public_dns_pinned_ips_and_tls_certificate_only():
@@ -144,3 +145,62 @@ def test_provider_probe_has_no_http_or_smtp_or_vendor_api_calls():
         "asyncpg.connect(", "psycopg.connect(", "INSERT INTO", "UPDATE public.",
     ):
         assert banned not in s
+
+
+# M42040: no partial multi-address approval or malformed/translated DNS targets.
+def test_m42040_all_distinct_public_addresses_must_validate():
+    seen=[]
+    result=probe_public_https_origin(
+        "https://app.frfinance.com.br",
+        resolver=lambda *a,**k:make_answer("93.184.215.14","1.1.1.1",
+                                         "2606:4700:4700::1111","1.1.1.1"),
+        tls_verify=lambda h,ip:seen.append(ip) or True)
+    assert seen==["1.1.1.1","2606:4700:4700::1111","93.184.215.14"]
+    assert result.hostname_certificate_valid and not result.production_ready
+
+
+@pytest.mark.parametrize("bad",["1.1.1.1","93.184.215.14"])
+def test_m42040_one_failed_address_blocks_whole_origin(bad):
+    seen=[]
+    def tls(host,ip):
+        seen.append(ip)
+        return ip!=bad
+    with pytest.raises(PublicTlsProbeBlocked):
+        probe_public_https_origin("https://app.frfinance.com.br",
+            resolver=lambda *a,**k:make_answer("93.184.215.14","1.1.1.1"),
+            tls_verify=tls)
+    assert seen==(["1.1.1.1"] if bad=="1.1.1.1" else ["1.1.1.1","93.184.215.14"])
+
+
+@pytest.mark.parametrize("entry",[
+    (socket.AF_INET,socket.SOCK_STREAM,6,"",("1.1.1.1",80)),
+    (socket.AF_INET,socket.SOCK_STREAM,6,"",("1.1.1.1","443")),
+    (socket.AF_INET,socket.SOCK_DGRAM,17,"",("1.1.1.1",443)),
+    (socket.AF_INET,socket.SOCK_STREAM,17,"",("1.1.1.1",443)),
+    (socket.AF_INET,socket.SOCK_STREAM,6,"",("2606:4700:4700::1111",443)),
+    (socket.AF_INET6,socket.SOCK_STREAM,6,"",("1.1.1.1",443,0,0)),
+    (socket.AF_INET6,socket.SOCK_STREAM,6,"",("2606:4700:4700::1111",443)),
+    (socket.AF_INET6,socket.SOCK_STREAM,6,"",("2606:4700:4700::1111",443,0,2)),
+    (socket.AF_INET6,socket.SOCK_STREAM,6,"",("2606:4700:4700::1111%2",443,0,0)),
+    (socket.AF_INET,socket.SOCK_STREAM,6,"other",("1.1.1.1",443)),
+])
+def test_m42040_bad_resolver_records_block_before_any_tls(entry):
+    calls=[]
+    with pytest.raises(PublicTlsProbeBlocked):
+        probe_public_https_origin("https://app.frfinance.com.br",
+            resolver=lambda *a,**k:[*make_answer("1.1.1.1"),entry],
+            tls_verify=lambda *args:calls.append(args) or True)
+    assert calls==[]
+
+
+@pytest.mark.parametrize("ip",[
+    "::ffff:8.8.8.8","2002:0808:0808::1","2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+    "64:ff9b::a9fe:a9fe","64:ff9b:1::808:808","ff02::1","240.0.0.1",
+])
+def test_m42040_special_or_translated_addresses_rejected(ip):
+    calls=[]
+    with pytest.raises(PublicTlsProbeBlocked):
+        probe_public_https_origin("https://app.frfinance.com.br",
+            resolver=lambda *a,**k:make_answer("1.1.1.1",ip),
+            tls_verify=lambda *args:calls.append(args) or True)
+    assert calls==[]
