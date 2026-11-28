@@ -142,14 +142,17 @@ def _m42050_backup_fixture(tmp_path, monkeypatch):
     pg=bindir/"pg_dump"
     pg.write_text("""#!/bin/sh
 if [ -n "$MOCK_BARRIER" ]; then
-  touch "$MOCK_BARRIER/$" || exit 91
+  touch "$MOCK_BARRIER/$$" || exit 91
+  tries=0
   while :; do
     set -- "$MOCK_BARRIER"/*
     [ "$#" -ge 4 ] && break
+    tries=$((tries + 1))
+    [ "$tries" -lt 300 ] || exit 92
     sleep 0.02
   done
 fi
-printf 'SYNTHETIC-DUMP-%s' "$"
+printf 'SYNTHETIC-DUMP-%s' "$$"
 exit "${MOCK_DUMP_EXIT:-0}"
 """)
     enc=bindir/"age"
