@@ -23,7 +23,7 @@ from backend.scripts.frfinance_m39045_query_plans_readonly import (
 )
 
 # Baseline congelada: qualquer nova consulta do roteador exige nova auditoria.
-EXPECTED_QUERIES = 18  # M39085: 1 read-only tenant cycle-readiness SELECT added in M39083
+EXPECTED_QUERIES = 20  # M41901: explicit cycle-options and exact batch replay SELECTs
 EXPECTED_LOCKING = 2
 LOCKING = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b|\bFOR\s+(?:KEY\s+)?SHARE\b",
                      flags=re.IGNORECASE)
@@ -122,7 +122,7 @@ def audit_actual_selects(conn, queries: list[tuple[int, str, str]]) -> None:
     print("M39046_FAKE_IDS_VERIFIED_ABSENT=PASS")
     print("M39046_SELECTS_EXECUTED=" + str(executed))
     print("M39046_LOCKING_SELECTS_SKIPPED=" + str(len(locks)))
-    print("M39046_LOCKING_SELECTS_APPROVED_BY_PREVIOUS_M39045=TRUE")
+    print("M39046_LOCKING_SELECTS_REQUIRE_SEPARATE_PLAN_REVIEW=TRUE")
     print("M39046_REAL_CUSTOMER_ROWS_RETURNED=NONE")
     print("M39046_TRANSACTIONS=READ_ONLY")
     print("M39046_DATABASE_WRITES=NONE")

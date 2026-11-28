@@ -8,9 +8,10 @@ import os
 from datetime import date,datetime,timedelta,timezone
 from unittest.mock import patch
 from uuid import UUID
+from concurrent.futures import ThreadPoolExecutor
 
-from m40380_real_auth_credit_rls_ci import require_ci,DB,A,B,ACTORS,TABLES
-from m40400_same_tenant_rls_ci import A2,GRANT_A2,CAMPAIGN_A2,RECIPIENT_A2
+from m40380_real_auth_credit_rls_ci import require_ci,DB,A,B,ACTORS,LINKS,TABLES
+from m40400_same_tenant_rls_ci import A2,GRANT_A2,CAMPAIGN_A2,RECIPIENT_A2,CYCLE_A,MEMBERSHIP_A2
 
 FIRST_CAMPAIGN=UUID("40380202-0000-4000-8000-000000000001")
 FIRST_RECIPIENT=UUID("40380303-0000-4000-8000-000000000001")
@@ -180,6 +181,44 @@ def main():
         counter+=1
         expect(api(client,"POST",A,f"/grants/{GRANT_A2}/revoke",admin,{}),
                409,"cannot revoke twice")
+        # M41901: real RLS SELECT and same-key concurrent API calls. A second
+        # overlapping synthetic cycle exists only in the disposable runner.
+        cycle2=UUID("41901001-0000-4000-8000-000000000001")
+        with psycopg.connect(host="127.0.0.1",port=5432,dbname=DB,user="postgres",password="postgres",connect_timeout=3) as pg2:
+            pg2.execute("INSERT INTO public.cycles(id,tenant_id,year,start_date,end_date,settlement_date) VALUES(%s,%s,%s,%s,%s,%s)",
+                (cycle2,A,year+1,today-timedelta(days=1),today+timedelta(days=20),today+timedelta(days=25)))
+        options=expect(api(client,"GET",A,"/cycle-options",admin),200,"two explicit cycles")
+        assert {x["cycle_id"] for x in options["items"]}=={str(CYCLE_A),str(cycle2)}
+        assert options["external_dispatch"] is False and options["real_credit_enabled"] is False
+        expect(api(client,"GET",A,"/cycle-options",member),403,"member no admin options")
+        batch={"member_ids":[str(LINKS["member_a"]),str(MEMBERSHIP_A2)],"ceiling_brl":"750.00",
+               "expires_at":(datetime.now(timezone.utc)+timedelta(days=2)).isoformat(),
+               "reason":"M41901 synthetic batch only; never financial approval",
+               "request_id":"41901002-0000-4000-8000-000000000001"}
+        expect(api(client,"POST",A,"/grants",admin,batch),409,"ambiguous legacy cycle")
+        batch["cycle_id"]=str(cycle2)
+        expect(api(client,"POST",A,"/grants",admin,{**batch,"cycle_id":"bbbbcccc-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}),409,"foreign cycle")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures=[executor.submit(api,client,"POST",A,"/grants",admin,batch) for _ in range(2)]
+            responses=[expect(f.result(),200,"same key concurrent batch") for f in futures]
+        assert responses[0]==responses[1] and len(responses[0]["grants"])==2
+        assert responses[0]["real_credit_enabled"] is False
+        expect(api(client,"POST",A,"/grants",admin,{**batch,"member_ids":batch["member_ids"][:1]}),409,"subset replay")
+        expect(api(client,"POST",A,"/grants",admin,{**batch,"cycle_id":str(CYCLE_A)}),409,"different cycle replay")
+        ids=[g["grant_id"] for g in responses[0]["grants"]]
+        draft={"cycle_id":str(cycle2),"grant_ids":ids,"title":"M41901 ciclo explícito",
+               "body":"Somente simulação CI, nenhum crédito ou envio real.",
+               "expires_at":(datetime.now(timezone.utc)+timedelta(days=1)).isoformat(),
+               "request_id":"41901003-0000-4000-8000-000000000001"}
+        expect(api(client,"POST",A,"/campaigns",admin,{**draft,"cycle_id":str(CYCLE_A)}),409,"grants from another cycle")
+        created=expect(api(client,"POST",A,"/campaigns",admin,draft),200,"draft in explicit cycle")
+        replay=expect(api(client,"POST",A,"/campaigns",admin,draft),200,"draft replay")
+        assert created["id"]==replay["id"] and replay["created"] is False
+        with psycopg.connect(host="127.0.0.1",port=5432,dbname=DB,user="postgres",password="postgres",connect_timeout=3) as proof:
+            assert proof.execute("SELECT count(*) FROM public.special_credit_grants WHERE tenant_id=%s AND cycle_id=%s",(A,cycle2)).fetchone()[0]==2
+            assert proof.execute("SELECT count(*) FROM public.special_credit_recipients WHERE campaign_id=%s",(UUID(created["id"]),)).fetchone()[0]==2
+            assert proof.execute("SELECT count(*) FROM public.special_credit_outbox WHERE campaign_id=%s",(UUID(created["id"]),)).fetchone()[0]==0
+        print("M41901_MULTI_CYCLE_RLS_CONCURRENT_BATCH_DRAFT_NO_DISPATCH=PASS")
         for who in (admin,member,member2,other):
             expect(client.post("/api/v1/auth/logout",headers=who),200,"logout")
     assert not special_credit._enabled(),"CI patch leaked outside scoped context"

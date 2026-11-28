@@ -16,7 +16,7 @@ ROUTER = Path(__file__).resolve().parents[1] / "app" / "routers" / "special_cred
 
 def test_inventory_differentiates_readonly_queries_from_row_locks():
     queries = m.read_queries(ROUTER.read_text(encoding="utf-8"))
-    assert len(queries) == m.EXPECTED_QUERIES == 18
+    assert len(queries) == m.EXPECTED_QUERIES == 20
     locking = [sql for _, _, sql in queries if m.is_locking(sql)]
     assert len(locking) == m.EXPECTED_LOCKING == 2
     assert any("FOR SHARE" in sql for sql in locking)
@@ -105,12 +105,12 @@ def test_all_safe_reads_execute_under_rls_without_exposing_rows(capsys):
     output = capsys.readouterr().out
     assert "M39046_STATUS=PASS" not in output  # main imprime após a auditoria
     assert "M39046_RLS_ACTIVE=6_OF_6" in output
-    assert "M39046_SELECTS_EXECUTED=32" in output
+    assert "M39046_SELECTS_EXECUTED=36" in output
     assert "M39046_LOCKING_SELECTS_SKIPPED=2" in output
     assert "M39046_DATABASE_WRITES=NONE" in output
     assert len([q for q,_ in fake.queries if q.startswith("SELECT ") and
                 not q.startswith(("SELECT current_", "SELECT EXISTS(SELECT 1 FROM public.tenants",
-                                  "SELECT row_security_active", "SELECT set_config"))]) == 32
+                                  "SELECT row_security_active", "SELECT set_config"))]) == 36
 
 
 def test_leak_or_wrong_baseline_never_returns_pass():
@@ -151,3 +151,18 @@ def test_read_only_no_new_cluster_or_transport():
                    "pg_dump", "pg_restore", "ANALYZE true", "EXECUTE FUNCTION",
                    "requests.post(", "subprocess.run(", "UPDATE public."):
         assert banned not in src
+
+
+def test_m41901_new_reads_are_inventoried_and_never_lock_cycles():
+    queries = m.read_queries(ROUTER.read_text(encoding="utf-8"))
+    for prefix in ("SELECT id,start_date,end_date FROM public.cycles",
+                   "SELECT id,member_id,cycle_id,ceiling_brl,expires_at,reason,status"):
+        matches=[sql for _,_,sql in queries if sql.startswith(prefix)]
+        assert len(matches)==1
+        assert "tenant_id=$1" in matches[0]
+        assert not m.is_locking(matches[0])
+        assert m.executable_sql(matches[0]).startswith(prefix)
+    cycle=next(sql for _,_,sql in queries if sql.startswith("SELECT id,end_date FROM public.cycles"))
+    assert not m.is_locking(cycle)
+    assert "($2::uuid IS NULL OR id=$2)" in cycle and "=1)" in cycle
+    assert "pg_advisory" not in " ".join(sql for _,_,sql in queries)

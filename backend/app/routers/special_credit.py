@@ -76,6 +76,8 @@ def _check_expiry(expires_at: datetime, end_date) -> None:
 
 
 async def _cycle(conn, tenant_id: UUID, cycle_id: UUID | None):
+    # cycles_context_read is a SELECT-only RLS policy. No row-lock/UPDATE
+    # privilege escalation: INSERT policies and later publication revalidate.
     # Legacy callers without a cycle are supported ONLY when unambiguous.
     cycle = await conn.fetchrow(
         "SELECT id,end_date FROM public.cycles WHERE tenant_id=$1 "
@@ -83,8 +85,8 @@ async def _cycle(conn, tenant_id: UUID, cycle_id: UUID | None):
         "AND end_date>=CURRENT_DATE AND ($2::uuid IS NULL OR id=$2) "
         "AND ($2::uuid IS NOT NULL OR (SELECT count(*) FROM public.cycles cy "
         "WHERE cy.tenant_id=$1 AND cy.status='ABERTO' "
-        "AND cy.start_date<=CURRENT_DATE AND cy.end_date>=CURRENT_DATE)=1) "
-        "FOR SHARE", tenant_id, cycle_id)
+        "AND cy.start_date<=CURRENT_DATE AND cy.end_date>=CURRENT_DATE)=1)",
+        tenant_id, cycle_id)
     if cycle is None:
         raise HTTPException(409, "Selecione um ciclo vigente e aberto da própria caixinha.")
     return cycle
@@ -236,10 +238,10 @@ async def create_grants(tenant_id: UUID, payload: GrantBatch,
     await _check_admin(conn, tenant_id, session)
     if len(set(payload.member_ids)) != len(payload.member_ids):
         raise HTTPException(422, "Membro duplicado na seleção.")
+    await _lock_credit_request(conn, tenant_id)
     cycle = await _cycle(conn, tenant_id, payload.cycle_id)
     _check_expiry(payload.expires_at, cycle["end_date"])
     actor = _uid(session)
-    await _lock_credit_request(conn, tenant_id)
     previous = await conn.fetch(
         "SELECT id,member_id,cycle_id,ceiling_brl,expires_at,reason,status "
         "FROM public.special_credit_grants WHERE tenant_id=$1 AND created_by=$2 AND request_id=$3",
@@ -334,10 +336,10 @@ async def create_campaign(tenant_id: UUID, payload: CampaignDraft,
     await _check_admin(conn, tenant_id, session)
     if len(set(payload.grant_ids)) != len(payload.grant_ids):
         raise HTTPException(422, "Autorização duplicada.")
+    await _lock_credit_request(conn, tenant_id)
     cycle = await _cycle(conn, tenant_id, payload.cycle_id)
     _check_expiry(payload.expires_at, cycle["end_date"])
     actor = _uid(session)
-    await _lock_credit_request(conn, tenant_id)
     grants = await conn.fetch(
         "SELECT g.id,g.member_id,m.user_id,g.expires_at,g.status "
         "FROM public.special_credit_grants g "
