@@ -88,3 +88,29 @@ def test_m41590_same_sha_same_version_and_first_parent_monotonic():
     for history, expected in ((h1,second),([first,previous],first),([first,first,anchor],first),([],first),(["not-sha",anchor],"not-sha")):
         with pytest.raises(ValueError):
             version(history,expected)
+
+
+def test_m41841_cache_scope_and_rate_limit_preserve_real_apk_gate():
+    android = _android_job()
+    cache = android.split("uses: gradle/actions/setup-gradle@v4",1)[1].split("- name:",1)[0]
+    assert "cache-read-only:" in cache
+    for fragment in (
+        "github.repository == 'fronassor-art/FRcaixinha-22---Gest-o-Financeira-Mobile-Android-iOS-e-Multi-Cloud-OCI-GCP'",
+        "github.event.pull_request.number == 2",
+        "github.event.pull_request.head.repo.full_name == github.repository",
+        "github.event.pull_request.head.ref == 'atualizacao-ai-studio-9b46a63187'",
+        "github.ref == 'refs/heads/atualizacao-ai-studio-9b46a63187'",
+        "gradle-home-cache-includes:", "caches/modules-2", "cache-cleanup: on-success",
+    ):
+        assert fragment in cache
+    assert "cache-encryption-key" not in cache
+    assert "caches/build-cache" not in cache
+    assert "cache-write-only" not in cache
+    build = android.split("- name: Compilar APK assinado para atualizacoes futuras",1)[1].split("- name: Verificar pacote Android independente",1)[0]
+    assert build.index("M41841_MAVEN_RATE_LIMIT=BLOCKED") < build.index("sleep $((attempt * 15))")
+    assert 'if grep -Eqi' in build and 'Received status code 429' in build
+    assert 'exit 1' in build.split("M41841_MAVEN_RATE_LIMIT=BLOCKED",1)[1].split("fi",1)[0]
+    assert "continue-on-error" not in android
+    assert "--offline" not in build
+    assert "assembleDebug" in build
+    assert "M39089_APK_MAIN_SIGNING_AND_VERSION=PASS" in android
