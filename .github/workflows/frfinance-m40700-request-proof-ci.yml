@@ -14,6 +14,9 @@ on:
       - 'backend/tests/m42280_recovery_issuance_disposable.py'
       - 'backend/app/m42290_admin_recovery_candidate.py'
       - 'backend/tests/m42290_admin_recovery_disposable.py'
+      - 'backend/app/m42300_admin_enrollment_candidate.py'
+      - 'backend/tests/m42300_admin_enrollment_disposable.py'
+      - 'docs/FR_FINANCE_M42300_ADMIN_ENROLLMENT_CI.md'
       - 'docs/FR_FINANCE_M42290_ADMIN_RECOVERY_CI.md'
       - 'docs/FR_FINANCE_M42280_RECOVERY_ISSUANCE_CI.md'
       - 'backend/app/m42270_password_recovery_candidate.py'
@@ -40,6 +43,9 @@ on:
       - 'backend/tests/m42280_recovery_issuance_disposable.py'
       - 'backend/app/m42290_admin_recovery_candidate.py'
       - 'backend/tests/m42290_admin_recovery_disposable.py'
+      - 'backend/app/m42300_admin_enrollment_candidate.py'
+      - 'backend/tests/m42300_admin_enrollment_disposable.py'
+      - 'docs/FR_FINANCE_M42300_ADMIN_ENROLLMENT_CI.md'
       - 'docs/FR_FINANCE_M42290_ADMIN_RECOVERY_CI.md'
       - 'docs/FR_FINANCE_M42280_RECOVERY_ISSUANCE_CI.md'
       - 'backend/app/m42270_password_recovery_candidate.py'
@@ -98,6 +104,7 @@ jobs:
       CI_M42270_DISPOSABLE: '1'
       CI_M42280_DISPOSABLE: '1'
       CI_M42290_DISPOSABLE: '1'
+      CI_M42300_DISPOSABLE: '1'
       PYTHONPATH: backend
       FRCAIXINHA_CI_ISOLATED: '1'
       CI_M40700_DATABASE_URL: postgresql://postgres:only_m40700_synthetic_ci@127.0.0.1:55439/fr_m40700_disposable_ci
@@ -120,6 +127,7 @@ jobs:
           python -B -m pytest -q -p no:cacheprovider backend/tests/m42270_password_recovery_disposable.py
           python -B -m pytest -q -p no:cacheprovider backend/tests/m42280_recovery_issuance_disposable.py
           python -B -m pytest -q -p no:cacheprovider backend/tests/m42290_admin_recovery_disposable.py
+          python -B -m pytest -q -p no:cacheprovider backend/tests/m42300_admin_enrollment_disposable.py
           echo M40700_ORIGINAL_DATABASE=NEVER_CONNECTED
           echo M40700_HMAC_SECRET_COMPROMISE=NOT_REMEDIATED
           echo M40700_GUC_SPOOF_APP=NOT_REMEDIATED
