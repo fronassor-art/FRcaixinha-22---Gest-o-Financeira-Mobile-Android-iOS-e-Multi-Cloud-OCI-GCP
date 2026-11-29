@@ -51,6 +51,71 @@ CREATE TRIGGER m42370_binding_truncate BEFORE TRUNCATE ON m42240.scoped_session_
  FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
 """
 
+# M42410: transactionally monotonic context history; disposable fixture ONLY.
+DDL += """
+CREATE TABLE m42240.context_epoch(
+ kind text NOT NULL CHECK(kind IN ('identity','authenticator_state','tenant',
+     'admin_role_grant','request','document','initial_credential_challenge')),
+ object_id uuid NOT NULL, epoch bigint NOT NULL CHECK(epoch>0),
+ PRIMARY KEY(kind,object_id)
+);
+REVOKE ALL ON m42240.context_epoch
+ FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE FUNCTION m42240.bump_context_epoch() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog AS $m42410$
+DECLARE k uuid;
+BEGIN
+ IF TG_OP='UPDATE' THEN
+   IF to_jsonb(OLD)->>TG_ARGV[0] IS DISTINCT FROM to_jsonb(NEW)->>TG_ARGV[0] THEN
+     RAISE EXCEPTION 'M42410_CONTEXT_ID_IMMUTABLE';
+   END IF;
+   IF to_jsonb(OLD)=to_jsonb(NEW) THEN RETURN NEW; END IF;
+ END IF;
+ IF TG_OP='DELETE' THEN k=(to_jsonb(OLD)->>TG_ARGV[0])::uuid;
+ ELSE k=(to_jsonb(NEW)->>TG_ARGV[0])::uuid; END IF;
+ INSERT INTO m42240.context_epoch(kind,object_id,epoch) VALUES(TG_TABLE_NAME,k,1)
+ ON CONFLICT(kind,object_id) DO UPDATE SET epoch=context_epoch.epoch+1;
+ IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+ RETURN NEW;
+END $m42410$;
+REVOKE ALL ON FUNCTION m42240.bump_context_epoch() FROM PUBLIC,
+ m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE FUNCTION m42240.guard_session_monotonic() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog AS $m42410$
+BEGIN
+ IF (OLD.revoked AND NOT NEW.revoked) OR NEW.expiry>OLD.expiry
+    OR (OLD.id,OLD.actor,OLD.role,OLD.bearer_digest)
+       IS DISTINCT FROM (NEW.id,NEW.actor,NEW.role,NEW.bearer_digest) THEN
+   RAISE EXCEPTION 'M42410_SESSION_IMMUTABLE';
+ END IF;
+ RETURN NEW;
+END $m42410$;
+REVOKE ALL ON FUNCTION m42240.guard_session_monotonic() FROM PUBLIC,
+ m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42410_session_monotonic BEFORE UPDATE ON m42240.session
+ FOR EACH ROW EXECUTE FUNCTION m42240.guard_session_monotonic();
+"""
+for _table,_key in (
+    ("identity","id"),("authenticator_state","actor"),("tenant","id"),
+    ("admin_role_grant","id"),("request","id"),("document","id"),
+    ("initial_credential_challenge","id"),
+):
+    DDL += f"""
+CREATE TRIGGER m42410_context_epoch AFTER INSERT OR UPDATE OR DELETE
+ ON m42240.{_table} FOR EACH ROW EXECUTE FUNCTION m42240.bump_context_epoch('{_key}');
+"""
+
+
+def context_epochs(conn,keys):
+    # Each underlying row is already locked by context(); writers advance
+    # the epoch in that same transaction. Missing historic rows start at zero.
+    epochs=[]
+    for kind,object_id in keys:
+        row=conn.execute("SELECT epoch FROM m42240.context_epoch WHERE kind=%s AND object_id=%s",
+                         (kind,object_id)).fetchone()
+        epochs.append(str(row[0] if row else 0))
+    return ":".join(epochs)
+
 
 def gate():
     if os.environ.get("CI_M42370_DISPOSABLE")!="1":
@@ -76,13 +141,14 @@ def context(conn,c):
             or not now<c.expires<=now+120 or type(a[3]) is not str
             or type(a[4]) is not bytes or len(a[4])!=32):
         raise RecoveryDenied("M42370_IDENTITY")
+    keys=[("identity",c.actor),("authenticator_state",c.actor)]
     if c.role=="MASTER":
         if not a[1]:
             raise RecoveryDenied("M42370_SCOPE")
         fingerprint="MASTER_CONTEXT"
     elif c.role=="PRELIMINARY":
         # This is own onboarding status only, not a commercial or financial grant.
-        row=conn.execute("""SELECT r.candidate,r.tenant,r.revision,r.state,r.previous_hash,d.digest
+        row=conn.execute("""SELECT r.candidate,r.tenant,r.revision,r.state,r.previous_hash,d.digest,r.document,q.id
           FROM m42240.request r JOIN m42240.initial_credential_event e ON e.request_id=r.id AND e.actor=r.candidate
           JOIN m42240.initial_credential_challenge q ON q.id=e.challenge AND q.request_id=r.id AND q.consumed
           JOIN m42240.document d ON d.id=r.document AND d.published AND d.digest=q.document_digest
@@ -92,6 +158,8 @@ def context(conn,c):
         if a[1] or not row or row[:4]!=(c.actor,c.tenant,c.revision,"APPROVED"):
             raise RecoveryDenied("M42370_SCOPE")
         fingerprint=row[4]+":"+row[5]
+        keys.extend((("tenant",c.tenant),("request",c.request),("document",row[6]),
+                     ("initial_credential_challenge",row[7])))
     else:
         row=conn.execute("""SELECT actor,tenant,role,revision,active_from,active_until,revoked
           FROM m42240.admin_role_grant WHERE id=%s FOR UPDATE""",(c.grant,)).fetchone()
@@ -100,9 +168,11 @@ def context(conn,c):
                 or not row[4]<=now<c.expires<=row[5] or tenant!=(True,)):
             raise RecoveryDenied("M42370_SCOPE")
         fingerprint=str(row[4])+":"+str(row[5])
+        keys.extend((("tenant",c.tenant),("admin_role_grant",c.grant)))
     check_key_ownership(conn,((a[4],c.actor),(g[1],c.actor)),(),RecoveryDenied)
     # Bind credential material as well as generation to detect stale/corrupt rows.
-    fingerprint=sha256(fingerprint.encode("ascii")+b"|"+a[4]+g[1]+sha256(a[3].encode("utf-8")).digest()).hexdigest()
+    fingerprint=sha256(fingerprint.encode("ascii")+b"|"+a[4]+g[1]+sha256(a[3].encode("utf-8")).digest()
+                       +b"|M42410|"+context_epochs(conn,keys).encode("ascii")).hexdigest()
     return a,fingerprint,now
 
 
@@ -1050,3 +1120,161 @@ def test_m42400_bounded_http_pg_lifecycle(admin):
                            headers=auth(session)))
         assert client.post("/ci/m42390/context",json=http_action_body(fresh,second),
                            headers=auth(second)).status_code==200
+
+
+def m42410_toggle(conn,c,field,restore):
+    if field=="grant":
+        conn.execute("UPDATE m42240.admin_role_grant SET revoked=%s WHERE id=%s",(not restore,c.grant))
+    elif field=="revision":
+        conn.execute("UPDATE m42240.admin_role_grant SET revision=%s WHERE id=%s",(0 if restore else 1,c.grant))
+    elif field=="tenant":
+        conn.execute("UPDATE m42240.tenant SET active=%s WHERE id=%s",(restore,c.tenant))
+    elif field=="identity":
+        conn.execute("UPDATE m42240.identity SET active=%s WHERE id=%s",(restore,c.actor))
+    elif field=="email":
+        conn.execute("UPDATE m42240.identity SET email_verified=%s WHERE id=%s",(restore,c.actor))
+    elif field=="generation":
+        conn.execute("UPDATE m42240.authenticator_state SET generation=%s WHERE actor=%s",(0 if restore else 1,c.actor))
+    elif field=="document":
+        conn.execute("""UPDATE m42240.document SET published=%s WHERE id=
+          (SELECT document FROM m42240.request WHERE id=%s)""",(restore,c.request))
+    elif field=="request":
+        conn.execute("UPDATE m42240.request SET state=%s WHERE id=%s",
+                     ("APPROVED" if restore else "MASTER_REVIEW",c.request))
+    else:
+        raise AssertionError("unknown fixture field")
+
+
+@pytest.mark.parametrize("field",["grant","revision","tenant","identity","email","generation"])
+def test_m42410_no_session_or_challenge_resurrection(http_client,admin,field):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    pending=http_challenge(http_client,admin_intent(admin))
+    for restore in (False,True):
+        with connect() as conn:
+            m42410_toggle(conn,data[0],field,restore)
+        denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+        denied(http_client.post("/ci/m42390/login",json=http_login_body(pending)))
+        assert claims(pending[0])==0 and budget(data[0].actor)==1 and count(data[0].actor)==1
+    fresh=http_challenge(http_client,admin_intent(admin))
+    second=http_login(http_client,fresh)
+    assert http_client.post("/ci/m42390/context",json=http_action_body(fresh,second),headers=auth(second)).status_code==200
+    assert budget(data[0].actor)==2
+
+
+@pytest.mark.parametrize("field",["document","request","tenant","identity","email"])
+def test_m42410_preliminary_restored_context(http_client,preliminary,field):
+    data=http_challenge(http_client,preliminary)
+    session=http_login(http_client,data)
+    pending=http_challenge(http_client,(replace(preliminary[0],nonce=uuid4()),*preliminary[1:]))
+    # Even a change and reversal in one committed transaction advances history.
+    with connect() as conn:
+        with conn.transaction():
+            m42410_toggle(conn,data[0],field,False)
+            m42410_toggle(conn,data[0],field,True)
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+    denied(http_client.post("/ci/m42390/login",json=http_login_body(pending)))
+    assert claims(pending[0])==0 and budget(data[0].actor)==1
+    fresh=http_challenge(http_client,(replace(preliminary[0],nonce=uuid4()),*preliminary[1:]))
+    second=http_login(http_client,fresh)
+    assert http_client.post("/ci/m42390/context",json=http_action_body(fresh,second),headers=auth(second)).json()["status"]=="PRELIMINARY_STATUS_ONLY"
+
+
+def test_m42410_password_restore(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    pending=http_challenge(http_client,admin_intent(admin))
+    with connect() as conn:
+        before=conn.execute("SELECT password_hash FROM m42240.identity WHERE id=%s",(data[0].actor,)).fetchone()[0]
+        conn.execute("UPDATE m42240.identity SET password_hash=%s WHERE id=%s",
+                     (HASHER.hash("other-synthetic-password"),data[0].actor))
+        conn.execute("UPDATE m42240.identity SET password_hash=%s WHERE id=%s",(before,data[0].actor))
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+    denied(http_client.post("/ci/m42390/login",json=http_login_body(pending)))
+    assert claims(pending[0])==0 and budget(data[0].actor)==1
+
+
+def test_m42410_other_tenant_isolated(http_client,admin):
+    a=http_challenge(http_client,admin_intent(admin))
+    b=http_challenge(http_client,admin_intent(admin,"TENANT_MEMBER"))
+    s1=http_login(http_client,a); s2=http_login(http_client,b)
+    with connect() as conn:
+        m42410_toggle(conn,a[0],"tenant",False)
+        m42410_toggle(conn,a[0],"tenant",True)
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(a,s1),headers=auth(s1)))
+    assert http_client.post("/ci/m42390/context",json=http_action_body(b,s2),headers=auth(s2)).status_code==200
+
+
+def test_m42410_rollback_and_noop_preserve_context(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    pending=http_challenge(http_client,admin_intent(admin))
+    with connect() as conn:
+        before=context_epochs(conn,[("tenant",data[0].tenant)])
+        with pytest.raises(RuntimeError,match="synthetic_rollback"):
+            with conn.transaction():
+                m42410_toggle(conn,data[0],"tenant",False)
+                raise RuntimeError("synthetic_rollback")
+        m42410_toggle(conn,data[0],"tenant",True)
+        assert context_epochs(conn,[("tenant",data[0].tenant)])==before
+    assert http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)).status_code==200
+    http_login(http_client,pending)
+
+
+def test_m42410_master_restore(http_client,enrolled):
+    old,key,_,_,password=enrolled[0]
+    with connect() as conn: now=db_now(conn)
+    raw=SessionIntent(old.master,uuid4(),"MASTER",None,None,None,0,0,now+90)
+    data=http_challenge(http_client,(raw,key,password))
+    session=http_login(http_client,data)
+    pending=http_challenge(http_client,(replace(raw,nonce=uuid4()),key,password))
+    with connect() as conn:
+        conn.execute("UPDATE m42240.identity SET master=false WHERE id=%s",(raw.actor,))
+        conn.execute("UPDATE m42240.identity SET master=true WHERE id=%s",(raw.actor,))
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+    denied(http_client.post("/ci/m42390/login",json=http_login_body(pending)))
+    assert claims(pending[0])==0
+
+
+@pytest.mark.parametrize("field",["revoked","expiry","bearer_digest","role"])
+def test_m42410_session_row_cannot_restore(http_client,admin,field):
+    from psycopg.errors import RaiseException
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    sid=session[0]
+    with connect() as conn:
+        if field=="revoked":
+            conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(sid,))
+            query="UPDATE m42240.session SET revoked=false WHERE id=%s"
+        elif field=="expiry":
+            conn.execute("UPDATE m42240.session SET expiry=0 WHERE id=%s",(sid,))
+            query="UPDATE m42240.session SET expiry=1 WHERE id=%s"
+        elif field=="bearer_digest":
+            query="UPDATE m42240.session SET bearer_digest=repeat('f',64) WHERE id=%s"
+        else:
+            query="UPDATE m42240.session SET role='MASTER' WHERE id=%s"
+        with pytest.raises(RaiseException,match="M42410_SESSION_IMMUTABLE"):
+            with conn.transaction():
+                conn.execute(query,(sid,))
+    r=http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session))
+    if field in ("revoked","expiry"): denied(r)
+    else: assert r.status_code==200
+
+
+def test_m42410_concurrent_restoration(http_client,admin):
+    from threading import Event
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    body=http_action_body(data,session)
+    started=Event()
+    def attempt():
+        started.set()
+        return http_client.post("/ci/m42390/context",json=body,headers=auth(session))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with connect() as conn:
+            with conn.transaction():
+                m42410_toggle(conn,data[0],"tenant",False)
+                m42410_toggle(conn,data[0],"tenant",True)
+                future=pool.submit(attempt)
+                assert started.wait(5)
+        denied(future.result(timeout=10))
