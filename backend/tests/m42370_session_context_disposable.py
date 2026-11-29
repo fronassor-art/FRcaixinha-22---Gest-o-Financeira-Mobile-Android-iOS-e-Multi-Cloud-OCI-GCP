@@ -1483,28 +1483,53 @@ def test_m42420_existing_login_acl(index):
     from psycopg.conninfo import make_conninfo
     from m42250_master_security_disposable import ROLES
     login,password,role=ROLES[index]
+    tables=("context_epoch","context_epoch_event","session_revocation_event",
+            "scoped_session_binding","login_challenge_session","session_request_claim",
+            "login_challenge","login_challenge_claim","scoped_session_budget")
+    functions=("guard_epoch_head","record_epoch_event","record_session_revocation",
+               "bump_context_epoch","guard_session_monotonic")
+    # Resolve OIDs in the already attested disposable owner connection.
+    # Name-based privilege introspection under a NOINHERIT login itself
+    # requires schema USAGE. Never grant that privilege just to run a test.
     with connect() as owner:
         assert owner.info.dbname=="fr_m40700_disposable_ci"
+        table_oids={t:owner.execute("SELECT %s::regclass::oid",("m42240."+t,)).fetchone()[0]
+                    for t in tables}
+        function_oids={fn:owner.execute("SELECT %s::regprocedure::oid",
+                       ("m42240."+fn+"()",)).fetchone()[0] for fn in functions}
+        assert len(set(table_oids.values()))==len(tables)
+        assert len(set(function_oids.values()))==len(functions)
     dsn=make_conninfo(os.environ["CI_M40700_DATABASE_URL"],user=login,password=password)
     with psycopg.connect(dsn,autocommit=True,connect_timeout=5) as conn:
+        assert conn.execute("SELECT current_database(),session_user,current_user").fetchone()==(
+            "fr_m40700_disposable_ci",login,login)
         for effective in (login,role):
             if effective==role:
                 conn.execute("SET ROLE "+role)
-            assert conn.execute("SELECT current_user").fetchone()==(effective,)
-            for table in ("context_epoch","context_epoch_event","session_revocation_event",
-                          "scoped_session_binding","login_challenge_session","session_request_claim"):
-                for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE","TRIGGER"):
-                    assert conn.execute("SELECT has_table_privilege(current_user,%s,%s)",
-                        ("m42240."+table,privilege)).fetchone()==(False,)
-                with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                    conn.execute("SELECT * FROM m42240."+table)
-            for fn in ("guard_epoch_head","record_epoch_event","record_session_revocation"):
-                assert conn.execute("SELECT has_function_privilege(current_user,%s,'EXECUTE')",
-                    ("m42240."+fn+"()",)).fetchone()==(False,)
-            for sql in ("DELETE FROM m42240.context_epoch","TRUNCATE m42240.context_epoch_event",
-                        "ALTER TABLE m42240.session DISABLE TRIGGER ALL","SET ROLE m40650_owner"):
+            assert conn.execute("SELECT session_user,current_user").fetchone()==(login,effective)
+            assert conn.execute("""SELECT rolsuper,rolbypassrls,rolcreaterole
+                 FROM pg_roles WHERE rolname=current_user""").fetchone()==(False,False,False)
+            assert conn.execute("SELECT has_schema_privilege(current_user,'m42240','USAGE')").fetchone()==(
+                effective==role,)
+            assert conn.execute("SELECT has_schema_privilege(current_user,'m42240','CREATE')").fetchone()==(False,)
+            for table,oid in table_oids.items():
+                for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE","TRIGGER","REFERENCES","MAINTAIN"):
+                    assert conn.execute("SELECT has_table_privilege(current_user,%s::oid,%s)",
+                        (oid,privilege)).fetchone()==(False,)
+                for sql in ("SELECT * FROM m42240."+table,
+                            "DELETE FROM m42240."+table+" WHERE false",
+                            "TRUNCATE m42240."+table):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        conn.execute(sql)
+            for fn,oid in function_oids.items():
+                assert conn.execute("SELECT has_function_privilege(current_user,%s::oid,'EXECUTE')",
+                    (oid,)).fetchone()==(False,)
+            for sql in ("ALTER TABLE m42240.session DISABLE TRIGGER ALL",
+                        "SET ROLE m40650_owner"):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     conn.execute(sql)
+        conn.execute("RESET ROLE")
+        assert conn.execute("SELECT current_user").fetchone()==(login,)
 
 
 def test_m42420_concurrent_epoch_history(admin):
