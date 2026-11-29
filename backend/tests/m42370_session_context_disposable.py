@@ -105,15 +105,90 @@ CREATE TRIGGER m42410_context_epoch AFTER INSERT OR UPDATE OR DELETE
  ON m42240.{_table} FOR EACH ROW EXECUTE FUNCTION m42240.bump_context_epoch('{_key}');
 """
 
+# M42420: history and monotonic heads; no production migration.
+DDL += """
+CREATE TABLE m42240.context_epoch_event(
+ kind text NOT NULL, object_id uuid NOT NULL, epoch bigint NOT NULL CHECK(epoch>0),
+ recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(kind,object_id,epoch),
+ FOREIGN KEY(kind,object_id) REFERENCES m42240.context_epoch(kind,object_id)
+);
+CREATE TABLE m42240.session_revocation_event(
+ session_id uuid PRIMARY KEY REFERENCES m42240.session,
+ recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON m42240.context_epoch_event,m42240.session_revocation_event
+ FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE FUNCTION m42240.guard_epoch_head() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog AS $m42420$
+BEGIN
+ IF TG_OP='INSERT' THEN
+   IF NEW.epoch<>1 THEN RAISE EXCEPTION 'M42420_EPOCH_SEQUENCE'; END IF;
+ ELSIF (OLD.kind,OLD.object_id) IS DISTINCT FROM (NEW.kind,NEW.object_id)
+      OR NEW.epoch<>OLD.epoch+1 THEN
+   RAISE EXCEPTION 'M42420_EPOCH_SEQUENCE';
+ END IF;
+ RETURN NEW;
+END $m42420$;
+CREATE FUNCTION m42240.record_epoch_event() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog AS $m42420$
+BEGIN
+ INSERT INTO m42240.context_epoch_event(kind,object_id,epoch)
+ VALUES(NEW.kind,NEW.object_id,NEW.epoch);
+ RETURN NEW;
+END $m42420$;
+CREATE FUNCTION m42240.record_session_revocation() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog AS $m42420$
+BEGIN
+ IF NEW.revoked THEN
+   IF TG_OP='INSERT' THEN
+     INSERT INTO m42240.session_revocation_event(session_id) VALUES(NEW.id);
+   ELSIF NOT OLD.revoked THEN
+     INSERT INTO m42240.session_revocation_event(session_id) VALUES(NEW.id);
+   END IF;
+ END IF;
+ RETURN NEW;
+END $m42420$;
+REVOKE ALL ON FUNCTION m42240.guard_epoch_head(),m42240.record_epoch_event(),
+ m42240.record_session_revocation() FROM PUBLIC,m40680_auth,m40650_app,
+ m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42420_head_guard BEFORE INSERT OR UPDATE ON m42240.context_epoch
+ FOR EACH ROW EXECUTE FUNCTION m42240.guard_epoch_head();
+CREATE TRIGGER m42420_head_event AFTER INSERT OR UPDATE ON m42240.context_epoch
+ FOR EACH ROW EXECUTE FUNCTION m42240.record_epoch_event();
+CREATE TRIGGER m42420_head_delete BEFORE DELETE ON m42240.context_epoch
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42420_revocation AFTER INSERT OR UPDATE ON m42240.session
+ FOR EACH ROW EXECUTE FUNCTION m42240.record_session_revocation();
+"""
+for _table in ("context_epoch_event","session_revocation_event"):
+    DDL += f"""
+CREATE TRIGGER m42420_event_rows BEFORE UPDATE OR DELETE ON m42240.{_table}
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+"""
+for _table in ("context_epoch","context_epoch_event","session_revocation_event",
+               "identity","authenticator_state","tenant","admin_role_grant",
+               "request","document","initial_credential_challenge","session"):
+    DDL += f"""
+CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.{_table}
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+"""
+
 
 def context_epochs(conn,keys):
     # Each underlying row is already locked by context(); writers advance
-    # the epoch in that same transaction. Missing historic rows start at zero.
+    # the epoch in that same transaction. Missing history now fails closed.
     epochs=[]
     for kind,object_id in keys:
-        row=conn.execute("SELECT epoch FROM m42240.context_epoch WHERE kind=%s AND object_id=%s",
+        row=conn.execute("""SELECT h.epoch,(SELECT count(*) FROM m42240.context_epoch_event e
+              WHERE e.kind=h.kind AND e.object_id=h.object_id),
+              (SELECT max(e.epoch) FROM m42240.context_epoch_event e
+               WHERE e.kind=h.kind AND e.object_id=h.object_id)
+              FROM m42240.context_epoch h WHERE h.kind=%s AND h.object_id=%s""",
                          (kind,object_id)).fetchone()
-        epochs.append(str(row[0] if row else 0))
+        if row is None or row[0]!=row[1] or row[0]!=row[2]:
+            raise RecoveryDenied("M42420_EPOCH_HISTORY")
+        epochs.append(str(row[0]))
     return ":".join(epochs)
 
 
@@ -250,6 +325,8 @@ def verify_session(conn,c,sid,bearer):
     if type(bearer) is not str or not re.fullmatch(r"[0-9a-f]{64}",bearer):
         raise RecoveryDenied("M42370_SESSION")
     _,scope,now=context(conn,c)
+    if conn.execute("SELECT 1 FROM m42240.session_revocation_event WHERE session_id=%s",(sid,)).fetchone():
+        raise RecoveryDenied("M42420_REVOKED")
     row=conn.execute("""SELECT s.actor,s.role,s.expiry,s.revoked,s.bearer_digest,
         b.actor,b.nonce,b.role,b.tenant,b.grant_id,b.request_id,b.revision,b.generation,b.expiry,
         b.intent_digest,b.context_hash FROM m42240.session s
@@ -1278,3 +1355,168 @@ def test_m42410_concurrent_restoration(http_client,admin):
                 future=pool.submit(attempt)
                 assert started.wait(5)
         denied(future.result(timeout=10))
+
+
+def m42420_history(conn,kind,obj):
+    return conn.execute("""SELECT epoch FROM m42240.context_epoch_event
+        WHERE kind=%s AND object_id=%s ORDER BY epoch""",(kind,obj)).fetchall()
+
+
+def test_m42420_transactional_history(admin):
+    obj=admin[3]
+    with connect() as conn:
+        assert m42420_history(conn,"tenant",obj)==[(1,)]
+        m42410_toggle(conn,admin_intent(admin)[0],"tenant",False)
+        m42410_toggle(conn,admin_intent(admin)[0],"tenant",True)
+        assert m42420_history(conn,"tenant",obj)==[(1,),(2,),(3,)]
+        with pytest.raises(RuntimeError,match="synthetic_rollback"):
+            with conn.transaction():
+                conn.execute("UPDATE m42240.tenant SET active=false WHERE id=%s",(obj,))
+                assert m42420_history(conn,"tenant",obj)[-1]==(4,)
+                raise RuntimeError("synthetic_rollback")
+        conn.execute("UPDATE m42240.tenant SET active=true WHERE id=%s",(obj,))
+        assert m42420_history(conn,"tenant",obj)==[(1,),(2,),(3,)]
+        assert context_epochs(conn,[("tenant",obj)])=="3"
+
+
+@pytest.mark.parametrize("mutation",["rewind","skip","rename","delete","truncate","event_update",
+                                    "event_delete","event_truncate"])
+def test_m42420_head_and_history_mutation(admin,mutation):
+    from psycopg.errors import RaiseException,InsufficientPrivilege
+    obj=admin[3]
+    queries={
+        "rewind":"UPDATE m42240.context_epoch SET epoch=epoch-1 WHERE kind='tenant' AND object_id=%s",
+        "skip":"UPDATE m42240.context_epoch SET epoch=epoch+2 WHERE kind='tenant' AND object_id=%s",
+        "rename":"UPDATE m42240.context_epoch SET object_id=gen_random_uuid() WHERE kind='tenant' AND object_id=%s",
+        "delete":"DELETE FROM m42240.context_epoch WHERE kind='tenant' AND object_id=%s",
+        "truncate":"TRUNCATE m42240.context_epoch CASCADE",
+        "event_update":"UPDATE m42240.context_epoch_event SET epoch=100 WHERE kind='tenant' AND object_id=%s",
+        "event_delete":"DELETE FROM m42240.context_epoch_event WHERE kind='tenant' AND object_id=%s",
+        "event_truncate":"TRUNCATE m42240.context_epoch_event",
+    }
+    with connect() as conn:
+        conn.execute("UPDATE m42240.tenant SET active=false WHERE id=%s",(obj,))
+        conn.execute("UPDATE m42240.tenant SET active=true WHERE id=%s",(obj,))
+        before=m42420_history(conn,"tenant",obj)
+        query=queries[mutation]
+        with pytest.raises((RaiseException,InsufficientPrivilege)):
+            with conn.transaction():
+                conn.execute(query,(obj,) if "%s" in query else ())
+        assert m42420_history(conn,"tenant",obj)==before
+        assert context_epochs(conn,[("tenant",obj)])=="3"
+
+
+def test_m42420_unmatched_history_fails_closed(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    pending=http_challenge(http_client,admin_intent(admin))
+    with connect() as conn:
+        conn.execute("""INSERT INTO m42240.context_epoch_event(kind,object_id,epoch)
+          VALUES('tenant',%s,100)""",(data[0].tenant,))
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+    denied(http_client.post("/ci/m42390/login",json=http_login_body(pending)))
+    assert claims(pending[0])==0 and budget(data[0].actor)==1
+    with connect() as conn:
+        with pytest.raises(RecoveryDenied,match="M42420_EPOCH_HISTORY"):
+            context_epochs(conn,[("tenant",uuid4())])
+
+
+def m42420_revocation_count(conn,sid):
+    return conn.execute("SELECT count(*) FROM m42240.session_revocation_event WHERE session_id=%s",(sid,)).fetchone()[0]
+
+
+def test_m42420_revocation_atomic_and_idempotent(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    sid=session[0]
+    with connect() as conn:
+        assert m42420_revocation_count(conn,sid)==0
+        with pytest.raises(RuntimeError,match="synthetic_rollback"):
+            with conn.transaction():
+                conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(sid,))
+                assert m42420_revocation_count(conn,sid)==1
+                raise RuntimeError("synthetic_rollback")
+        assert m42420_revocation_count(conn,sid)==0
+    body=http_action_body(data,session,"LOGOUT")
+    assert http_client.post("/ci/m42390/logout",json=body,headers=auth(session)).status_code==200
+    denied(http_client.post("/ci/m42390/logout",json=body,headers=auth(session)))
+    with connect() as conn:
+        conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(sid,))
+        assert m42420_revocation_count(conn,sid)==1
+
+
+@pytest.mark.parametrize("operation",["UPDATE","DELETE","TRUNCATE"])
+def test_m42420_revocation_history_append_only(http_client,admin,operation):
+    from psycopg.errors import InsufficientPrivilege
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    sid=session[0]
+    assert http_client.post("/ci/m42390/logout",json=http_action_body(data,session,"LOGOUT"),
+                            headers=auth(session)).status_code==200
+    query={"UPDATE":"UPDATE m42240.session_revocation_event SET recorded_at=clock_timestamp() WHERE session_id=%s",
+           "DELETE":"DELETE FROM m42240.session_revocation_event WHERE session_id=%s",
+           "TRUNCATE":"TRUNCATE m42240.session_revocation_event"}[operation]
+    with connect() as conn:
+        with pytest.raises(InsufficientPrivilege,match="M42250_AUDIT_APPEND_ONLY"):
+            with conn.transaction():
+                conn.execute(query,(sid,) if "%s" in query else ())
+        assert m42420_revocation_count(conn,sid)==1
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+
+
+def test_m42420_recovery_revokes_with_history(http_client,admin):
+    a=http_challenge(http_client,admin_intent(admin))
+    b=http_challenge(http_client,admin_intent(admin,"TENANT_MEMBER"))
+    s1=http_login(http_client,a); s2=http_login(http_client,b)
+    req=command(admin)
+    reset_call(admin,req,"ISSUE");reset_call(admin,req,"EXECUTE")
+    with connect() as conn:
+        for sid,_ in (s1,s2):
+            assert m42420_revocation_count(conn,sid)==1
+    for data,session in ((a,s1),(b,s2)):
+        denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+
+
+@pytest.mark.parametrize("index",[0,1])
+def test_m42420_existing_login_acl(index):
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+    from m42250_master_security_disposable import ROLES
+    login,password,role=ROLES[index]
+    with connect() as owner:
+        assert owner.info.dbname=="fr_m40700_disposable_ci"
+    dsn=make_conninfo(os.environ["CI_M40700_DATABASE_URL"],user=login,password=password)
+    with psycopg.connect(dsn,autocommit=True,connect_timeout=5) as conn:
+        for effective in (login,role):
+            if effective==role:
+                conn.execute("SET ROLE "+role)
+            assert conn.execute("SELECT current_user").fetchone()==(effective,)
+            for table in ("context_epoch","context_epoch_event","session_revocation_event",
+                          "scoped_session_binding","login_challenge_session","session_request_claim"):
+                for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE","TRIGGER"):
+                    assert conn.execute("SELECT has_table_privilege(current_user,%s,%s)",
+                        ("m42240."+table,privilege)).fetchone()==(False,)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    conn.execute("SELECT * FROM m42240."+table)
+            for fn in ("guard_epoch_head","record_epoch_event","record_session_revocation"):
+                assert conn.execute("SELECT has_function_privilege(current_user,%s,'EXECUTE')",
+                    ("m42240."+fn+"()",)).fetchone()==(False,)
+            for sql in ("DELETE FROM m42240.context_epoch","TRUNCATE m42240.context_epoch_event",
+                        "ALTER TABLE m42240.session DISABLE TRIGGER ALL","SET ROLE m40650_owner"):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    conn.execute(sql)
+
+
+def test_m42420_concurrent_epoch_history(admin):
+    obj=admin[3]
+    barrier=Barrier(4,timeout=10)
+    def work(_):
+        with connect() as conn:
+            barrier.wait()
+            conn.execute("UPDATE m42240.tenant SET active=NOT active WHERE id=%s",(obj,))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(work,range(4)))
+    with connect() as conn:
+        assert m42420_history(conn,"tenant",obj)==[(1,),(2,),(3,),(4,),(5,)]
+        assert context_epochs(conn,[("tenant",obj)])=="5"
+        assert conn.execute("SELECT active FROM m42240.tenant WHERE id=%s",(obj,)).fetchone()==(True,)
