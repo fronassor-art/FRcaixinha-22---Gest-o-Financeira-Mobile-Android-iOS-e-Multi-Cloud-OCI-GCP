@@ -1623,3 +1623,29 @@ def test_m42430_concurrent_committed_history(admin):
         rows=m42430_export(conn,scope)
     assert len(rows)==5
     assert verify_continuity(scope,rows,previous,m42430_sign(key,scope,rows),public(key)).count==5
+
+
+def test_m42440_actual_revocation_witness_and_rollback(http_client,admin):
+    from app.m42430_security_evidence_candidate import Scope,EvidenceDenied
+    from app.m42440_anchor_freshness_candidate import FreshnessVerifier,witness_message
+    anchor_key,witness_key=Ed25519PrivateKey.generate(),Ed25519PrivateKey.generate()
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    scope=Scope(uuid4(),"session_revocation",session[0])
+    with connect() as conn:
+        empty=m42430_export(conn,scope)
+    old=m42430_sign(anchor_key,scope,empty)
+    verifier=FreshnessVerifier(scope,public(anchor_key),public(witness_key),old)
+    challenge=verifier.begin()
+    assert http_client.post("/ci/m42390/logout",json=http_action_body(data,session,"LOGOUT"),
+                            headers=auth(session)).status_code==200
+    with connect() as conn:
+        rows=m42430_export(conn,scope)
+    latest=m42430_sign(anchor_key,scope,rows)
+    proof=witness_key.sign(witness_message(challenge,latest))
+    assert verifier.accept(challenge,rows,latest,proof).count==1
+    challenge=verifier.begin()
+    with pytest.raises(EvidenceDenied,match="ROLLBACK"):
+        verifier.accept(challenge,empty,old,witness_key.sign(witness_message(challenge,old)))
+    assert verifier.latest()==latest
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))

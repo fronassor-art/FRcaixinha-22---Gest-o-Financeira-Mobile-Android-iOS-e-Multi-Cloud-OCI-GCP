@@ -30,6 +30,9 @@ on:
       - 'docs/FR_FINANCE_M42390_HTTP_SESSION_CI.md'
       - 'backend/app/m42400_http_admission_candidate.py'
       - 'backend/app/m42430_security_evidence_candidate.py'
+      - 'backend/app/m42440_anchor_freshness_candidate.py'
+      - 'backend/tests/test_m42440_anchor_freshness_candidate.py'
+      - 'docs/FR_FINANCE_M42440_ANCHOR_FRESHNESS_CI.md'
       - 'backend/tests/test_m42430_security_evidence_candidate.py'
       - 'docs/FR_FINANCE_M42430_SECURITY_EVIDENCE_CI.md'
       - 'backend/tests/test_m42400_http_admission_candidate.py'
@@ -84,6 +87,9 @@ on:
       - 'docs/FR_FINANCE_M42390_HTTP_SESSION_CI.md'
       - 'backend/app/m42400_http_admission_candidate.py'
       - 'backend/app/m42430_security_evidence_candidate.py'
+      - 'backend/app/m42440_anchor_freshness_candidate.py'
+      - 'backend/tests/test_m42440_anchor_freshness_candidate.py'
+      - 'docs/FR_FINANCE_M42440_ANCHOR_FRESHNESS_CI.md'
       - 'backend/tests/test_m42430_security_evidence_candidate.py'
       - 'docs/FR_FINANCE_M42430_SECURITY_EVIDENCE_CI.md'
       - 'backend/tests/test_m42400_http_admission_candidate.py'
@@ -189,6 +195,7 @@ jobs:
           python -B -m pytest -q -p no:cacheprovider backend/tests/m42370_session_context_disposable.py
           python -B -m pytest -q -p no:cacheprovider backend/tests/test_m42400_http_admission_candidate.py
           python -B -m pytest -q -p no:cacheprovider backend/tests/test_m42430_security_evidence_candidate.py
+          python -B -m pytest -q -p no:cacheprovider backend/tests/test_m42440_anchor_freshness_candidate.py
           echo M40700_ORIGINAL_DATABASE=NEVER_CONNECTED
           echo M40700_HMAC_SECRET_COMPROMISE=NOT_REMEDIATED
           echo M40700_GUC_SPOOF_APP=NOT_REMEDIATED
