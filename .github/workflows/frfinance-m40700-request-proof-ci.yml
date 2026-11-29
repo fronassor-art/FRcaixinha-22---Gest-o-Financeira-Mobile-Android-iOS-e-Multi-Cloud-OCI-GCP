@@ -33,6 +33,9 @@ on:
       - 'backend/app/m42440_anchor_freshness_candidate.py'
       - 'backend/app/m42450_trust_state_candidate.py'
       - 'backend/app/m42460_trust_journal_candidate.py'
+      - 'backend/app/m42470_incident_recovery_candidate.py'
+      - 'backend/tests/test_m42470_incident_recovery_candidate.py'
+      - 'docs/FR_FINANCE_M42470_INCIDENT_RECOVERY_CI.md'
       - 'backend/tests/test_m42460_trust_journal_candidate.py'
       - 'docs/FR_FINANCE_M42460_TRUST_JOURNAL_CI.md'
       - 'backend/tests/test_m42450_trust_state_candidate.py'
@@ -96,6 +99,9 @@ on:
       - 'backend/app/m42440_anchor_freshness_candidate.py'
       - 'backend/app/m42450_trust_state_candidate.py'
       - 'backend/app/m42460_trust_journal_candidate.py'
+      - 'backend/app/m42470_incident_recovery_candidate.py'
+      - 'backend/tests/test_m42470_incident_recovery_candidate.py'
+      - 'docs/FR_FINANCE_M42470_INCIDENT_RECOVERY_CI.md'
       - 'backend/tests/test_m42460_trust_journal_candidate.py'
       - 'docs/FR_FINANCE_M42460_TRUST_JOURNAL_CI.md'
       - 'backend/tests/test_m42450_trust_state_candidate.py'
@@ -210,6 +216,7 @@ jobs:
           python -B -m pytest -q -p no:cacheprovider backend/tests/test_m42440_anchor_freshness_candidate.py
           python -B -m pytest -q -p no:cacheprovider backend/tests/test_m42450_trust_state_candidate.py
           python -B -m pytest -q -p no:cacheprovider backend/tests/test_m42460_trust_journal_candidate.py
+          python -B -m pytest -q -p no:cacheprovider backend/tests/test_m42470_incident_recovery_candidate.py
           echo M40700_ORIGINAL_DATABASE=NEVER_CONNECTED
           echo M40700_HMAC_SECRET_COMPROMISE=NOT_REMEDIATED
           echo M40700_GUC_SPOOF_APP=NOT_REMEDIATED

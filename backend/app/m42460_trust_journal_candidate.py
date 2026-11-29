@@ -32,11 +32,22 @@ class Receipt:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class Quarantine:
+    incident: bytes
+    evidence: bytes
+    prior_journal: bytes
+    policy: bytes
+    proof_digest: bytes
+    excluded_keys: tuple = ()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class Journal:
     genesis: bytes
     state: TrustState
     receipts: tuple = ()
     pending: Intent | None = None
+    quarantine: Quarantine | None = None
 
 
 class JournalBackend(Protocol):
@@ -117,6 +128,18 @@ def journal_digest(scope, journal, genesis):
             raise EvidenceDenied("M42460_PENDING")
         _transition(journal.state, pending.candidate)
         tail = b"\x01" + pending.operation + pending.expected + state_digest(pending.candidate)
+    q = journal.quarantine
+    # Preserve the v1 digest for non-quarantined historical records.
+    if q is not None:
+        if (type(q) is not Quarantine or pending is not None
+                or type(q.excluded_keys) is not tuple or len(q.excluded_keys) > 2):
+            raise EvidenceDenied("M42470_QUARANTINE_FORMAT")
+        excluded = tuple(_bytes32(k) for k in q.excluded_keys)
+        if len(set(excluded)) != len(excluded) or set(excluded) & set(journal.state.used_keys):
+            raise EvidenceDenied("M42470_QUARANTINE_FORMAT")
+        tail += (b"QUARANTINE\x00" + _bytes32(q.incident) + _bytes32(q.evidence)
+                 + _bytes32(q.prior_journal) + _bytes32(q.policy)
+                 + _bytes32(q.proof_digest) + bytes((len(excluded),)) + b"".join(excluded))
     return sha256(DOMAIN + b"HEAD\x00" + chain + current
                   + len(journal.receipts).to_bytes(4, "big") + tail).digest()
 
@@ -183,11 +206,15 @@ class JournaledTrustStore:
 
     def read(self, scope):
         record = self.inspect(scope)
+        if record.quarantine is not None:
+            raise EvidenceDenied("M42470_QUARANTINED")
         if record.pending is not None:
             raise EvidenceDenied("M42460_RECONCILIATION_REQUIRED")
         return record.state
 
     def _write(self, old, new):
+        if old.quarantine is not None:
+            raise EvidenceDenied("M42470_QUARANTINED")
         expected, intended = self._digest(old), self._digest(new)
         try:
             result = self._backend.compare_and_swap(self._scope, expected, new)
@@ -209,6 +236,8 @@ class JournaledTrustStore:
         self._check_scope(scope)
         _bytes32(expected)
         old = self.inspect(scope)
+        if old.quarantine is not None:
+            raise EvidenceDenied("M42470_QUARANTINED")
         if old.pending is not None:
             raise EvidenceDenied("M42460_RECONCILIATION_REQUIRED")
         if state_digest(old.state) != expected:
