@@ -19,16 +19,10 @@ from m42260_authenticator_lifecycle_disposable import (
 )
 from m42240_master_approval_disposable import sample, public, HASHER, submit, ApprovalDenied
 from m42230_invitation_transaction_disposable import db_now
+from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities
 
 LIMIT, WINDOW = 3, 60  # laboratory parameters, not production policy
 DDL = """
-CREATE TABLE m42240.reset_challenge(
- id uuid PRIMARY KEY, actor uuid NOT NULL REFERENCES m42240.identity,
- reviewer uuid NOT NULL REFERENCES m42240.identity,
- generation bigint NOT NULL, expires bigint NOT NULL,
- new_hash text NOT NULL, new_recovery bytea NOT NULL CHECK(octet_length(new_recovery)=32),
- consumed boolean NOT NULL DEFAULT false, CHECK(actor<>reviewer)
-);
 CREATE TABLE m42240.reset_budget(
  actor uuid PRIMARY KEY REFERENCES m42240.identity,
  window_start bigint NOT NULL, attempts integer NOT NULL CHECK(attempts>0),
@@ -71,7 +65,7 @@ def context(conn,c):
     """,(c.actor,c.reviewer)).fetchall()
     ids={r[0]:r for r in rows}
     a,v=ids.get(c.actor),ids.get(c.reviewer)
-    if not a or not v or not (a[1] and a[2] and a[4] and v[1] and v[3]):
+    if not a or not v or not (a[1] and a[2] and a[4] and v[1] and v[3] and v[4]):
         raise RecoveryDenied("M42270_CONTEXT")
     state=conn.execute("SELECT generation,recovery_key FROM m42240.authenticator_state WHERE actor=%s FOR UPDATE",
                        (c.actor,)).fetchone()
@@ -142,6 +136,7 @@ def apply(conn,c,signatures,new_password):
         if conn.execute("SELECT 1 FROM m42240.authenticator_history WHERE actor=%s AND key_digest=%s",
                         (c.actor,digest)).fetchone():
             raise RecoveryDenied("M42270_RETIRED_KEY")
+        check_key_ownership(conn, ((a[6],c.actor),(state[1],c.actor),(v[6],c.reviewer)), (c.new_recovery,), RecoveryDenied)
         conn.execute("UPDATE m42240.identity SET password_hash=%s WHERE id=%s",(q[4],c.actor))
         conn.execute("UPDATE m42240.authenticator_state SET generation=generation+1,recovery_key=%s WHERE actor=%s",
                      (c.new_recovery,c.actor))

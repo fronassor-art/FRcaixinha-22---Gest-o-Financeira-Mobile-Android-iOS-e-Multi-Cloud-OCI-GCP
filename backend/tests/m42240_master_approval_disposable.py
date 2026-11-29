@@ -25,6 +25,7 @@ from m42230_invitation_transaction_disposable import (
     connect as previous_connect, attest as previous_attest, db_now, public,
 )
 from app.admin_onboarding_workflow import EDGES
+from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities
 
 
 class ApprovalDenied(ValueError):
@@ -71,7 +72,19 @@ CREATE TABLE m42240.audit(
  event_hash text UNIQUE NOT NULL, recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  PRIMARY KEY(request_id,revision), CHECK(actor<>reviewer)
 );
+CREATE TABLE m42240.authenticator_state(
+ actor uuid PRIMARY KEY REFERENCES m42240.identity,
+ generation bigint NOT NULL CHECK(generation>=0),
+ recovery_key bytea NOT NULL CHECK(octet_length(recovery_key)=32)
+);
+CREATE TABLE m42240.authenticator_history(
+ actor uuid REFERENCES m42240.identity,
+ key_digest text NOT NULL,
+ PRIMARY KEY(actor,key_digest)
+);
 REVOKE ALL ON ALL TABLES IN SCHEMA m42240 FROM PUBLIC;
+REVOKE ALL ON m42240.authenticator_state,m42240.authenticator_history
+ FROM m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
 """
 
 
@@ -138,6 +151,7 @@ def approve_candidate(conn, c, *, bearer, password, possession, review):
             or any(type(x) is not bytes or len(x)!=64 for x in (possession,review))):
         raise ApprovalDenied("M42240_PROOF")
     with conn.transaction():
+        lock_identities(conn,c.master,c.reviewer,c.candidate)
         row=conn.execute("""
           SELECT r.tenant,r.candidate,r.document,r.challenge,r.revision,r.expires,
                  d.digest,r.recipient_digest,r.previous_hash,s.bearer_digest,
@@ -146,7 +160,7 @@ def approve_candidate(conn, c, *, bearer, password, possession, review):
           JOIN m42240.session s ON s.id=%s AND s.actor=%s
              AND s.role='MASTER' AND NOT s.revoked
           JOIN m42240.identity m ON m.id=s.actor AND m.active AND m.master
-          JOIN m42240.identity v ON v.id=%s AND v.active AND v.reviewer_eligible
+          JOIN m42240.identity v ON v.id=%s AND v.active AND v.reviewer_eligible AND v.email_verified
           JOIN m42240.identity u ON u.id=r.candidate AND u.active AND u.email_verified
              AND NOT u.master
           JOIN m42240.tenant t ON t.id=r.tenant AND t.active
@@ -173,6 +187,7 @@ def approve_candidate(conn, c, *, bearer, password, possession, review):
         except (VerificationError,InvalidHashError,InvalidSignature,ValueError) as exc:
             raise ApprovalDenied("M42240_CREDENTIALS") from None
 
+        check_key_ownership(conn, ((row[12],c.master),(row[13],c.reviewer)), (), ApprovalDenied)
         digest=sha256(master_message).hexdigest()
         event_hash=sha256(("FR_FINANCE_M42240_AUDIT_V1|"+c.previous_hash+"|"+digest
                           +"|"+str(c.revision+1)).encode("ascii")).hexdigest()

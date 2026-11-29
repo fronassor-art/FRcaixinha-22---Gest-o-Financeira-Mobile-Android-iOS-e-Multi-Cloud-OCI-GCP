@@ -22,18 +22,9 @@ from m42240_master_approval_disposable import (
 )
 from m42250_master_security_disposable import connect as prior_connect, attest as prior_attest
 from m42230_invitation_transaction_disposable import db_now
+from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities
 
 DDL = """
-CREATE TABLE m42240.authenticator_state(
- actor uuid PRIMARY KEY REFERENCES m42240.identity,
- generation bigint NOT NULL CHECK(generation>=0),
- recovery_key bytea NOT NULL CHECK(octet_length(recovery_key)=32)
-);
-CREATE TABLE m42240.authenticator_history(
- actor uuid REFERENCES m42240.identity,
- key_digest text NOT NULL,
- PRIMARY KEY(actor,key_digest)
-);
 CREATE TABLE m42240.authenticator_challenge(
  id uuid PRIMARY KEY, actor uuid NOT NULL REFERENCES m42240.identity,
  reviewer uuid NOT NULL REFERENCES m42240.identity,
@@ -41,6 +32,14 @@ CREATE TABLE m42240.authenticator_challenge(
  new_key bytea NOT NULL CHECK(octet_length(new_key)=32),
  expires bigint NOT NULL, consumed boolean NOT NULL DEFAULT false
 );
+CREATE TABLE m42240.reset_challenge(
+ id uuid PRIMARY KEY, actor uuid NOT NULL REFERENCES m42240.identity,
+ reviewer uuid NOT NULL REFERENCES m42240.identity,
+ generation bigint NOT NULL, expires bigint NOT NULL,
+ new_hash text NOT NULL, new_recovery bytea NOT NULL CHECK(octet_length(new_recovery)=32),
+ consumed boolean NOT NULL DEFAULT false, CHECK(actor<>reviewer)
+);
+REVOKE ALL ON m42240.reset_challenge FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
 CREATE TABLE m42240.authenticator_event(
  challenge uuid PRIMARY KEY REFERENCES m42240.authenticator_challenge,
  actor uuid NOT NULL REFERENCES m42240.identity,
@@ -81,13 +80,14 @@ def replace_authenticator(conn,c,*,password,authority_signature,new_signature,re
     if type(password) is not str or not 1<=len(password)<=256:
         raise LifecycleProofDenied("M42260_CREDENTIAL")
     with conn.transaction():
-        # Serialize changes of a given identity before inspecting generation.
+        # Serialize participating identities in the same order as Admin.
+        lock_identities(conn,c.actor,c.reviewer)
         row=conn.execute("""
           SELECT i.public_key,i.password_hash,a.generation,a.recovery_key,
                  v.public_key
           FROM m42240.identity i
           JOIN m42240.authenticator_state a ON a.actor=i.id
-          JOIN m42240.identity v ON v.id=%s AND v.active AND v.reviewer_eligible
+          JOIN m42240.identity v ON v.id=%s AND v.active AND v.reviewer_eligible AND v.email_verified
           WHERE i.id=%s AND i.active AND i.master AND i.email_verified
           FOR UPDATE OF i,a,v
         """,(c.reviewer,c.actor)).fetchone()
@@ -116,12 +116,14 @@ def replace_authenticator(conn,c,*,password,authority_signature,new_signature,re
             current_or_recovery_key=row[0] if c.operation=="ROTATE" else row[3],
             reviewer_key=row[4],authority_signature=authority_signature,
             new_signature=new_signature,reviewer_signature=reviewer_signature,now=db_now(conn))
+        check_key_ownership(conn, ((row[0],c.actor),(row[3],c.actor),(row[4],c.reviewer)), (c.new_key,), LifecycleProofDenied)
         conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",(c.new_key,c.actor))
         if conn.execute("UPDATE m42240.authenticator_state SET generation=generation+1 WHERE actor=%s AND generation=%s RETURNING generation",
                         (c.actor,c.generation)).fetchone()!=(c.generation+1,):
             raise LifecycleProofDenied("M42260_GENERATION")
         conn.execute("INSERT INTO m42240.authenticator_history VALUES(%s,%s)",(c.actor,digest))
         conn.execute("UPDATE m42240.authenticator_challenge SET consumed=true WHERE actor=%s AND NOT consumed",(c.actor,))
+        conn.execute("UPDATE m42240.reset_challenge SET consumed=true WHERE actor=%s AND NOT consumed",(c.actor,))
         conn.execute("UPDATE m42240.session SET revoked=true WHERE actor=%s AND NOT revoked",(c.actor,))
         conn.execute("INSERT INTO m42240.authenticator_event VALUES(%s,%s,%s,%s,%s,%s)",
                      (c.challenge,c.actor,c.reviewer,c.generation+1,c.operation,sha256(payload).hexdigest()))

@@ -16,6 +16,7 @@ from m42240_master_approval_disposable import (
     approve_candidate, message, sample, proofs, state, unchanged,
 )
 from m42230_invitation_transaction_disposable import db_now
+from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities
 
 LIMIT = 3
 WINDOW = 60
@@ -71,6 +72,7 @@ def reserve_attempt(c, bearer):
     message(c,"MASTER_POSSESSION")
     with connect() as conn:
         with conn.transaction():
+            lock_identities(conn,c.master)
             row=conn.execute("""
                 SELECT s.bearer_digest,s.expiry
                 FROM m42240.session s JOIN m42240.identity i ON i.id=s.actor

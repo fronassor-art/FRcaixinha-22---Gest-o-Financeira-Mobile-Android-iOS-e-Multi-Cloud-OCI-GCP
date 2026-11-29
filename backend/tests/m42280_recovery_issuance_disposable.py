@@ -18,6 +18,7 @@ from m42270_password_recovery_disposable import connect as previous_connect, res
 from m42260_authenticator_lifecycle_disposable import enrolled, attest as prior_attest
 from m42240_master_approval_disposable import sample, public, HASHER
 from m42230_invitation_transaction_disposable import db_now
+from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities
 
 ENROLL_PURPOSES=("POSSESSION","NEW_RECOVERY","REVIEW")
 DDL="""
@@ -86,6 +87,7 @@ def enroll(conn,c,*,bearer,password,signatures):
             raise RecoveryDenied("M42280_CREDENTIAL")
         # Prove possession before the password KDF; no unauthenticated grant.
         verify_proofs(c,enrollment_message,ENROLL_PURPOSES,(a[6],c.recovery,v[6]),signatures,now)
+        check_key_ownership(conn, ((a[6],c.actor),(v[6],c.reviewer)), (c.recovery,), RecoveryDenied)
         if not matches(a[5],password):
             raise RecoveryDenied("M42280_CREDENTIAL")
         if conn.execute("SELECT 1 FROM m42240.authenticator_state WHERE actor=%s",(c.actor,)).fetchone():
@@ -121,6 +123,7 @@ def issue(conn,c,*,encoded,password,signatures):
         if conn.execute("SELECT 1 FROM m42240.authenticator_history WHERE actor=%s AND key_digest=%s",
                         (c.actor,sha256(c.new_recovery).hexdigest())).fetchone():
             raise RecoveryDenied("M42280_RETIRED_KEY")
+        check_key_ownership(conn, ((a[6],c.actor),(state[1],c.actor),(v[6],c.reviewer)), (c.new_recovery,), RecoveryDenied)
         if conn.execute("SELECT 1 FROM m42240.reset_challenge WHERE actor=%s AND NOT consumed AND expires>%s",
                         (c.actor,now)).fetchone():
             raise RecoveryDenied("M42280_OUTSTANDING")

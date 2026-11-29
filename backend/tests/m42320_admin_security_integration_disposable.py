@@ -14,7 +14,10 @@ from app.m42270_password_recovery_candidate import RecoveryDenied
 from m42290_admin_recovery_disposable import admin,command,signatures,snapshot
 from m42300_admin_enrollment_disposable import limited,count,unenrolled,enrollment_call,enrollment_state
 from m42310_admin_replacement_disposable import connect as prior_connect,request,sign,submit,state
-from m42240_master_approval_disposable import public
+from m42240_master_approval_disposable import public,sample,submit as master_approve,state as approval_state,ApprovalDenied
+from m42260_authenticator_lifecycle_disposable import enrolled,challenge as master_challenge,execute as master_replace,snapshot as master_replace_state,LifecycleProofDenied
+from m42270_password_recovery_disposable import proposed as master_reset_request,reset as master_reset,snapshot as master_reset_state
+from m42280_recovery_issuance_disposable import enrollment as master_enrollment,enroll as master_enroll,enrollment_state as master_enrollment_state,issuance as master_issuance,issue as master_issue,issued as master_issued
 
 
 def gate():
@@ -277,3 +280,126 @@ def test_m42330_rollback_releases_claim(admin,unenrolled):
     with pytest.raises(RecoveryDenied,match="M42330_KEY_OWNERSHIP"):
         replace_call(admin,req,"EXECUTE")
     assert completed(admin[0])==(0,0)
+
+
+# M42340: the same ownership protocol covers Master and Admin.
+@pytest.mark.parametrize("source",["primary","recovery","history"])
+@pytest.mark.parametrize("who",["master","reviewer"])
+def test_m42340_approval_alias(sample,admin,source,who):
+    c=sample[0]; key=public(sample[1 if who=="master" else 2])
+    with connect() as conn:
+        if source=="primary":
+            conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",(key,admin[2]))
+        elif source=="recovery":
+            conn.execute("INSERT INTO m42240.authenticator_state VALUES(%s,0,%s)",(admin[2],key))
+        else:
+            conn.execute("INSERT INTO m42240.authenticator_history VALUES(%s,%s)",(admin[2],sha256(key).hexdigest()))
+    before=approval_state(c)
+    with pytest.raises(ApprovalDenied,match="KEY_OWNERSHIP"):
+        master_approve(sample)
+    assert approval_state(c)==before
+
+
+@pytest.mark.parametrize("flow",["enroll","rotate","reset","issue"])
+@pytest.mark.parametrize("source",["primary","history"])
+def test_m42340_master_new_key_alias(sample,admin,flow,source,request):
+    if flow!="enroll": enrolled=request.getfixturevalue("enrolled")
+    if flow=="enroll":
+        c,args,_=master_enrollment(sample)
+        key=c.recovery
+        before=master_enrollment_state(c)
+    elif flow=="rotate":
+        c,k=master_challenge(enrolled)
+        key=c.new_key
+        before=master_replace_state(c)
+    elif flow=="reset":
+        c,sigs,p=master_reset_request(enrolled)
+        key=c.new_recovery
+        before=master_reset_state(c)
+    else:
+        c,args,_=master_issuance(enrolled)
+        key=c.new_recovery
+        before=master_issued(c)
+    with connect() as conn:
+        if source=="primary":
+            conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",(key,admin[2]))
+        else:
+            conn.execute("INSERT INTO m42240.authenticator_history VALUES(%s,%s)",(admin[2],sha256(key).hexdigest()))
+    with pytest.raises((RecoveryDenied,LifecycleProofDenied),match="KEY_OWNERSHIP"):
+        if flow=="enroll":
+            with connect() as conn: master_enroll(conn,c,**args)
+        elif flow=="rotate":
+            master_replace(enrolled,c,k)
+        elif flow=="reset":
+            master_reset(c,sigs,p)
+        else:
+            with connect() as conn: master_issue(conn,c,**args)
+    assert {"enroll":master_enrollment_state,"rotate":master_replace_state,
+            "reset":master_reset_state,"issue":master_issued}[flow](c)==before
+
+
+@pytest.mark.parametrize("operation",["ROTATE","RECOVER"])
+def test_m42340_master_admin_concurrent_claim(sample,admin,operation):
+    c,args,key=master_enrollment(sample)
+    req=request(admin,operation,new=key)
+    replace_call(admin,req,"ISSUE")
+    barrier=Barrier(2,timeout=10)
+    def attempt(which):
+        barrier.wait()
+        try:
+            if which=="master":
+                with connect() as conn: master_enroll(conn,c,**args)
+            else:
+                replace_call(admin,req,"EXECUTE")
+            return which
+        except RecoveryDenied as exc:
+            assert str(exc)=="M42330_KEY_OWNERSHIP"
+            return "DENIED"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(attempt,("master","admin")))
+    assert results.count("DENIED")==1
+    owner=c.actor if "master" in results else admin[0]
+    with connect() as conn:
+        assert conn.execute("SELECT actor FROM m42240.authenticator_history WHERE key_digest=%s",
+                            (sha256(c.recovery).hexdigest(),)).fetchall()==[(owner,)]
+    assert master_enrollment_state(c)[2]==int(owner==c.actor)
+    assert completed(admin[0])==(0,int(owner==admin[0]))
+
+
+def test_m42340_master_rotation_invalidates_reset(enrolled):
+    reset_cmd,sigs,password=master_reset_request(enrolled)
+    c,key=master_challenge(enrolled)
+    assert master_replace(enrolled,c,key)=="AUTHENTICATOR_REPLACED_SYNTHETIC_ONLY"
+    assert master_reset_state(reset_cmd)[2] is True
+    with pytest.raises(RecoveryDenied):
+        master_reset(reset_cmd,sigs,password)
+
+
+def test_m42340_master_rotation_rollback_preserves_reset(enrolled):
+    reset_cmd,_,_=master_reset_request(enrolled)
+    c,key=master_challenge(enrolled)
+    before=master_reset_state(reset_cmd)
+    with connect() as conn:
+        with pytest.raises(RuntimeError,match="rollback_m42340"):
+            with conn.transaction():
+                master_replace(enrolled,c,key,conn=conn)
+                raise RuntimeError("rollback_m42340")
+    assert master_reset_state(reset_cmd)==before
+    assert master_replace(enrolled,c,key)=="AUTHENTICATOR_REPLACED_SYNTHETIC_ONLY"
+    assert master_reset_state(reset_cmd)[2] is True
+
+
+@pytest.mark.parametrize("flow",["approval","rotation","reset"])
+def test_m42340_unverified_reviewer(sample,enrolled,flow):
+    if flow=="approval":
+        reviewer=sample[0].reviewer
+    elif flow=="rotation":
+        c,key=master_challenge(enrolled);reviewer=c.reviewer
+    else:
+        c,sigs,p=master_reset_request(enrolled);reviewer=c.reviewer
+    with connect() as conn:
+        conn.execute("UPDATE m42240.identity SET email_verified=false WHERE id=%s",(reviewer,))
+    with pytest.raises((ApprovalDenied,LifecycleProofDenied,RecoveryDenied)):
+        if flow=="approval": master_approve(sample)
+        elif flow=="rotation": master_replace(enrolled,c,key)
+        else: master_reset(c,sigs,p)
