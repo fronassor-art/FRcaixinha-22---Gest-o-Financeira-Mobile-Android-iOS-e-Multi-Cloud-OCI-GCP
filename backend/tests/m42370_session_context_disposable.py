@@ -1449,9 +1449,9 @@ def test_m42420_revocation_atomic_and_idempotent(http_client,admin):
         assert m42420_revocation_count(conn,sid)==1
 
 
-@pytest.mark.parametrize("operation",["UPDATE","DELETE","TRUNCATE"])
+@pytest.mark.parametrize("operation",["UPDATE","DELETE","TRUNCATE","TRUNCATE_ALL","TRUNCATE_CASCADE"])
 def test_m42420_revocation_history_append_only(http_client,admin,operation):
-    from psycopg.errors import InsufficientPrivilege
+    from psycopg.errors import InsufficientPrivilege, FeatureNotSupported
     data=http_challenge(http_client,admin_intent(admin))
     session=http_login(http_client,data)
     sid=session[0]
@@ -1459,12 +1459,20 @@ def test_m42420_revocation_history_append_only(http_client,admin,operation):
                             headers=auth(session)).status_code==200
     query={"UPDATE":"UPDATE m42240.session_revocation_event SET recorded_at=clock_timestamp() WHERE session_id=%s",
            "DELETE":"DELETE FROM m42240.session_revocation_event WHERE session_id=%s",
-           "TRUNCATE":"TRUNCATE m42240.session_revocation_event"}[operation]
+           "TRUNCATE":"TRUNCATE m42240.session_revocation_event",
+           "TRUNCATE_ALL":"TRUNCATE m42240.session_revocation_event,m42240.m42500_revocation_outbox,m42240.m42500_publication_ack",
+           "TRUNCATE_CASCADE":"TRUNCATE m42240.session_revocation_event CASCADE"}[operation]
     with connect() as conn:
-        with pytest.raises(InsufficientPrivilege,match="M42250_AUDIT_APPEND_ONLY"):
+        # PostgreSQL rejects single-table TRUNCATE on the new FK before
+        # firing triggers. Explicit all-table/CASCADE attempts MUST still
+        # reach the existing append-only guard, not merely the FK.
+        error = FeatureNotSupported if operation=="TRUNCATE" else InsufficientPrivilege
+        message = "cannot truncate a table referenced in a foreign key constraint" if operation=="TRUNCATE" else "M42250_AUDIT_APPEND_ONLY"
+        with pytest.raises(error,match=message):
             with conn.transaction():
                 conn.execute(query,(sid,) if "%s" in query else ())
         assert m42420_revocation_count(conn,sid)==1
+        assert conn.execute("SELECT count(*) FROM m42240.m42500_revocation_outbox WHERE session_id=%s",(sid,)).fetchone()==(1,)
     denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
 
 
