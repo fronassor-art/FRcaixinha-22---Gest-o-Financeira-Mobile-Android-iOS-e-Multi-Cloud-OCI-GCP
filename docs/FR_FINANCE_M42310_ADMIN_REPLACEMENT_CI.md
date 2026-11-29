@@ -1,0 +1,8 @@
+# M42310 — Admin primary authenticator replacement (CI only)
+
+Baseline 262a31d62fe48bcaf9bed031f05da94ed4c9de15. Caderno/Contrato V2.3, RoleGrant, PASSWORD_RECOVERY CP26-0263, AT-47, issue #5. Existing M40700 disposable PG18 only; no acceptance promotion.
+- Rotation requires current primary possession; lost-primary recovery requires existing recovery key. Both require password, proof of new primary possession and reviewer signature. Context binds tenant, grant, revision, generation, reviewer, expiry, operation and both keys. Distinct ISSUE/EXECUTE proofs.
+- Shares M42300 durable identity attempt budget with password recovery. Atomic key swap, generation increment, history, all same-identity session revocations, pending authenticator/password challenges consumed and append-only audit. Preserves password, recovery key and all grants. No new privileges.
+- Tests include wrong authority, cross-context, mutable grant/reviewer, old and reused keys, concurrent replacement, rollback, outstanding password reset and shared attempt budget.
+- Limitations: synthetic grant/key/reviewer bootstrap, no actual independent custody or real primary enrollment. Retained recovery key must not be assumed safe if both factors compromised; lost-both recovery and combined Master/Admin policy unresolved. Direct internal fixture executor not an operational security boundary. Global lock ordering across other historical workflows, pre-proof abuse, production adapter, staging and external audit still pending. No production migration, router, network or real service changes.
+- PIX_REAL/PAGAMENTOS_REAIS/ATIVACAO_REAL OFF; PRODUCTION BLOCKED.
