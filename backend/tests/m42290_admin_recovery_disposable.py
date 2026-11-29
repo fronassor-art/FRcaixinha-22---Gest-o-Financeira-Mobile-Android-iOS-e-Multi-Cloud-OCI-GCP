@@ -17,7 +17,7 @@ from m42260_authenticator_lifecycle_disposable import attest as prior_attest
 from m42270_password_recovery_disposable import matches
 from m42240_master_approval_disposable import HASHER,public
 from m42230_invitation_transaction_disposable import db_now
-from m42320_admin_security_shared import locked_context,invalidate_locked
+from m42320_admin_security_shared import locked_context,invalidate_locked,verify_key_ownership_locked
 
 DDL="""
 CREATE TABLE m42240.admin_role_grant(
@@ -113,6 +113,7 @@ def transition(conn,c,phase,signatures,encoded,password):
         if conn.execute("SELECT 1 FROM m42240.authenticator_history WHERE actor=%s AND key_digest=%s",
                         (c.actor,digest)).fetchone():
             raise RecoveryDenied("M42290_RETIRED_KEY")
+        verify_key_ownership_locked(conn,c.actor,c.reviewer,(a[6],state[1]),v[6],c.new_recovery)
         if phase=="ISSUE":
             if conn.execute("SELECT 1 FROM m42240.admin_reset_challenge WHERE id=%s OR (actor=%s AND NOT consumed AND expires>%s)",
                             (c.challenge,c.actor,now)).fetchone():

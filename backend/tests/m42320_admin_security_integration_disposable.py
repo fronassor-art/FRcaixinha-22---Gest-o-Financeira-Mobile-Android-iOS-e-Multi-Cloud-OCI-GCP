@@ -12,7 +12,7 @@ from app.m42290_admin_recovery_candidate import AdminReset
 from app.m42310_admin_replacement_candidate import AdminReplacement
 from app.m42270_password_recovery_candidate import RecoveryDenied
 from m42290_admin_recovery_disposable import admin,command,signatures,snapshot
-from m42300_admin_enrollment_disposable import limited,count
+from m42300_admin_enrollment_disposable import limited,count,unenrolled,enrollment_call,enrollment_state
 from m42310_admin_replacement_disposable import connect as prior_connect,request,sign,submit,state
 from m42240_master_approval_disposable import public
 
@@ -180,3 +180,100 @@ def test_gate(monkeypatch):
     monkeypatch.setenv("CI_M42320_DISPOSABLE","0")
     with pytest.raises(RuntimeError,match="M42320_DISPOSABLE_ONLY"):
         connect()
+
+
+# M42330: ownership across the existing Admin credential lifecycle.
+@pytest.mark.parametrize("flow", ["reset","rotate","recover"])
+@pytest.mark.parametrize("alias", ["new_primary","new_recovery","new_history","reviewer","current"])
+def test_m42330_foreign_key_ownership(admin,flow,alias):
+    req=command(admin) if flow=="reset" else request(admin,"ROTATE" if flow=="rotate" else "RECOVER")
+    c=req[0]; other=admin[2]
+    key=c.new_recovery if flow=="reset" else c.new_key
+    with connect() as conn:
+        if alias=="new_recovery":
+            conn.execute("INSERT INTO m42240.authenticator_state VALUES(%s,0,%s)",(other,key))
+        elif alias=="new_history":
+            conn.execute("INSERT INTO m42240.authenticator_history VALUES(%s,%s)",(other,sha256(key).hexdigest()))
+        else:
+            value={"new_primary":key,"reviewer":public(admin[-1][3]),"current":public(admin[-1][0])}[alias]
+            conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",(value,other))
+    before=state(admin)
+    with pytest.raises(RecoveryDenied,match="M42330_KEY_OWNERSHIP"):
+        (reset_call if flow=="reset" else replace_call)(admin,req,"ISSUE")
+    assert state(admin)==before and challenges(c.actor)==([],[])
+    assert count(c)==1
+
+
+@pytest.mark.parametrize("alias", ["primary","recovery","history","reviewer"])
+def test_m42330_enrollment_alias(admin,unenrolled,alias):
+    c,keys,_,_=unenrolled
+    with connect() as conn:
+        if alias=="history":
+            conn.execute("INSERT INTO m42240.authenticator_history VALUES(%s,%s)",(admin[2],sha256(c.recovery).hexdigest()))
+        elif alias=="recovery":
+            conn.execute("INSERT INTO m42240.authenticator_state VALUES(%s,0,%s)",(admin[2],c.recovery))
+        else:
+            conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",
+                         (c.recovery if alias=="primary" else public(keys[2]),admin[2]))
+    with pytest.raises(RecoveryDenied,match="M42330_KEY_OWNERSHIP"):
+        enrollment_call(unenrolled)
+    assert enrollment_state(c)==(None,False,0)
+
+
+@pytest.mark.parametrize("flow", ["reset","rotate","recover"])
+def test_m42330_recheck_after_issue(admin,flow):
+    req=command(admin) if flow=="reset" else request(admin,"ROTATE" if flow=="rotate" else "RECOVER")
+    call=reset_call if flow=="reset" else replace_call
+    call(admin,req,"ISSUE")
+    c=req[0]; key=c.new_recovery if flow=="reset" else c.new_key
+    with connect() as conn:
+        conn.execute("INSERT INTO m42240.authenticator_history VALUES(%s,%s)",(admin[2],sha256(key).hexdigest()))
+    before=state(admin)
+    with pytest.raises(RecoveryDenied,match="M42330_KEY_OWNERSHIP"):
+        call(admin,req,"EXECUTE")
+    assert state(admin)==before and completed(c.actor)==(0,0)
+
+
+@pytest.mark.parametrize("operation", ["ROTATE","RECOVER"])
+def test_m42330_concurrent_cross_identity_claim(admin,unenrolled,operation):
+    c,keys,_,_=unenrolled
+    req=request(admin,operation,new=keys[1])
+    replace_call(admin,req,"ISSUE")
+    barrier=Barrier(2,timeout=10)
+    def attempt(which):
+        barrier.wait()
+        try:
+            if which=="enroll":
+                enrollment_call(unenrolled)
+            else:
+                replace_call(admin,req,"EXECUTE")
+            return which
+        except RecoveryDenied as exc:
+            assert str(exc)=="M42330_KEY_OWNERSHIP"
+            return "DENIED"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(attempt,("enroll","replace")))
+    assert results.count("DENIED")==1
+    winner=c.actor if "enroll" in results else admin[0]
+    with connect() as conn:
+        assert conn.execute("SELECT actor FROM m42240.authenticator_history WHERE key_digest=%s",
+                            (sha256(c.recovery).hexdigest(),)).fetchall()==[(winner,)]
+    assert completed(admin[0])==(0,1 if winner==admin[0] else 0)
+    assert enrollment_state(c)[2]==int(winner==c.actor)
+
+
+def test_m42330_rollback_releases_claim(admin,unenrolled):
+    c,keys,_,_=unenrolled
+    req=request(admin,new=keys[1])
+    replace_call(admin,req,"ISSUE")
+    before=state(admin)
+    with connect() as conn:
+        with pytest.raises(RuntimeError,match="rollback_claim"):
+            with conn.transaction():
+                replace_call(admin,req,"EXECUTE",conn)
+                raise RuntimeError("rollback_claim")
+    assert state(admin)==before and count(req[0])==2
+    assert enrollment_call(unenrolled)=="ADMIN_RECOVERY_ENROLLED_SYNTHETIC_ONLY"
+    with pytest.raises(RecoveryDenied,match="M42330_KEY_OWNERSHIP"):
+        replace_call(admin,req,"EXECUTE")
+    assert completed(admin[0])==(0,0)

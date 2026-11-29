@@ -17,7 +17,7 @@ from m42260_authenticator_lifecycle_disposable import attest as prior_attest
 from m42270_password_recovery_disposable import matches
 from m42240_master_approval_disposable import HASHER,public
 from m42230_invitation_transaction_disposable import db_now
-from m42320_admin_security_shared import locked_context,charge_locked,invalidate_locked
+from m42320_admin_security_shared import locked_context,charge_locked,invalidate_locked,verify_key_ownership_locked
 
 DDL="""
 CREATE TABLE m42240.admin_replace_event(
@@ -82,6 +82,7 @@ def _transition(conn,c,phase,proofs,password):
         digest=sha256(c.new_key).hexdigest()
         if conn.execute("SELECT 1 FROM m42240.authenticator_history WHERE actor=%s AND key_digest=%s",(c.actor,digest)).fetchone():
             raise RecoveryDenied("M42310_RETIRED_KEY")
+        verify_key_ownership_locked(conn,c.actor,c.reviewer,(a[6],state[1]),v[6],c.new_key)
         values=(c.actor,c.tenant,c.grant,c.reviewer,c.grant_version,c.generation,c.expires,c.operation,c.old_key,c.new_key)
         if phase=="ISSUE":
             if conn.execute("SELECT 1 FROM m42240.admin_replace_challenge WHERE id=%s OR (actor=%s AND NOT consumed AND expires>%s)",(c.challenge,c.actor,now)).fetchone():

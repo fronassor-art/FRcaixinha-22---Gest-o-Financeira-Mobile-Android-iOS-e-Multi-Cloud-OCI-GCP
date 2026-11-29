@@ -23,7 +23,7 @@ from m42270_password_recovery_disposable import matches
 from m42240_master_approval_disposable import HASHER,public
 from m42230_invitation_transaction_disposable import db_now
 
-from m42320_admin_security_shared import LIMIT,WINDOW,charge_locked
+from m42320_admin_security_shared import LIMIT,WINDOW,charge_locked,verify_key_ownership_locked
 DDL="""
 CREATE TABLE m42240.admin_session_binding(
  session_id uuid PRIMARY KEY REFERENCES m42240.session,
@@ -97,6 +97,7 @@ def enroll(conn,c,bearer,password,proofs):
         if not hmac.compare_digest(session[4],sha256(bearer.encode("ascii")).hexdigest()):
             raise RecoveryDenied("M42300_CREDENTIAL")
         verify_proofs(c,message,PURPOSES,(a[6],c.recovery,v[6]),proofs,now)
+        verify_key_ownership_locked(conn,c.actor,c.reviewer,(a[6],),v[6],c.recovery)
         if type(a[5]) is not str or not a[5].startswith("$argon2id$") or not matches(a[5],password):
             raise RecoveryDenied("M42300_CREDENTIAL")
         for table in ("authenticator_state","authenticator_history","admin_enrollment_event"):

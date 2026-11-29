@@ -1,6 +1,7 @@
 """Shared transaction helpers for existing Admin CI candidates, never production.
 Caller must hold the actor identity lock for budget/invalidation.
 """
+from hashlib import sha256
 from app.m42270_password_recovery_candidate import RecoveryDenied
 from m42260_authenticator_lifecycle_disposable import attest
 from m42230_invitation_transaction_disposable import db_now
@@ -49,3 +50,31 @@ def invalidate_locked(conn,actor):
     conn.execute("UPDATE m42240.session SET revoked=true WHERE actor=%s AND NOT revoked",(actor,))
     for table in CHALLENGES:
         conn.execute("UPDATE m42240."+table+" SET consumed=true WHERE actor=%s AND NOT consumed",(actor,))
+
+
+def verify_key_ownership_locked(conn, actor, reviewer, current, reviewer_key, new_key):
+    """CI-only ownership check; all cooperating Admin writers take the same locks.
+
+    No production registry, no guarantee against non-cooperating historical
+    executors. READ COMMITTED is required for visibility after a lock wait.
+    """
+    attest(conn)
+    keys = (*current, reviewer_key, new_key)
+    if (actor == reviewer or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or len(set(keys)) != len(keys)):
+        raise RecoveryDenied("M42330_KEY_SEPARATION")
+    if conn.execute("SHOW transaction_isolation").fetchone() != ("read committed",):
+        raise RecoveryDenied("M42330_ISOLATION")
+    # Stable, ordered, transaction-scoped lock IDs; collisions only serialize.
+    lock_ids = sorted({int.from_bytes(sha256(b"FR_FINANCE_ADMIN_KEY_V1|" + k).digest()[:8],
+                                      "big", signed=True) for k in keys})
+    for lock_id in lock_ids:
+        conn.execute("SELECT pg_advisory_xact_lock(%s::bigint)", (lock_id,))
+    for key, owner in [*((k, actor) for k in current), (reviewer_key, reviewer), (new_key, None)]:
+        owners = conn.execute("""
+            SELECT id FROM m42240.identity WHERE public_key=%s
+            UNION SELECT actor FROM m42240.authenticator_state WHERE recovery_key=%s
+            UNION SELECT actor FROM m42240.authenticator_history WHERE key_digest=%s
+        """, (key, key, sha256(key).hexdigest())).fetchall()
+        if any(owner is None or row[0] != owner for row in owners):
+            raise RecoveryDenied("M42330_KEY_OWNERSHIP")
