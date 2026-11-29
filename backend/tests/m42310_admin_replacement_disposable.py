@@ -17,19 +17,9 @@ from m42260_authenticator_lifecycle_disposable import attest as prior_attest
 from m42270_password_recovery_disposable import matches
 from m42240_master_approval_disposable import HASHER,public
 from m42230_invitation_transaction_disposable import db_now
+from m42320_admin_security_shared import locked_context,charge_locked,invalidate_locked
 
 DDL="""
-CREATE TABLE m42240.admin_replace_challenge(
- id uuid PRIMARY KEY, actor uuid NOT NULL REFERENCES m42240.identity,
- tenant uuid NOT NULL REFERENCES m42240.tenant,
- grant_id uuid NOT NULL REFERENCES m42240.admin_role_grant,
- reviewer uuid NOT NULL REFERENCES m42240.identity,
- grant_version bigint NOT NULL, generation bigint NOT NULL,
- expires bigint NOT NULL, operation text NOT NULL CHECK(operation IN ('ROTATE','RECOVER')),
- old_key bytea NOT NULL CHECK(octet_length(old_key)=32),
- new_key bytea NOT NULL CHECK(octet_length(new_key)=32),
- consumed boolean NOT NULL DEFAULT false
-);
 CREATE TABLE m42240.admin_replace_event(
  challenge uuid NOT NULL REFERENCES m42240.admin_replace_challenge,
  phase text NOT NULL CHECK(phase IN ('ISSUE','EXECUTE')),
@@ -57,23 +47,8 @@ def connect():
 
 def context(conn,c):
     gate()
-    prior_attest(conn)
     message(c,"ISSUE","AUTHORITY")
-    rows=conn.execute("""SELECT id,active,master,reviewer_eligible,email_verified,password_hash,public_key
-      FROM m42240.identity WHERE id IN (%s,%s) ORDER BY id FOR UPDATE""",(c.actor,c.reviewer)).fetchall()
-    by_id={r[0]:r for r in rows}
-    a,v=by_id.get(c.actor),by_id.get(c.reviewer)
-    if not a or not v or not (a[1] and not a[2] and a[4] and v[1] and v[3] and v[4]):
-        raise RecoveryDenied("M42310_IDENTITY")
-    g=conn.execute("""SELECT actor,tenant,role,revision,active_from,active_until,revoked
-       FROM m42240.admin_role_grant WHERE id=%s FOR UPDATE""",(c.grant,)).fetchone()
-    t=conn.execute("SELECT active FROM m42240.tenant WHERE id=%s FOR UPDATE",(c.tenant,)).fetchone()
-    state=conn.execute("SELECT generation,recovery_key FROM m42240.authenticator_state WHERE actor=%s FOR UPDATE",(c.actor,)).fetchone()
-    now=db_now(conn)
-    if (not g or g[:4]!=(c.actor,c.tenant,"TENANT_ADMIN",c.grant_version)
-            or g[6] or not g[4]<=now<g[5] or c.expires>g[5] or t!=(True,)
-            or not state or state[0]!=c.generation or not now<c.expires<=now+120):
-        raise RecoveryDenied("M42310_SCOPE")
+    a,v,state,now=locked_context(conn,c,"M42310")
     key=authority(c,a[6],state[1],v[6])
     return a,v,state,now,key
 
@@ -88,18 +63,7 @@ def reserve(c,phase,proof):
                 Ed25519PublicKey.from_public_bytes(key).verify(proof,message(c,phase,"AUTHORITY"))
             except (InvalidSignature,ValueError):
                 raise RecoveryDenied("M42310_PROOF") from None
-            # Share the exact same committed budget as M42300 password recovery.
-            row=conn.execute("SELECT window_start,attempts,last_seen FROM m42240.admin_recovery_budget WHERE actor=%s FOR UPDATE",(c.actor,)).fetchone()
-            if row is None:
-                conn.execute("INSERT INTO m42240.admin_recovery_budget VALUES(%s,%s,1,%s)",(c.actor,now,now))
-            elif now<row[2]:
-                raise RecoveryDenied("M42310_CLOCK")
-            elif now>=row[0]+WINDOW:
-                conn.execute("UPDATE m42240.admin_recovery_budget SET window_start=%s,attempts=1,last_seen=%s WHERE actor=%s",(now,now,c.actor))
-            elif row[1]>=LIMIT:
-                raise RecoveryDenied("M42310_RATE_LIMIT")
-            else:
-                conn.execute("UPDATE m42240.admin_recovery_budget SET attempts=attempts+1,last_seen=%s WHERE actor=%s",(now,c.actor))
+            charge_locked(conn,c.actor,now,"M42310")
 
 
 def _transition(conn,c,phase,proofs,password):
@@ -132,9 +96,7 @@ def _transition(conn,c,phase,proofs,password):
             conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",(c.new_key,c.actor))
             conn.execute("UPDATE m42240.authenticator_state SET generation=generation+1 WHERE actor=%s",(c.actor,))
             conn.execute("INSERT INTO m42240.authenticator_history VALUES(%s,%s)",(c.actor,digest))
-            conn.execute("UPDATE m42240.session SET revoked=true WHERE actor=%s AND NOT revoked",(c.actor,))
-            for table in ("admin_replace_challenge","admin_reset_challenge","reset_challenge","authenticator_challenge"):
-                conn.execute("UPDATE m42240."+table+" SET consumed=true WHERE actor=%s AND NOT consumed",(c.actor,))
+            invalidate_locked(conn,c.actor)
         conn.execute("INSERT INTO m42240.admin_replace_event(challenge,phase,digest) VALUES(%s,%s,%s)",
                      (c.challenge,phase,sha256(message(c,phase,"AUTHORITY")).hexdigest()))
         if db_now(conn)>=c.expires:

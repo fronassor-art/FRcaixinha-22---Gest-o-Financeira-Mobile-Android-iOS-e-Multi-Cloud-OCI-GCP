@@ -17,6 +17,7 @@ from m42260_authenticator_lifecycle_disposable import attest as prior_attest
 from m42270_password_recovery_disposable import matches
 from m42240_master_approval_disposable import HASHER,public
 from m42230_invitation_transaction_disposable import db_now
+from m42320_admin_security_shared import locked_context,invalidate_locked
 
 DDL="""
 CREATE TABLE m42240.admin_role_grant(
@@ -37,13 +38,24 @@ CREATE TABLE m42240.admin_reset_challenge(
  new_recovery bytea NOT NULL CHECK(octet_length(new_recovery)=32),
  consumed boolean NOT NULL DEFAULT false
 );
+CREATE TABLE m42240.admin_replace_challenge(
+ id uuid PRIMARY KEY, actor uuid NOT NULL REFERENCES m42240.identity,
+ tenant uuid NOT NULL REFERENCES m42240.tenant,
+ grant_id uuid NOT NULL REFERENCES m42240.admin_role_grant,
+ reviewer uuid NOT NULL REFERENCES m42240.identity,
+ grant_version bigint NOT NULL, generation bigint NOT NULL,
+ expires bigint NOT NULL, operation text NOT NULL CHECK(operation IN ('ROTATE','RECOVER')),
+ old_key bytea NOT NULL CHECK(octet_length(old_key)=32),
+ new_key bytea NOT NULL CHECK(octet_length(new_key)=32),
+ consumed boolean NOT NULL DEFAULT false
+);
 CREATE TABLE m42240.admin_reset_audit(
  challenge uuid NOT NULL REFERENCES m42240.admin_reset_challenge,
  phase text NOT NULL CHECK(phase IN ('ISSUE','EXECUTE')),
  digest text NOT NULL, recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  PRIMARY KEY(challenge,phase)
 );
-REVOKE ALL ON m42240.admin_role_grant,m42240.admin_reset_challenge,m42240.admin_reset_audit
+REVOKE ALL ON m42240.admin_role_grant,m42240.admin_reset_challenge,m42240.admin_replace_challenge,m42240.admin_reset_audit
  FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
 CREATE TRIGGER m42290_rows BEFORE UPDATE OR DELETE ON m42240.admin_reset_audit
  FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
@@ -64,28 +76,8 @@ def connect():
 
 def context(conn,c):
     gate()
-    prior_attest(conn)
     message(c,"ISSUE","POSSESSION")
-    rows=conn.execute("""SELECT id,active,master,reviewer_eligible,email_verified,password_hash,public_key
-      FROM m42240.identity WHERE id IN (%s,%s) ORDER BY id FOR UPDATE""",
-      (c.actor,c.reviewer)).fetchall()
-    by_id={r[0]:r for r in rows}
-    a,v=by_id.get(c.actor),by_id.get(c.reviewer)
-    # A globally scoped password cannot be reset through a lower-assurance
-    # Admin flow when the identity also has Master access.
-    if not a or not v or not (a[1] and not a[2] and a[4] and v[1] and v[3] and v[4]):
-        raise RecoveryDenied("M42290_IDENTITY")
-    grant=conn.execute("""SELECT actor,tenant,role,revision,active_from,active_until,revoked
-      FROM m42240.admin_role_grant WHERE id=%s FOR UPDATE""",(c.grant,)).fetchone()
-    tenant=conn.execute("SELECT active FROM m42240.tenant WHERE id=%s FOR UPDATE",(c.tenant,)).fetchone()
-    state=conn.execute("SELECT generation,recovery_key FROM m42240.authenticator_state WHERE actor=%s FOR UPDATE",
-                       (c.actor,)).fetchone()
-    now=db_now(conn)
-    if (not grant or grant[:4]!=(c.actor,c.tenant,"TENANT_ADMIN",c.grant_version)
-            or grant[6] or not grant[4]<=now<grant[5] or c.expires>grant[5]
-            or tenant!=(True,) or not state or state[0]!=c.generation):
-        raise RecoveryDenied("M42290_SCOPE")
-    return a,v,state,now
+    return locked_context(conn,c,"M42290")
 
 
 def check_password(a,encoded,password,c):
@@ -137,11 +129,7 @@ def transition(conn,c,phase,signatures,encoded,password):
             conn.execute("UPDATE m42240.identity SET password_hash=%s WHERE id=%s",(encoded,c.actor))
             conn.execute("UPDATE m42240.authenticator_state SET generation=generation+1,recovery_key=%s WHERE actor=%s",(c.new_recovery,c.actor))
             conn.execute("INSERT INTO m42240.authenticator_history VALUES(%s,%s)",(c.actor,digest))
-            # Global identity: revoke all its sessions, not only the requesting tenant.
-            conn.execute("UPDATE m42240.session SET revoked=true WHERE actor=%s AND NOT revoked",(c.actor,))
-            conn.execute("UPDATE m42240.admin_reset_challenge SET consumed=true WHERE actor=%s AND NOT consumed",(c.actor,))
-            conn.execute("UPDATE m42240.reset_challenge SET consumed=true WHERE actor=%s AND NOT consumed",(c.actor,))
-            conn.execute("UPDATE m42240.authenticator_challenge SET consumed=true WHERE actor=%s AND NOT consumed",(c.actor,))
+            invalidate_locked(conn,c.actor)
         audit(conn,c,phase)
         if db_now(conn)>=c.expires:
             raise RecoveryDenied("M42290_EXPIRED")

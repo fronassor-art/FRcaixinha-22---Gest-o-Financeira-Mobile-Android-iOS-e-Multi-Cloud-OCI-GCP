@@ -23,7 +23,7 @@ from m42270_password_recovery_disposable import matches
 from m42240_master_approval_disposable import HASHER,public
 from m42230_invitation_transaction_disposable import db_now
 
-LIMIT,WINDOW=4,60  # laboratory only
+from m42320_admin_security_shared import LIMIT,WINDOW,charge_locked
 DDL="""
 CREATE TABLE m42240.admin_session_binding(
  session_id uuid PRIMARY KEY REFERENCES m42240.session,
@@ -129,17 +129,7 @@ def reserve(c,phase,proof):
                 Ed25519PublicKey.from_public_bytes(a[6]).verify(proof,reset_message(c,phase,"POSSESSION"))
             except (InvalidSignature,ValueError):
                 raise RecoveryDenied("M42300_PROOF") from None
-            row=conn.execute("SELECT window_start,attempts,last_seen FROM m42240.admin_recovery_budget WHERE actor=%s FOR UPDATE",(c.actor,)).fetchone()
-            if row is None:
-                conn.execute("INSERT INTO m42240.admin_recovery_budget VALUES(%s,%s,1,%s)",(c.actor,now,now))
-            elif now<row[2]:
-                raise RecoveryDenied("M42300_CLOCK")
-            elif now>=row[0]+WINDOW:
-                conn.execute("UPDATE m42240.admin_recovery_budget SET window_start=%s,attempts=1,last_seen=%s WHERE actor=%s",(now,now,c.actor))
-            elif row[1]>=LIMIT:
-                raise RecoveryDenied("M42300_RATE_LIMIT")
-            else:
-                conn.execute("UPDATE m42240.admin_recovery_budget SET attempts=attempts+1,last_seen=%s WHERE actor=%s",(now,c.actor))
+            charge_locked(conn,c.actor,now,"M42300")
 
 
 def limited(c,phase,proofs,encoded,password,conn=None):
