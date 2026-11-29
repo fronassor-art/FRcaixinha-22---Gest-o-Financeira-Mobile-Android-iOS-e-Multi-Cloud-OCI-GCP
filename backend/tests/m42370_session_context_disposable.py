@@ -202,7 +202,7 @@ def connect():
     return prior_connect()
 
 
-def context(conn,c):
+def context(conn,c,*,include_keys=False):
     gate()
     attest(conn)
     canonical(c)
@@ -248,7 +248,7 @@ def context(conn,c):
     # Bind credential material as well as generation to detect stale/corrupt rows.
     fingerprint=sha256(fingerprint.encode("ascii")+b"|"+a[4]+g[1]+sha256(a[3].encode("utf-8")).digest()
                        +b"|M42410|"+context_epochs(conn,keys).encode("ascii")).hexdigest()
-    return a,fingerprint,now
+    return (a,fingerprint,now,tuple(keys)) if include_keys else (a,fingerprint,now)
 
 
 def possession(c,a,signature):
@@ -475,36 +475,40 @@ CREATE TRIGGER m42390_request_truncate BEFORE TRUNCATE ON m42240.session_request
 """
 
 
-def http_session_action(c,sid,bearer,nonce,action,signature):
+def http_session_action_locked(conn,c,sid,bearer,nonce,action,signature):
     from app.m42390_http_session_candidate import gate as http_gate,session_proof
     http_gate()
     proof=session_proof(c,sid,bearer,nonce,action)
+    verify_session(conn,c,sid,bearer)
+    a,scope,now=context(conn,c)
+    # Reject historical direct issuance even if its bearer is valid.
+    origin=conn.execute("""SELECT 1 FROM m42240.login_challenge q
+        JOIN m42240.login_challenge_session h ON h.nonce=q.nonce
+        WHERE q.nonce=%s AND q.actor=%s AND q.intent_digest=%s AND q.context_hash=%s AND h.session_id=%s""",
+        (c.nonce,c.actor,sha256(canonical(c)).hexdigest(),scope,sid)).fetchone()
+    if not origin or type(signature) is not bytes or len(signature)!=64:
+        raise RecoveryDenied("M42390_PROOF")
+    try:
+        Ed25519PublicKey.from_public_bytes(a[4]).verify(signature,proof)
+    except (InvalidSignature,ValueError):
+        raise RecoveryDenied("M42390_PROOF") from None
+    if conn.execute("""INSERT INTO m42240.session_request_claim VALUES(%s,%s,%s,%s)
+        ON CONFLICT DO NOTHING RETURNING nonce""",(sid,nonce,action,now)).fetchone()!=(nonce,):
+        raise RecoveryDenied("M42390_REPLAY")
+    if action=="LOGOUT":
+        conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(sid,))
+        result="SESSION_REVOKED"
+    else:
+        result="PRELIMINARY_STATUS_ONLY" if c.role=="PRELIMINARY" else "ROLE_CONTEXT_SYNTHETIC_ONLY"
+    if db_now(conn)>=c.expires:
+        raise RecoveryDenied("M42390_EXPIRED")
+    return result
+
+
+def http_session_action(c,sid,bearer,nonce,action,signature):
     with connect() as conn:
         with conn.transaction():
-            verify_session(conn,c,sid,bearer)
-            a,scope,now=context(conn,c)
-            # Reject historical direct issuance even if its bearer is valid.
-            origin=conn.execute("""SELECT 1 FROM m42240.login_challenge q
-                JOIN m42240.login_challenge_session h ON h.nonce=q.nonce
-                WHERE q.nonce=%s AND q.actor=%s AND q.intent_digest=%s AND q.context_hash=%s AND h.session_id=%s""",
-                (c.nonce,c.actor,sha256(canonical(c)).hexdigest(),scope,sid)).fetchone()
-            if not origin or type(signature) is not bytes or len(signature)!=64:
-                raise RecoveryDenied("M42390_PROOF")
-            try:
-                Ed25519PublicKey.from_public_bytes(a[4]).verify(signature,proof)
-            except (InvalidSignature,ValueError):
-                raise RecoveryDenied("M42390_PROOF") from None
-            if conn.execute("""INSERT INTO m42240.session_request_claim VALUES(%s,%s,%s,%s)
-                ON CONFLICT DO NOTHING RETURNING nonce""",(sid,nonce,action,now)).fetchone()!=(nonce,):
-                raise RecoveryDenied("M42390_REPLAY")
-            if action=="LOGOUT":
-                conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(sid,))
-                result="SESSION_REVOKED"
-            else:
-                result="PRELIMINARY_STATUS_ONLY" if c.role=="PRELIMINARY" else "ROLE_CONTEXT_SYNTHETIC_ONLY"
-            if db_now(conn)>=c.expires:
-                raise RecoveryDenied("M42390_EXPIRED")
-    return result
+            return http_session_action_locked(conn,c,sid,bearer,nonce,action,signature)
 
 
 @pytest.fixture(scope="module",autouse=True)
@@ -1485,7 +1489,7 @@ def test_m42420_existing_login_acl(index):
     login,password,role=ROLES[index]
     tables=("context_epoch","context_epoch_event","session_revocation_event",
             "scoped_session_binding","login_challenge_session","session_request_claim",
-            "login_challenge","login_challenge_claim","scoped_session_budget")
+            "login_challenge","login_challenge_claim","scoped_session_budget","m42490_receipt")
     functions=("guard_epoch_head","record_epoch_event","record_session_revocation",
                "bump_context_epoch","guard_session_monotonic")
     # Resolve OIDs in the already attested disposable owner connection.
@@ -1649,3 +1653,276 @@ def test_m42440_actual_revocation_witness_and_rollback(http_client,admin):
         verifier.accept(challenge,empty,old,witness_key.sign(witness_message(challenge,old)))
     assert verifier.latest()==latest
     denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+
+
+# M42490: same disposable database, same existing locks and synthetic authority.
+# No operational DDL. The receipt is committed with the M42390 claim/action.
+DDL += """
+CREATE TABLE m42240.m42490_receipt(
+ session_id uuid NOT NULL, nonce uuid NOT NULL,
+ proof_digest bytea NOT NULL CHECK(octet_length(proof_digest)=32),
+ pin_digest bytea NOT NULL CHECK(octet_length(pin_digest)=32),
+ result text NOT NULL CHECK(result IN ('SESSION_REVOKED','PRELIMINARY_STATUS_ONLY','ROLE_CONTEXT_SYNTHETIC_ONLY')),
+ PRIMARY KEY(session_id,nonce),
+ FOREIGN KEY(session_id,nonce) REFERENCES m42240.session_request_claim(session_id,nonce)
+);
+REVOKE ALL ON m42240.m42490_receipt FROM PUBLIC,m40680_auth,m40650_app,
+ m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42490_receipt_rows BEFORE UPDATE OR DELETE ON m42240.m42490_receipt
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42490_receipt_truncate BEFORE TRUNCATE ON m42240.m42490_receipt
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+"""
+
+
+def m42490_action(evidence,c,sid,bearer,nonce,action,signature,*,before_commit=None,after_commit=None):
+    from app.m42430_security_evidence_candidate import EvidenceDenied
+    from app.m42490_locked_evidence_candidate import receipt_digest,pin_digest
+    from app.m42390_http_session_candidate import gate as http_gate
+    http_gate()
+    try:
+        proof=receipt_digest(evidence.pin,c,sid,bearer,nonce,action,signature)
+        with connect() as conn:
+            with conn.transaction():
+                # Existing identity/tenant/grant/document/session locks survive
+                # until this transaction commits, including HTTP proof/claim.
+                verify_session(conn,c,sid,bearer)
+                _,_,_,keys=context(conn,c,include_keys=True)
+                export=lambda scope: m42430_export(conn,scope)
+                evidence.verify(keys,sid,export)
+                result=http_session_action_locked(conn,c,sid,bearer,nonce,action,signature)
+                evidence.verify(keys,sid,export,logout_post=action=="LOGOUT")
+                conn.execute("INSERT INTO m42240.m42490_receipt VALUES(%s,%s,%s,%s,%s)",
+                             (sid,nonce,proof,pin_digest(evidence.pin),result))
+                if before_commit is not None:
+                    before_commit()
+                if db_now(conn)>=c.expires:
+                    raise RecoveryDenied("M42490_EXPIRED")
+        if after_commit is not None:
+            after_commit()
+        return result
+    except EvidenceDenied:
+        raise RecoveryDenied("M42490_TRUST_DENIED") from None
+
+
+def m42490_reconcile(evidence,c,sid,bearer,nonce,action,signature):
+    """Internal evidence lookup only. Never replays the action or returns a bearer."""
+    from app.m42490_locked_evidence_candidate import receipt_digest,pin_digest
+    from app.m42390_http_session_candidate import gate as http_gate
+    http_gate()
+    proof=receipt_digest(evidence.pin,c,sid,bearer,nonce,action,signature)
+    with connect() as conn:
+        row=conn.execute("""SELECT r.proof_digest,r.pin_digest,r.result,q.action
+            FROM m42240.m42490_receipt r JOIN m42240.session_request_claim q
+            USING(session_id,nonce) WHERE r.session_id=%s AND r.nonce=%s""",(sid,nonce)).fetchone()
+    if row is None:
+        # Absence is not a proof that an uncertain transaction aborted.
+        return "UNKNOWN"
+    if row[:2]!=(proof,pin_digest(evidence.pin)) or row[3]!=action:
+        raise RecoveryDenied("M42490_RECEIPT_MISMATCH")
+    return "COMMITTED_EVIDENCE_ONLY"
+
+
+def m42490_fixture(data,session):
+    from app.m42430_security_evidence_candidate import Scope,_scope
+    from app.m42450_trust_state_candidate import TrustState,state_digest
+    from app.m42460_trust_journal_candidate import Journal,JournaledTrustStore
+    from app.m42490_locked_evidence_candidate import Binding,LockedPin,LockedEvidence
+    from test_m42460_trust_journal_candidate import MemoryBackend,MemoryWitness,pub
+    c,_,_=data
+    sid,bearer=session
+    deployment=uuid4()
+    stores,authorities={},{}
+    with connect() as conn:
+        with conn.transaction():
+            verify_session(conn,c,sid,bearer)
+            _,_,_,keys=context(conn,c,include_keys=True)
+            scopes=tuple(sorted(tuple(Scope(deployment,k,o) for k,o in keys)
+                                +(Scope(deployment,"session_revocation",sid),),key=_scope))
+            for scope in scopes:
+                a,w,floor=(Ed25519PrivateKey.generate() for _ in range(3))
+                rows=m42430_export(conn,scope)
+                state=TrustState(scope,0,pub(a),pub(w),m42430_sign(a,scope,rows),(pub(a),pub(w)))
+                raw=MemoryBackend(scope,Journal(state_digest(state),state))
+                witness=MemoryWitness(raw,floor)
+                store=JournaledTrustStore(scope,state_digest(state),raw,witness,pub(floor))
+                stores[scope]=store
+                authorities[scope.kind]=(scope,a,w,floor,raw,witness,store)
+    # Test-only provisioning of an independent pin. No automatic production
+    # signing of SQL state, no re-pinning of an existing session.
+    pin=LockedPin(deployment,sid,tuple(Binding(scope,store._digest(store.inspect(scope)))
+                                      for scope,store in stores.items()))
+    return LockedEvidence(stores,pin),authorities
+
+
+def m42490_params(data,session,action="CONTEXT_READ",nonce=None):
+    from app.m42390_http_session_candidate import session_proof
+    c,key,_=data
+    sid,bearer=session
+    nonce=nonce or uuid4()
+    return c,sid,bearer,nonce,action,key.sign(session_proof(c,sid,bearer,nonce,action))
+
+
+def m42490_counts(sid,nonce):
+    with connect() as conn:
+        return tuple(conn.execute("SELECT count(*) FROM m42240."+table+
+              " WHERE session_id=%s AND nonce=%s",(sid,nonce)).fetchone()[0]
+              for table in ("session_request_claim","m42490_receipt"))
+
+
+@pytest.mark.parametrize("role",["TENANT_ADMIN","TENANT_MEMBER"])
+def test_m42490_http_and_receipt_atomic(http_client,admin,role):
+    from fastapi.testclient import TestClient
+    from app.m42390_http_session_candidate import create_ci_app
+    data=http_challenge(http_client,admin_intent(admin,role))
+    session=http_login(http_client,data)
+    evidence,_=m42490_fixture(data,session)
+    params=m42490_params(data,session)
+    app=create_ci_app(issue=request_challenge,redeem=redeem_challenge,
+                      session_action=lambda *args:m42490_action(evidence,*args))
+    with TestClient(app,base_url="https://testserver") as client:
+        body=http_action_body(data,session,nonce=params[3])
+        assert client.post("/ci/m42390/context",json=body,headers=auth(session)).status_code==200
+        denied(client.post("/ci/m42390/context",json=body,headers=auth(session)))
+        assert m42490_counts(session[0],params[3])==(1,1)
+        assert m42490_reconcile(evidence,*params)=="COMMITTED_EVIDENCE_ONLY"
+        logout=m42490_params(data,session,"LOGOUT")
+        assert client.post("/ci/m42390/logout",json=http_action_body(data,session,"LOGOUT",logout[3]),
+                           headers=auth(session)).status_code==200
+        assert m42490_reconcile(evidence,*logout)=="COMMITTED_EVIDENCE_ONLY"
+        denied(client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+
+
+def test_m42490_preliminary_and_master(http_client,preliminary,enrolled):
+    old,key,_,_,password=enrolled[0]
+    with connect() as conn: now=db_now(conn)
+    for initial in (preliminary,(SessionIntent(old.master,uuid4(),"MASTER",None,None,None,0,0,now+90),key,password)):
+        data=http_challenge(http_client,initial)
+        session=http_login(http_client,data)
+        evidence,_=m42490_fixture(data,session)
+        params=m42490_params(data,session)
+        result=m42490_action(evidence,*params)
+        assert result==("PRELIMINARY_STATUS_ONLY" if data[0].role=="PRELIMINARY" else "ROLE_CONTEXT_SYNTHETIC_ONLY")
+        assert m42490_reconcile(evidence,*params)=="COMMITTED_EVIDENCE_ONLY"
+
+
+@pytest.mark.parametrize("mode",["down","replay","bad","quarantine","pending","new_head"])
+def test_m42490_independent_evidence_denial(http_client,admin,mode):
+    from app.m42460_trust_journal_candidate import Intent
+    from app.m42450_trust_state_candidate import state_digest
+    from app.m42470_incident_recovery_candidate import RecoveryPolicy,IncidentController,quarantine_message
+    from test_m42460_trust_journal_candidate import pub
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    evidence,authorities=m42490_fixture(data,session)
+    scope,a,w,floor,raw,witness,store=authorities["tenant"]
+    record=store.inspect(scope)
+    if mode in ("down","replay","bad"):
+        witness.mode=mode
+    elif mode=="quarantine":
+        keys=tuple(Ed25519PrivateKey.generate() for _ in range(3))
+        policy=RecoveryPolicy(*(pub(k) for k in keys))
+        incident,e=sha256(b"incident").digest(),sha256(b"evidence").digest()
+        msg=quarantine_message(record,policy,pub(floor),incident,e)
+        IncidentController(store,policy).quarantine(scope,store._digest(record),incident,e,
+                                                   tuple(k.sign(msg) for k in keys))
+    else:
+        new=replace(record.state,revision=record.state.revision+1)
+        if mode=="pending":
+            raw.record=raw.latest=replace(record,pending=Intent(sha256(b"intent").digest(),
+                                      state_digest(record.state),new))
+        else:
+            assert store.compare_and_swap(scope,state_digest(record.state),new)
+    params=m42490_params(data,session)
+    with pytest.raises(RecoveryDenied):
+        m42490_action(evidence,*params)
+    assert m42490_counts(session[0],params[3])==(0,0)
+
+
+def test_m42490_history_mismatch_even_with_valid_witness(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    evidence,authorities=m42490_fixture(data,session)
+    scope,a,w,floor,raw,witness,store=authorities["tenant"]
+    # Independently signed but false event timestamp: valid signature, wrong SQL history.
+    from app.m42430_security_evidence_candidate import Event
+    from app.m42450_trust_state_candidate import TrustState,state_digest
+    from app.m42460_trust_journal_candidate import Journal
+    from app.m42490_locked_evidence_candidate import Binding,LockedEvidence
+    record=store.inspect(scope)
+    forged=replace(record.state,head=m42430_sign(a,scope,(Event(1,0),)))
+    # Construct a test-only independent registry with a mismatched anchor.
+    from app.m42460_trust_journal_candidate import JournaledTrustStore
+    from test_m42460_trust_journal_candidate import MemoryBackend,MemoryWitness,pub
+    raw=MemoryBackend(scope,Journal(state_digest(forged),forged))
+    fake=JournaledTrustStore(scope,state_digest(forged),raw,MemoryWitness(raw,floor),pub(floor))
+    stores=dict(evidence._stores);stores[scope]=fake
+    pin=replace(evidence.pin,bindings=tuple(Binding(b.scope,fake._digest(fake.inspect(scope)))
+         if b.scope==scope else b for b in evidence.pin.bindings))
+    params=m42490_params(data,session)
+    with pytest.raises(RecoveryDenied,match="TRUST_DENIED"):
+        m42490_action(LockedEvidence(stores,pin),*params)
+    assert m42490_counts(session[0],params[3])==(0,0)
+
+
+@pytest.mark.parametrize("stage",["before","after"])
+def test_m42490_uncertain_commit_reconcile(http_client,admin,stage):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    evidence,_=m42490_fixture(data,session)
+    params=m42490_params(data,session,"LOGOUT")
+    def broken():
+        raise OSError("synthetic response loss")
+    with pytest.raises(OSError):
+        m42490_action(evidence,*params,**{stage+"_commit":broken})
+    assert m42490_counts(session[0],params[3])==((0,0) if stage=="before" else (1,1))
+    assert m42490_reconcile(evidence,*params)==("UNKNOWN" if stage=="before" else "COMMITTED_EVIDENCE_ONLY")
+    with connect() as conn:
+        assert m42420_revocation_count(conn,session[0])==(0 if stage=="before" else 1)
+    if stage=="after":
+        with pytest.raises(RecoveryDenied):
+            m42490_action(evidence,*params)
+        wrong=tuple(params[:-1])+(bytes(64),)
+        with pytest.raises(RecoveryDenied,match="RECEIPT_MISMATCH"):
+            m42490_reconcile(evidence,*wrong)
+
+
+def test_m42490_database_lock_blocks_competing_writer(http_client,admin):
+    import psycopg
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    evidence,_=m42490_fixture(data,session)
+    params=m42490_params(data,session)
+    def writer():
+        with connect() as conn:
+            with conn.transaction():
+                conn.execute("SET LOCAL lock_timeout='200ms'")
+                conn.execute("UPDATE m42240.tenant SET active=false WHERE id=%s",(data[0].tenant,))
+    def inside():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                pool.submit(writer).result(timeout=5)
+    assert m42490_action(evidence,*params,before_commit=inside)=="ROLE_CONTEXT_SYNTHETIC_ONLY"
+    assert m42490_counts(session[0],params[3])==(1,1)
+    writer()
+    with connect() as conn:
+        conn.execute("UPDATE m42240.tenant SET active=true WHERE id=%s",(data[0].tenant,))
+    with pytest.raises(RecoveryDenied):
+        m42490_action(evidence,*m42490_params(data,session))
+
+
+def test_m42490_concurrent_nonce_exactly_one_commit(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    evidence,_=m42490_fixture(data,session)
+    params=m42490_params(data,session)
+    barrier=Barrier(4,timeout=10)
+    def work(_):
+        barrier.wait()
+        try:
+            return m42490_action(evidence,*params)
+        except RecoveryDenied:
+            return None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(work,range(4))).count("ROLE_CONTEXT_SYNTHETIC_ONLY")==1
+    assert m42490_counts(session[0],params[3])==(1,1)
