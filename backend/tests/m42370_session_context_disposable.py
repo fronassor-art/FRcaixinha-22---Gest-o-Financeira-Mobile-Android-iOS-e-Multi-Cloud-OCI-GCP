@@ -1009,3 +1009,25 @@ def test_m42390_request_rollback(http_client,admin):
                 raise RuntimeError("synthetic_rollback")
     assert len(signature)==64
     assert http_client.post("/ci/m42390/logout",json=body,headers=auth(session)).json()["status"]=="SESSION_REVOKED"
+
+
+def test_m42400_bounded_http_pg_lifecycle(admin):
+    from fastapi.testclient import TestClient
+    from app.m42400_http_admission_candidate import create_bounded_ci_app, LIMITS
+    app=create_bounded_ci_app(issue=request_challenge,redeem=redeem_challenge,
+                              session_action=http_session_action)
+    with TestClient(app,base_url="https://testserver") as client:
+        data=http_challenge(client,admin_intent(admin))
+        session=http_login(client,data)
+        for _ in range(LIMITS["login"][0]-1):
+            denied(client.post("/ci/m42390/login",json={}),400)
+        r=client.post("/ci/m42390/login",json=http_login_body(data))
+        assert r.status_code==429 and r.json()=={"error":"busy"}
+        assert r.headers["cache-control"]=="no-store"
+        assert budget(admin[0])==0 and claims(data[0])==1
+        assert client.post("/ci/m42390/context",json=http_action_body(data,session),
+                           headers=auth(session)).status_code==200
+        assert client.post("/ci/m42390/logout",json=http_action_body(data,session,"LOGOUT"),
+                           headers=auth(session)).json()["status"]=="SESSION_REVOKED"
+        denied(client.post("/ci/m42390/context",json=http_action_body(data,session),
+                           headers=auth(session)))
