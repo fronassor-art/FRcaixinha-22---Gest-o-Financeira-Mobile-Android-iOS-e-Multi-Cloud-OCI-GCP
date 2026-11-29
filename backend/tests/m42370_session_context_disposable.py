@@ -1013,21 +1013,40 @@ def test_m42390_request_rollback(http_client,admin):
 
 def test_m42400_bounded_http_pg_lifecycle(admin):
     from fastapi.testclient import TestClient
-    from app.m42400_http_admission_candidate import create_bounded_ci_app, LIMITS
+    from app.m42400_http_admission_candidate import create_bounded_ci_app, LIMITS, WINDOW_NS
     app=create_bounded_ci_app(issue=request_challenge,redeem=redeem_challenge,
                               session_action=http_session_action)
+    # Freeze only the admission clock; database expiry and identity budgets remain real.
+    tick=[0]
+    app.admission.clock=lambda:tick[0]
     with TestClient(app,base_url="https://testserver") as client:
         data=http_challenge(client,admin_intent(admin))
+        fresh=http_challenge(client,admin_intent(admin))
+        assert budget(admin[0])==0 and claims(fresh[0])==0 and count(admin[0])==0
         session=http_login(client,data)
+        # M42380 charges successful password verification too.
+        assert budget(admin[0])==1 and claims(data[0])==1 and count(admin[0])==1
         for _ in range(LIMITS["login"][0]-1):
             denied(client.post("/ci/m42390/login",json={}),400)
-        r=client.post("/ci/m42390/login",json=http_login_body(data))
+        r=client.post("/ci/m42390/login",json=http_login_body(fresh))
         assert r.status_code==429 and r.json()=={"error":"busy"}
         assert r.headers["cache-control"]=="no-store"
-        assert budget(admin[0])==0 and claims(data[0])==1
+        assert budget(admin[0])==1 and claims(data[0])==1
+        assert claims(fresh[0])==0 and count(admin[0])==1
         assert client.post("/ci/m42390/context",json=http_action_body(data,session),
                            headers=auth(session)).status_code==200
         assert client.post("/ci/m42390/logout",json=http_action_body(data,session,"LOGOUT"),
                            headers=auth(session)).json()["status"]=="SESSION_REVOKED"
         denied(client.post("/ci/m42390/context",json=http_action_body(data,session),
                            headers=auth(session)))
+        # A previously throttled, still valid challenge can be redeemed exactly once.
+        tick[0]=WINDOW_NS
+        second=http_login(client,fresh)
+        assert second[0]!=session[0] and second[1]!=session[1]
+        assert budget(admin[0])==2 and claims(fresh[0])==1 and count(admin[0])==2
+        denied(client.post("/ci/m42390/login",json=http_login_body(fresh)))
+        assert budget(admin[0])==2 and count(admin[0])==2
+        denied(client.post("/ci/m42390/context",json=http_action_body(data,session),
+                           headers=auth(session)))
+        assert client.post("/ci/m42390/context",json=http_action_body(fresh,second),
+                           headers=auth(second)).status_code==200
