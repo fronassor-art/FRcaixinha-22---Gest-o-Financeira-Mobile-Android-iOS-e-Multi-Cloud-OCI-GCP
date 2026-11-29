@@ -1041,7 +1041,7 @@
       "do_not_apply_source_to_termux": false,
       "inspect_object": "public.platform_license_plans (RLS admin licensed read)",
       "local_evidence": null,
-      "source_blob_sha": "65c9a1d1a3ddb8a6142d8500d1fd5904245e8399"
+      "source_blob_sha": "fa5dc35efd34d2650a1f03da7bd3042c418d3132"
     },
     {
       "id": "local_migrations:046",
@@ -1051,7 +1051,7 @@
       "do_not_apply_source_to_termux": false,
       "inspect_object": "public.memberships and public.quotas: DML revoked; write lock triggers",
       "local_evidence": null,
-      "source_blob_sha": "6dab10eec22118bbe18b5c30d4612a185eedfb61"
+      "source_blob_sha": "313930e98e3ba47d8b955f5da4a318af54f2b934"
     },
     {
       "id": "local_migrations:047",

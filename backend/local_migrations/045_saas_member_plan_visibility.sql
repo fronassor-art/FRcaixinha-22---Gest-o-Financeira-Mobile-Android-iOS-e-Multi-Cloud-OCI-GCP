@@ -3,13 +3,17 @@
 -- No grants on payments, tokens, users, member/quotas writes, or Pix.
 BEGIN;
 DO $guard$ BEGIN
- IF NOT (
+ IF (
   (current_database()='frcaixinha_ci' AND session_user='postgres'
     AND current_setting('frcaixinha.saas_admission_ci',true)='1')
   OR
   (current_database()='frcaixinha_aistudio_dev' AND session_user='frc_ai_owner'
+    AND inet_server_addr()=inet '127.0.0.1'
+    AND inet_server_port()=5433
+    AND current_setting('data_directory')='/data/data/com.termux/files/usr/var/lib/frcaixinha_aistudio_pg18'
+    AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999
     AND current_setting('frcaixinha.local_migration_045_approved',true)='1')
- ) THEN RAISE EXCEPTION 'M33400_LOCAL_MIGRATION_NOT_AUTHORIZED'; END IF;
+ ) IS NOT TRUE THEN RAISE EXCEPTION 'M33400_LOCAL_MIGRATION_NOT_AUTHORIZED'; END IF;
 END $guard$;
 
 -- Entitlement policies (017) already bind the session to the tenant.

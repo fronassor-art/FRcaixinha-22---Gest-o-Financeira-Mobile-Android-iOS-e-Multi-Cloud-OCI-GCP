@@ -19,6 +19,9 @@ PREVIEW=(ROOT/"backend/app/saas_member_admission_readiness.py").read_text()
  "SECURITY INVOKER","session_user",
  "FORCE ROW LEVEL SECURITY","M34100_UNSAFE_DIRECT_WRITE_PRIVILEGES",
  "M34200_RLS_NOT_FORCED",
+ "has_any_column_privilege", "IS NOT TRUE THEN",
+ "BEFORE TRUNCATE ON public.memberships", "BEFORE TRUNCATE ON public.quotas",
+ "FOR EACH STATEMENT", "inet_server_port()=5433",
 ])
 def test_migration_guards(token):
     assert token in SQL
