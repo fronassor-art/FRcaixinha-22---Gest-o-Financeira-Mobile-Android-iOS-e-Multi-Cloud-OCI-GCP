@@ -5,7 +5,10 @@ from uuid import uuid4
 import psycopg
 from app.account_lifecycle import LifecycleDenied, simulate_invitation_delivery_ci, revoke_invitation_ci
 from app.invite_registration_ci import prepare_invite_email_verification_ci, register_new_invited_identity_ci
-from app.cycle_identity_registration_ci import stage_cycle_identity_invite_ci, register_cycle_identity_ci
+from app.cycle_identity_registration_ci import (
+    stage_cycle_identity_invite_ci, register_cycle_identity_ci,
+    register_and_admit_cycle_identity_ci,
+)
 
 def connection():
     return psycopg.connect(host="127.0.0.1",port=5432,dbname="frcaixinha_ci",
@@ -54,6 +57,13 @@ def exercise(tenant,cycle,other_cycle,admin_token,member_token,doc,digest):
         for change in ({"accepted":False},{"accepted":1},{"cycle":other_cycle},{"policy_hash":"f"*64},
                        {"document_hash":"f"*64},{"document_id":uuid4()},{"quotas":3},{"invitation_token":raw},{"invitation_token":raw2},{"verification_token":old_proof},{"verification_token":expired_proof}):
             reject(register_cycle_identity_ci,conn,**{**args,**change})
+        # Full quotas: atomic registration must leave identity, proof and obligations unchanged.
+        before=conn.execute("SELECT count(*) FROM public.audit_events WHERE tenant_id=%s AND action='CI_ATOMIC_MEMBER_ADMITTED'",(tenant,)).fetchone()[0]
+        reject(register_and_admit_cycle_identity_ci,conn,tenant=tenant,admin_token=admin_token,**args)
+        assert conn.execute("SELECT count(*) FROM public.users WHERE email=%s",(email,)).fetchone()[0]==0
+        assert conn.execute("SELECT accepted_at IS NULL FROM public.invitations WHERE id=%s",(final,)).fetchone()[0]
+        assert conn.execute("SELECT consumed_at IS NULL FROM public.invite_email_verification WHERE invitation_id=%s",(final,)).fetchone()[0]
+        assert conn.execute("SELECT count(*) FROM public.audit_events WHERE tenant_id=%s AND action='CI_ATOMIC_MEMBER_ADMITTED'",(tenant,)).fetchone()[0]==before
         # Legacy registration alone must roll back the identity, not skip V2.3 consent.
         reject(register_new_invited_identity_ci,conn,verification_token=proof,name=args["name"],cpf=cpf,
                phone=args["phone"],password=args["password"],document_id=doc,consent=True,accepted_document_sha256="a"*64)
@@ -74,3 +84,54 @@ def exercise(tenant,cycle,other_cycle,admin_token,member_token,doc,digest):
         assert conn.execute("SELECT count(*) FROM public.sessions WHERE user_id=%s",(person,)).fetchone()[0]==0
         reject(stage_cycle_identity_invite_ci,conn,**stage)
         return person,member
+
+def exercise_atomic(tenant,cycle,admin_token,member_token,doc,digest):
+    """Run before the existing 36-quota race; rollback all extra fixture data."""
+    email=f"m42526-{uuid4()}@example.invalid"
+    digits=[int(v) for v in str(uuid4().int)[:9]]
+    for n in (9,10):
+        rem=(sum(digits[i]*(n+1-i) for i in range(n))*10)%11
+        digits.append(0 if rem==10 else rem)
+    cpf="".join(map(str,digits))
+    joined=date(2027,1,10)
+    with connection() as conn, conn.transaction(force_rollback=True):
+        original=conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()
+        actor=conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()[0]
+        limit=conn.execute("SELECT members_limit FROM public.fr_v23_license(%s,%s)",(tenant,actor)).fetchone()[0]
+        inv,raw=stage_cycle_identity_invite_ci(conn,admin_token=admin_token,tenant=tenant,
+            cycle=cycle,email=email,joined=joined,quotas=2)
+        assert simulate_invitation_delivery_ci(conn,inv)
+        proof=prepare_invite_email_verification_ci(conn,invitation_id=inv)
+        args=dict(invitation_token=raw,verification_token=proof,cycle=cycle,policy_hash=digest,
+            document_id=doc,document_hash="a"*64,joined=joined,quotas=2,accepted=True,
+            name="Membro sintético M42526",cpf=cpf,phone="11999990000",password="CI-Only-M42526-Test-Password!")
+        reject(register_and_admit_cycle_identity_ci,conn,tenant=tenant,admin_token=member_token,**args)
+        reject(register_and_admit_cycle_identity_ci,conn,tenant=uuid4(),admin_token=admin_token,**args)
+        reject(register_and_admit_cycle_identity_ci,conn,tenant=tenant,admin_token=admin_token,
+               **{**args,"document_hash":"f"*64})
+        # Fill the last member seats with suspended synthetic identities, without quotas.
+        with conn.transaction(force_rollback=True):
+            assert original[0]<limit<=200
+            for _ in range(limit-original[0]):
+                u=uuid4()
+                conn.execute("INSERT INTO public.users(id,email,full_name,cpf,phone,status) "
+                    "VALUES(%s,%s,'CI suspended',%s,'+550000000000','ACTIVE')",
+                    (u,f"m42526-seat-{u}@example.invalid",u.hex[:14]))
+                conn.execute("INSERT INTO public.memberships(tenant_id,user_id,role,status) "
+                    "VALUES(%s,%s,'TENANT_MEMBER','SUSPENSA')",(tenant,u))
+            assert conn.execute("SELECT members_used FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()[0]==limit
+            reject(register_cycle_identity_ci,conn,**args)
+            reject(register_and_admit_cycle_identity_ci,conn,tenant=tenant,admin_token=admin_token,**args)
+            assert conn.execute("SELECT count(*) FROM public.users WHERE email=%s",(email,)).fetchone()[0]==0
+            assert conn.execute("SELECT consumed_at IS NULL FROM public.invite_email_verification WHERE invitation_id=%s",(inv,)).fetchone()[0]
+        person,member,consent,count=register_and_admit_cycle_identity_ci(
+            conn,tenant=tenant,admin_token=admin_token,**args)
+        assert count==11
+        assert conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()==(original[0]+1,original[1]+2)
+        assert conn.execute("SELECT count(*) FROM public.contributions WHERE cycle_id=%s AND membership_id=%s AND amount_paid=0",(cycle,member)).fetchone()[0]==count
+        assert conn.execute("SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=%s AND membership_id=%s AND consent_id=%s AND quotas=2",(cycle,member,consent)).fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM public.audit_events WHERE tenant_id=%s AND actor_id=%s AND action='CI_ATOMIC_MEMBER_ADMITTED' AND object_id=%s AND evidence_ref=%s",(tenant,actor,str(member),str(consent))).fetchone()[0]==1
+        assert conn.execute("SELECT count(*) FROM public.sessions WHERE user_id=%s",(person,)).fetchone()[0]==0
+        reject(register_and_admit_cycle_identity_ci,conn,tenant=tenant,admin_token=admin_token,**args)
+        assert conn.execute("SELECT count(*) FROM public.contributions WHERE cycle_id=%s AND membership_id=%s",(cycle,member)).fetchone()[0]==count
+    print("M42526_ATOMIC_IDENTITY_ADMISSION_CAPACITY_ROLLBACK=PASS")

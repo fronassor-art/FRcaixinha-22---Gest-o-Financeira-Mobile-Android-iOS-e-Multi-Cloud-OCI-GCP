@@ -159,6 +159,10 @@ async def main():
             # occupies a seat. A second cycle must not count the same member twice.
             base_usage=await owner.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",t)
             assert tuple(base_usage)==(2,4)
+            from m41400_cycle_identity_ci import exercise_atomic
+            await asyncio.to_thread(exercise_atomic,t,UUID(c),h["Authorization"].split()[1],
+                ha["Authorization"].split()[1],doc,payload["policy_hash"])
+            assert tuple(await owner.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",t))==(2,4)
             assert tuple(await owner.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",other))==(0,0)
             async with pool.acquire() as app_conn:
                 try:

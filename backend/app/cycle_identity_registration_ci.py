@@ -50,6 +50,8 @@ def stage_cycle_identity_invite_ci(conn, *, admin_token: str, tenant: UUID, cycl
     with conn.transaction():
         actor=conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()[0]
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s::text,41320))",(str(tenant),))
+        # A session can expire or be revoked while waiting for the tenant lock.
+        actor=conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()[0]
         doc,policy_hash,_,_=_policy(conn,tenant,cycle,actor,joined,quotas)
         if conn.execute("SELECT 1 FROM public.users WHERE lower(email)=%s",(email,)).fetchone():
             raise LifecycleDenied("Identidade existente: usar vínculo autenticado.")
@@ -117,10 +119,7 @@ def register_cycle_identity_ci(conn, *, invitation_token: str, verification_toke
         # Creating an active identity consumes a seat, even before financial admission.
         seat_limit=conn.execute("SELECT members_limit FROM public.fr_v23_license(%s,%s)",(tenant,row[1])).fetchone()[0]
         seats=conn.execute(
-            "SELECT count(*) FROM (SELECT m.id FROM public.memberships m WHERE m.tenant_id=%s "
-            "AND m.role='TENANT_MEMBER' AND m.status='ATIVA' UNION "
-            "SELECT a.membership_id FROM public.fr_v23_admission a JOIN public.cycles c ON c.id=a.cycle_id "
-            "WHERE c.tenant_id=%s AND c.status<>'LIQUIDADO') used",(tenant,tenant)).fetchone()[0]
+            "SELECT members_used FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()[0]
         if seats>=seat_limit:
             raise LifecycleDenied("Capacidade de identidade indisponível.")
         person=register_new_invited_identity_ci(conn,verification_token=verification_token,
@@ -146,3 +145,37 @@ def register_cycle_identity_ci(conn, *, invitation_token: str, verification_toke
         conn.execute("SET CONSTRAINTS fr_v23_identity_binding_acceptance IMMEDIATE")
         conn.execute("SET CONSTRAINTS fr_v23_identity_binding_acceptance DEFERRED")
         return person,member,consent
+
+def register_and_admit_cycle_identity_ci(conn, *, admin_token: str, tenant: UUID, **registration):
+    """Synthetic two-party composition; no live endpoint or SQL046 privileges.
+
+    The inviter's current scoped session and the invitee's two distinct proofs
+    are required. Identity, credentials, consent, admission, obligations and
+    audit either commit together or all roll back. This is not a session issuer.
+    """
+    _guard(conn)
+    raw=registration.get("invitation_token")
+    if type(raw) is not str or not 32<=len(raw)<=512:
+        raise LifecycleDenied("Convite indisponível.")
+    with conn.transaction():
+        conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s::text,41320))",(str(tenant),))
+        actor=conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()[0]
+        if not conn.execute(
+            "SELECT 1 FROM public.invitations i JOIN public.fr_v23_identity_invite_bindings b "
+            "ON b.invitation_id=i.id WHERE i.token_hash=%s AND i.tenant_id=%s "
+            "AND b.tenant_id=i.tenant_id AND i.inviter_user_id=%s",
+            (hash_token(raw),tenant,actor)).fetchone():
+            raise LifecycleDenied("Convite indisponível.")
+        person,member,consent=register_cycle_identity_ci(conn,**registration)
+        obligations=conn.execute("SELECT public.fr_v23_admit(%s,%s,%s,%s,%s,%s)",
+            (admin_token,tenant,registration["cycle"],member,registration["joined"],
+             registration["quotas"])).fetchone()[0]
+        if type(obligations) is not int or obligations<=0:
+            raise LifecycleDenied("Admissão sem competências.")
+        conn.execute(
+            "INSERT INTO public.audit_events "
+            "(actor_id,actor_role,tenant_id,action,object_type,object_id,reason,evidence_ref) "
+            "VALUES(%s,'TENANT_ADMIN',%s,'CI_ATOMIC_MEMBER_ADMITTED','MEMBERSHIP',%s,%s,%s)",
+            (actor,tenant,str(member),"Admissão CI com aceite e capacidade transacional",str(consent)))
+        return person,member,consent,obligations
