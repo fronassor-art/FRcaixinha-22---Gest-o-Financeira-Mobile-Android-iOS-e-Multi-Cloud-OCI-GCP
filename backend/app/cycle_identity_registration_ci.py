@@ -29,10 +29,10 @@ def _policy(conn, tenant, cycle, actor, joined, quotas):
         "JOIN public.memberships m ON m.tenant_id=t.id AND m.user_id=u.id "
         "JOIN public.contract_documents d ON d.id=p.document_id "
         "WHERE p.tenant_id=%s AND p.cycle_id=%s AND t.admin_user_id=%s "
-        "AND t.status='ATIVO' AND u.status='ACTIVE' AND m.role='TENANT_ADMIN' AND m.status='ATIVA' "
+        "AND t.status='ATIVO' AND u.status='ACTIVE' AND NOT u.is_master AND m.role='TENANT_ADMIN' AND m.status='ATIVA' "
         "AND c.status='ABERTO' AND %s BETWEEN c.start_date AND p.last_due "
         "AND d.document_kind='TENANT_MEMBERSHIP' AND d.published_at IS NOT NULL "
-        "FOR SHARE OF c,t,u,m,d",(tenant,cycle,actor,joined)).fetchone()
+        "FOR SHARE OF p,c,t,u,m,d",(tenant,cycle,actor,joined)).fetchone()
     if not row or type(quotas) is not int or not 1<=quotas<=400 or quotas*row[2]>100000000:
         raise LifecycleDenied("Política ou escopo incompatível.")
     conn.execute("SELECT * FROM public.fr_v23_license(%s,%s)",(tenant,actor)).fetchone()
@@ -146,6 +146,44 @@ def register_cycle_identity_ci(conn, *, invitation_token: str, verification_toke
         conn.execute("SET CONSTRAINTS fr_v23_identity_binding_acceptance DEFERRED")
         return person,member,consent
 
+def _final_admission_authority(conn, admin_token, tenant, actor, person, member, consent, registration):
+    """Recheck time-sensitive evidence at the last application write boundary.
+
+    Row locks serialize changes by other transactions; they cannot freeze time.
+    Use the existing canonical actor/license predicates and DB clock, never GUC.
+    The owner CI connection is not a production trust boundary.
+    """
+    current=conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()[0]
+    if current!=actor:
+        raise LifecycleDenied("Autorização final indisponível.")
+    doc,digest,_,sha=_policy(conn,tenant,registration["cycle"],actor,
+        registration["joined"],registration["quotas"])
+    if (doc,digest,sha)!=(registration["document_id"],registration["policy_hash"],registration["document_hash"]):
+        raise LifecycleDenied("Autorização final indisponível.")
+    evidence=conn.execute(
+        "SELECT 1 FROM public.invitations i JOIN public.invite_email_verification v ON v.invitation_id=i.id "
+        "JOIN public.fr_v23_identity_invite_bindings b ON b.invitation_id=i.id "
+        "JOIN public.fr_v23_member_consent c ON c.id=%s AND c.membership_id=i.accepted_membership_id "
+        "JOIN public.fr_v23_admission a ON a.consent_id=c.id AND a.membership_id=c.membership_id "
+        "WHERE i.token_hash=%s AND v.token_hash=%s AND i.tenant_id=%s AND b.tenant_id=i.tenant_id "
+        "AND i.inviter_user_id=%s AND i.accepted_user_id=%s AND i.accepted_membership_id=%s "
+        "AND i.target_role='TENANT_MEMBER' AND i.delivery_status='DELIVERED' "
+        "AND i.accepted_at IS NOT NULL AND v.consumed_at IS NOT NULL "
+        "AND i.revoked_at IS NULL AND v.revoked_at IS NULL "
+        "AND i.expires_at>clock_timestamp() AND v.expires_at>clock_timestamp() "
+        "AND lower(i.target_email)=lower(v.recipient_email) "
+        "AND b.cycle_id=%s AND b.document_id=%s AND b.policy_hash=%s AND b.joined=%s AND b.quotas=%s "
+        "AND c.actor=i.accepted_user_id AND c.cycle_id=b.cycle_id AND c.policy_hash=b.policy_hash "
+        "AND c.joined=b.joined AND c.quotas=b.quotas "
+        "AND a.cycle_id=c.cycle_id AND a.joined=c.joined AND a.quotas=c.quotas "
+        "AND a.acceptance_id=c.acceptance_id FOR SHARE OF i,v,b,c,a",
+        (consent,hash_token(registration["invitation_token"]),hash_token(registration["verification_token"]),
+         tenant,actor,person,member,registration["cycle"],doc,digest,registration["joined"],
+         registration["quotas"])).fetchall()
+    if len(evidence)!=1:
+        raise LifecycleDenied("Autorização final indisponível.")
+
+
 def register_and_admit_cycle_identity_ci(conn, *, admin_token: str, tenant: UUID, **registration):
     """Synthetic two-party composition; no live endpoint or SQL046 privileges.
 
@@ -178,4 +216,5 @@ def register_and_admit_cycle_identity_ci(conn, *, admin_token: str, tenant: UUID
             "(actor_id,actor_role,tenant_id,action,object_type,object_id,reason,evidence_ref) "
             "VALUES(%s,'TENANT_ADMIN',%s,'CI_ATOMIC_MEMBER_ADMITTED','MEMBERSHIP',%s,%s,%s)",
             (actor,tenant,str(member),"Admissão CI com aceite e capacidade transacional",str(consent)))
+        _final_admission_authority(conn,admin_token,tenant,actor,person,member,consent,registration)
         return person,member,consent,obligations

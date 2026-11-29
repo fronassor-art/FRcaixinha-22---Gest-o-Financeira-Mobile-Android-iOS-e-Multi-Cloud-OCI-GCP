@@ -4,6 +4,7 @@ from datetime import date
 from uuid import uuid4
 import psycopg
 from app.account_lifecycle import LifecycleDenied, simulate_invitation_delivery_ci, revoke_invitation_ci
+from app.security import hash_token
 from app.invite_registration_ci import prepare_invite_email_verification_ci, register_new_invited_identity_ci
 from app.cycle_identity_registration_ci import (
     stage_cycle_identity_invite_ci, register_cycle_identity_ci,
@@ -85,6 +86,24 @@ def exercise(tenant,cycle,other_cycle,admin_token,member_token,doc,digest):
         reject(stage_cycle_identity_invite_ci,conn,**stage)
         return person,member
 
+class _LateEvidenceChange:
+    """Test-only proxy: real SQL mutation after the atomic admission audit insert."""
+    def __init__(self, conn, sql, params):
+        self.conn,self.sql,self.params=conn,sql,params
+        self.fired=False
+
+    def __getattr__(self, name):
+        return getattr(self.conn,name)
+
+    def execute(self, query, params=None, **kwargs):
+        result=self.conn.execute(query,params,**kwargs)
+        if isinstance(query,str) and "'CI_ATOMIC_MEMBER_ADMITTED'" in query and query.startswith("INSERT"):
+            assert not self.fired
+            assert self.conn.execute(self.sql,self.params).rowcount==1
+            self.fired=True
+        return result
+
+
 def exercise_atomic(tenant,cycle,admin_token,member_token,doc,digest):
     """Run before the existing 36-quota race; rollback all extra fixture data."""
     email=f"m42526-{uuid4()}@example.invalid"
@@ -124,6 +143,29 @@ def exercise_atomic(tenant,cycle,admin_token,member_token,doc,digest):
             reject(register_and_admit_cycle_identity_ci,conn,tenant=tenant,admin_token=admin_token,**args)
             assert conn.execute("SELECT count(*) FROM public.users WHERE email=%s",(email,)).fetchone()[0]==0
             assert conn.execute("SELECT consumed_at IS NULL FROM public.invite_email_verification WHERE invitation_id=%s",(inv,)).fetchone()[0]
+        # Deterministically simulate evidence crossing its validity boundary
+        # after identity, admission, contributions and audit have been written.
+        # The final guard must abort the entire savepoint, including the test mutation.
+        audit_before=conn.execute("SELECT count(*) FROM public.audit_events WHERE tenant_id=%s",(tenant,)).fetchone()[0]
+        contribution_before=conn.execute("SELECT count(*) FROM public.contributions WHERE cycle_id=%s",(cycle,)).fetchone()[0]
+        late_changes=(
+            ("UPDATE public.sessions SET revoked_at=clock_timestamp() WHERE token_hash=%s",(hash_token(admin_token),)),
+            ("UPDATE public.sessions SET expires_at=clock_timestamp() WHERE token_hash=%s",(hash_token(admin_token),)),
+            ("UPDATE public.invite_email_verification SET expires_at=clock_timestamp() WHERE token_hash=%s",(hash_token(proof),)),
+            ("UPDATE public.invitations SET expires_at=clock_timestamp() WHERE id=%s",(inv,)),
+            ("UPDATE public.saas_license_entitlements SET valid_until=clock_timestamp() WHERE tenant_id=%s AND status='ACTIVE' AND valid_from<clock_timestamp() AND valid_until>clock_timestamp()",(tenant,)),
+        )
+        for sql,params in late_changes:
+            proxy=_LateEvidenceChange(conn,sql,params)
+            reject(register_and_admit_cycle_identity_ci,proxy,tenant=tenant,admin_token=admin_token,**args)
+            assert proxy.fired
+            assert conn.execute("SELECT count(*) FROM public.users WHERE email=%s",(email,)).fetchone()[0]==0
+            assert conn.execute("SELECT accepted_at IS NULL AND expires_at>clock_timestamp() FROM public.invitations WHERE id=%s",(inv,)).fetchone()[0]
+            assert conn.execute("SELECT consumed_at IS NULL AND expires_at>clock_timestamp() FROM public.invite_email_verification WHERE invitation_id=%s",(inv,)).fetchone()[0]
+            assert conn.execute("SELECT count(*) FROM public.audit_events WHERE tenant_id=%s",(tenant,)).fetchone()[0]==audit_before
+            assert conn.execute("SELECT count(*) FROM public.contributions WHERE cycle_id=%s",(cycle,)).fetchone()[0]==contribution_before
+            assert conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()==original
+        print("M42527_FINAL_AUTHORITY_FIVE_LATE_CHANGES_ROLLBACK=PASS")
         person,member,consent,count=register_and_admit_cycle_identity_ci(
             conn,tenant=tenant,admin_token=admin_token,**args)
         assert count==11
