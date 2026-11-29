@@ -43,3 +43,8 @@ def canonical(c):
         request=str(c.request) if c.request is not None else None,
         revision=c.revision,generation=c.generation,expires=c.expires),
         sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+
+
+def challenge_request_message(c):
+    """Separate the challenge request proof from session possession."""
+    return b"FR_FINANCE_M42380_CHALLENGE_REQUEST_V1\x00"+canonical(c)

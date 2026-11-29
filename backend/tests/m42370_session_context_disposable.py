@@ -16,7 +16,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,Ed25519PublicKey
 import pytest
 
-from app.m42370_session_context_candidate import SessionIntent,canonical
+from app.m42370_session_context_candidate import SessionIntent,canonical,challenge_request_message
 from app.m42270_password_recovery_candidate import RecoveryDenied
 from m42350_initial_credential_disposable import connect as prior_connect,prepare,call,digest
 from m42240_master_approval_disposable import HASHER,sample,public
@@ -121,16 +121,20 @@ def reserve(c,signature):
         with conn.transaction():
             a,_,now=context(conn,c)
             possession(c,a,signature)
-            row=conn.execute("SELECT window_start,attempts,last_seen FROM m42240.scoped_session_budget WHERE actor=%s FOR UPDATE",
-                             (c.actor,)).fetchone()
-            if row is None:
-                conn.execute("INSERT INTO m42240.scoped_session_budget VALUES(%s,%s,1,%s)",(c.actor,now,now))
-            elif now<row[2] or (now<row[0]+WINDOW and row[1]>=LIMIT):
-                raise RecoveryDenied("M42370_RATE_LIMIT")
-            elif now>=row[0]+WINDOW:
-                conn.execute("UPDATE m42240.scoped_session_budget SET window_start=%s,attempts=1,last_seen=%s WHERE actor=%s",(now,now,c.actor))
-            else:
-                conn.execute("UPDATE m42240.scoped_session_budget SET attempts=attempts+1,last_seen=%s WHERE actor=%s",(now,c.actor))
+            charge_locked(conn,c.actor,now)
+
+
+def charge_locked(conn,actor,now):
+    row=conn.execute("SELECT window_start,attempts,last_seen FROM m42240.scoped_session_budget WHERE actor=%s FOR UPDATE",
+                     (actor,)).fetchone()
+    if row is None:
+        conn.execute("INSERT INTO m42240.scoped_session_budget VALUES(%s,%s,1,%s)",(actor,now,now))
+    elif now<row[2] or (now<row[0]+WINDOW and row[1]>=LIMIT):
+        raise RecoveryDenied("M42370_RATE_LIMIT")
+    elif now>=row[0]+WINDOW:
+        conn.execute("UPDATE m42240.scoped_session_budget SET window_start=%s,attempts=1,last_seen=%s WHERE actor=%s",(now,now,actor))
+    else:
+        conn.execute("UPDATE m42240.scoped_session_budget SET attempts=attempts+1,last_seen=%s WHERE actor=%s",(now,actor))
 
 
 def issue_locked(conn,c,password,signature):
@@ -206,6 +210,93 @@ def logout(c,sid,bearer):
             verify_session(conn,c,sid,bearer)
             conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(sid,))
     return "SESSION_REVOKED"
+
+
+
+
+# M42380: server challenge, same synthetic executor and ownership lock.
+# No route, operational migration, role or production authorization.
+CHALLENGE_TTL, CHALLENGE_LIMIT = 30, 8
+DDL += """
+CREATE TABLE m42240.login_challenge(
+ nonce uuid PRIMARY KEY, request_nonce uuid NOT NULL UNIQUE,
+ actor uuid NOT NULL REFERENCES m42240.identity,
+ intent_digest text NOT NULL, context_hash text NOT NULL,
+ created bigint NOT NULL, deadline bigint NOT NULL CHECK(deadline>created)
+);
+CREATE TABLE m42240.login_challenge_claim(
+ nonce uuid PRIMARY KEY REFERENCES m42240.login_challenge,
+ claimed_at bigint NOT NULL
+);
+REVOKE ALL ON m42240.login_challenge,m42240.login_challenge_claim
+ FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42380_challenge_rows BEFORE UPDATE OR DELETE ON m42240.login_challenge
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42380_challenge_truncate BEFORE TRUNCATE ON m42240.login_challenge
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42380_claim_rows BEFORE UPDATE OR DELETE ON m42240.login_challenge_claim
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42380_claim_truncate BEFORE TRUNCATE ON m42240.login_challenge_claim
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+"""
+
+
+def request_challenge(c,signature):
+    # Only a current credential holder can consume issuance quota.
+    with connect() as conn:
+        with conn.transaction():
+            a,scope,now=context(conn,c)
+            if type(signature) is not bytes or len(signature)!=64:
+                raise RecoveryDenied("M42380_REQUEST_PROOF")
+            try:
+                Ed25519PublicKey.from_public_bytes(a[4]).verify(signature,challenge_request_message(c))
+            except (InvalidSignature,ValueError):
+                raise RecoveryDenied("M42380_REQUEST_PROOF") from None
+            if conn.execute("SELECT 1 FROM m42240.login_challenge WHERE request_nonce=%s",(c.nonce,)).fetchone():
+                raise RecoveryDenied("M42380_REQUEST_REPLAY")
+            n,last=conn.execute("""SELECT count(*) FILTER (WHERE created>%s),max(created)
+              FROM m42240.login_challenge WHERE actor=%s""",(now-WINDOW,c.actor)).fetchone()
+            if (last is not None and last>now) or n>=CHALLENGE_LIMIT:
+                raise RecoveryDenied("M42380_ISSUANCE_LIMIT")
+            # Client expiry is an upper bound, never the authority for server validity.
+            issued=replace(c,nonce=uuid4(),expires=min(c.expires,now+90))
+            deadline=min(issued.expires,now+CHALLENGE_TTL)
+            if conn.execute("""INSERT INTO m42240.login_challenge VALUES(%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT DO NOTHING RETURNING nonce""",(issued.nonce,c.nonce,c.actor,
+                    sha256(canonical(issued)).hexdigest(),scope,now,deadline)).fetchone()!=(issued.nonce,):
+                raise RecoveryDenied("M42380_REQUEST_REPLAY")
+    return issued
+
+
+def redeem_challenge(c,password,signature):
+    # Claim and password budget survive expected authentication denial.
+    # Unexpected transaction failure rolls back all writes; no bearer escapes.
+    denied=None
+    result=None
+    with connect() as conn:
+        with conn.transaction():
+            a,scope,now=context(conn,c)
+            possession(c,a,signature)
+            row=conn.execute("""SELECT actor,intent_digest,context_hash,created,deadline
+                FROM m42240.login_challenge WHERE nonce=%s FOR UPDATE""",(c.nonce,)).fetchone()
+            if (not row or row[:3]!=(c.actor,sha256(canonical(c)).hexdigest(),scope)
+                    or not row[3]<=now<row[4]):
+                raise RecoveryDenied("M42380_CHALLENGE")
+            if conn.execute("SELECT 1 FROM m42240.login_challenge_claim WHERE nonce=%s",(c.nonce,)).fetchone():
+                raise RecoveryDenied("M42380_REPLAY")
+            charge_locked(conn,c.actor,now)
+            conn.execute("INSERT INTO m42240.login_challenge_claim VALUES(%s,%s)",(c.nonce,now))
+            try:
+                with conn.transaction():
+                    result=issue_locked(conn,c,password,signature)
+                    if not row[3]<=db_now(conn)<row[4]:
+                        raise RecoveryDenied("M42380_EXPIRED")
+            except RecoveryDenied as exc:
+                denied=exc
+                result=None
+    if denied is not None:
+        raise denied
+    return result
 
 
 @pytest.fixture(scope="module",autouse=True)
@@ -456,3 +547,166 @@ def test_credential_change_without_generation(admin,field):
             new=public(Ed25519PrivateKey.generate())
             conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",(new,c.actor))
     with pytest.raises(RecoveryDenied): use(c,sid,bearer)
+
+
+# M42380 regression: previous M42370 path stays historical/test-only.
+def server_challenge(data):
+    c,key,password=data
+    return request_challenge(c,key.sign(challenge_request_message(c))),key,password
+
+
+def server_login(data):
+    c,key,password=data
+    return redeem_challenge(c,password,key.sign(canonical(c)))
+
+
+def claims(c):
+    with connect() as conn:
+        return conn.execute("SELECT count(*) FROM m42240.login_challenge_claim WHERE nonce=%s",(c.nonce,)).fetchone()[0]
+
+
+@pytest.mark.parametrize("role",["TENANT_ADMIN","TENANT_MEMBER"])
+def test_m42380_server_origin(admin,role):
+    data=admin_intent(admin,role)
+    issued=server_challenge(data)
+    c=issued[0]
+    assert c.nonce!=data[0].nonce and c.expires<=data[0].expires
+    assert use(c,*server_login(issued))=="ROLE_CONTEXT_SYNTHETIC_ONLY"
+    assert claims(c)==1 and budget(c.actor)==1
+    with pytest.raises(RecoveryDenied,match="M42380_REPLAY"): server_login(issued)
+    assert budget(c.actor)==1 and count(c.actor)==1
+
+
+def test_m42380_preliminary(preliminary):
+    data=server_challenge(preliminary)
+    assert use(data[0],*server_login(data))=="PRELIMINARY_STATUS_ONLY"
+
+
+def test_m42380_master(enrolled):
+    old,key,_,_,password=enrolled[0]
+    with connect() as conn: now=db_now(conn)
+    data=server_challenge((SessionIntent(old.master,uuid4(),"MASTER",None,None,None,0,0,now+90),key,password))
+    assert use(data[0],*server_login(data))=="ROLE_CONTEXT_SYNTHETIC_ONLY"
+
+
+def test_m42380_no_client_nonce(admin):
+    data=admin_intent(admin)
+    with pytest.raises(RecoveryDenied,match="M42380_CHALLENGE"): server_login(data)
+    assert budget(data[0].actor)==0 and count(data[0].actor)==0
+
+
+@pytest.mark.parametrize("kind",["wrong_domain","invalid_signature","wrong_type"])
+def test_m42380_bad_request_proof(admin,kind):
+    c,key,_=admin_intent(admin)
+    sig={"wrong_domain":key.sign(canonical(c)),"invalid_signature":bytes(64),"wrong_type":"x"*64}[kind]
+    with pytest.raises(RecoveryDenied,match="M42380_REQUEST_PROOF"): request_challenge(c,sig)
+    assert budget(c.actor)==0
+
+
+def test_m42380_request_replay(admin):
+    data=admin_intent(admin)
+    server_challenge(data)
+    with pytest.raises(RecoveryDenied,match="M42380_REQUEST_REPLAY"): server_challenge(data)
+
+
+@pytest.mark.parametrize("field",["nonce","expires","tenant","grant","generation","revision","actor","role"])
+def test_m42380_rebound_signed_challenge(admin,field):
+    c,key,password=server_challenge(admin_intent(admin))
+    value={"nonce":uuid4(),"expires":c.expires-1,"tenant":admin[4],"grant":admin[6],
+           "generation":1,"revision":1,"actor":admin[2],"role":"TENANT_MEMBER"}[field]
+    with pytest.raises(RecoveryDenied): server_login((replace(c,**{field:value}),key,password))
+    assert claims(c)==0 and budget(c.actor)==0
+
+
+def test_m42380_wrong_password_burns(admin):
+    c,key,password=server_challenge(admin_intent(admin))
+    with pytest.raises(RecoveryDenied,match="PASSWORD"): server_login((c,key,"incorrect-synthetic-password"))
+    assert claims(c)==1 and budget(c.actor)==1 and count(c.actor)==0
+    with pytest.raises(RecoveryDenied,match="M42380_REPLAY"): server_login((c,key,password))
+    assert budget(c.actor)==1
+
+
+def test_m42380_invalid_possession_no_charge(admin):
+    c,key,password=server_challenge(admin_intent(admin))
+    with pytest.raises(RecoveryDenied,match="PROOF"): redeem_challenge(c,password,bytes(64))
+    assert claims(c)==0 and budget(c.actor)==0
+    assert server_login((c,key,password))
+
+
+def test_m42380_expiry(admin,monkeypatch):
+    data=server_challenge(admin_intent(admin))
+    c=data[0]
+    with connect() as conn:
+        deadline=conn.execute("SELECT deadline FROM m42240.login_challenge WHERE nonce=%s",(c.nonce,)).fetchone()[0]
+    monkeypatch.setitem(globals(),"db_now",lambda conn:deadline)
+    with pytest.raises(RecoveryDenied,match="M42380_CHALLENGE"): server_login(data)
+    assert claims(c)==0 and budget(c.actor)==0
+
+
+@pytest.mark.parametrize("field",["password","generation","grant","tenant"])
+def test_m42380_stale_context(admin,field):
+    data=server_challenge(admin_intent(admin))
+    c=data[0]
+    with connect() as conn:
+        if field=="password":
+            conn.execute("UPDATE m42240.identity SET password_hash=%s WHERE id=%s",(HASHER.hash("different-synthetic-password"),c.actor))
+        elif field=="generation":
+            conn.execute("UPDATE m42240.authenticator_state SET generation=generation+1 WHERE actor=%s",(c.actor,))
+        elif field=="grant":
+            conn.execute("UPDATE m42240.admin_role_grant SET revoked=true WHERE id=%s",(c.grant,))
+        else:
+            conn.execute("UPDATE m42240.tenant SET active=false WHERE id=%s",(c.tenant,))
+    with pytest.raises(RecoveryDenied): server_login(data)
+    assert claims(c)==0 and budget(c.actor)==0
+
+
+def test_m42380_concurrent_redemption(admin):
+    data=server_challenge(admin_intent(admin))
+    barrier=Barrier(4,timeout=10)
+    def attempt(_):
+        barrier.wait()
+        try: return server_login(data)
+        except RecoveryDenied: return None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results=list(pool.map(attempt,range(4)))
+    c=data[0]
+    assert results.count(None)==3 and claims(c)==1 and count(c.actor)==1 and budget(c.actor)==1
+
+
+def test_m42380_concurrent_request(admin):
+    data=admin_intent(admin)
+    barrier=Barrier(2,timeout=10)
+    def attempt(_):
+        barrier.wait()
+        try: return server_challenge(data)
+        except RecoveryDenied: return None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(attempt,range(2)))
+    assert results.count(None)==1
+
+
+def test_m42380_issuance_limit_across_roles(admin):
+    for i in range(CHALLENGE_LIMIT):
+        server_challenge(admin_intent(admin,"TENANT_ADMIN" if i%2 else "TENANT_MEMBER"))
+    with pytest.raises(RecoveryDenied,match="ISSUANCE_LIMIT"): server_challenge(admin_intent(admin))
+    assert budget(admin[0])==0
+
+
+def test_m42380_rollback(admin,monkeypatch):
+    data=server_challenge(admin_intent(admin))
+    c=data[0]
+    original=issue_locked
+    def fail(*args):
+        original(*args)
+        raise RuntimeError("synthetic_rollback")
+    with monkeypatch.context() as patch:
+        patch.setitem(globals(),"issue_locked",fail)
+        with pytest.raises(RuntimeError,match="synthetic_rollback"): server_login(data)
+    assert claims(c)==0 and budget(c.actor)==0 and count(c.actor)==0
+    assert server_login(data)
+
+
+def test_m42380_gate(admin,monkeypatch):
+    data=admin_intent(admin)
+    monkeypatch.setenv("CI_M42370_DISPOSABLE","0")
+    with pytest.raises(RuntimeError,match="DISPOSABLE_ONLY"): server_challenge(data)
