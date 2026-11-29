@@ -6,6 +6,9 @@ on:
       - 'backend/tests/m40700_request_proof_disposable.py'
       - 'backend/tests/test_m40700_request_proof_ci.py'
       - 'backend/tests/m42230_invitation_transaction_disposable.py'
+      - 'backend/tests/m42240_master_approval_disposable.py'
+      - 'backend/app/admin_onboarding_workflow.py'
+      - 'docs/FR_FINANCE_M42240_MASTER_APPROVAL_CI.md'
       - 'backend/app/m42220_invitation_proof_candidate.py'
       - 'docs/FR_FINANCE_M42230_INVITATION_TRANSACTION_CI.md'
       - '.github/workflows/frfinance-m40700-request-proof-ci.yml'
@@ -15,6 +18,9 @@ on:
       - 'backend/tests/m40700_request_proof_disposable.py'
       - 'backend/tests/test_m40700_request_proof_ci.py'
       - 'backend/tests/m42230_invitation_transaction_disposable.py'
+      - 'backend/tests/m42240_master_approval_disposable.py'
+      - 'backend/app/admin_onboarding_workflow.py'
+      - 'docs/FR_FINANCE_M42240_MASTER_APPROVAL_CI.md'
       - 'backend/app/m42220_invitation_proof_candidate.py'
       - 'docs/FR_FINANCE_M42230_INVITATION_TRANSACTION_CI.md'
       - '.github/workflows/frfinance-m40700-request-proof-ci.yml'
@@ -58,6 +64,7 @@ jobs:
       GITHUB_ACTIONS: 'true'
       CI_M40700_DISPOSABLE: '1'
       CI_M42230_DISPOSABLE: '1'
+      CI_M42240_DISPOSABLE: '1'
       PYTHONPATH: backend
       FRCAIXINHA_CI_ISOLATED: '1'
       CI_M40700_DATABASE_URL: postgresql://postgres:only_m40700_synthetic_ci@127.0.0.1:55439/fr_m40700_disposable_ci
@@ -70,10 +77,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install 'psycopg[binary]==3.2.4' pytest==8.3.4 cryptography==50.0.2
+      - run: python -m pip install 'psycopg[binary]==3.2.4' pytest==8.3.4 cryptography==50.0.2 argon2-cffi==23.1.0
       - run: |
           python -B backend/tests/m40700_request_proof_disposable.py
           python -B -m pytest -q -p no:cacheprovider backend/tests/m42230_invitation_transaction_disposable.py
+          python -B -m pytest -q -p no:cacheprovider backend/tests/m42240_master_approval_disposable.py
           echo M40700_ORIGINAL_DATABASE=NEVER_CONNECTED
           echo M40700_HMAC_SECRET_COMPROMISE=NOT_REMEDIATED
           echo M40700_GUC_SPOOF_APP=NOT_REMEDIATED
