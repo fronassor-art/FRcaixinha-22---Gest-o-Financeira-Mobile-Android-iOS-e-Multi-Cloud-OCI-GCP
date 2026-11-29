@@ -1,0 +1,458 @@
+"""M42370: scoped session candidate integrated with M42350/60 in disposable PG18.
+No financial authorization; existing synthetic grants are not licenses/memberships.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from hashlib import sha256
+import hmac
+import os
+import re
+import secrets
+from threading import Barrier
+from uuid import uuid4
+
+from argon2.exceptions import InvalidHashError
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,Ed25519PublicKey
+import pytest
+
+from app.m42370_session_context_candidate import SessionIntent,canonical
+from app.m42270_password_recovery_candidate import RecoveryDenied
+from m42350_initial_credential_disposable import connect as prior_connect,prepare,call,digest
+from m42240_master_approval_disposable import HASHER,sample,public
+from m42290_admin_recovery_disposable import admin,command
+from m42320_admin_security_integration_disposable import reset_call,replace_call
+from m42310_admin_replacement_disposable import request
+from m42260_authenticator_lifecycle_disposable import enrolled,attest
+from m42230_invitation_transaction_disposable import db_now
+from m42270_password_recovery_disposable import matches
+from m42340_identity_key_ownership_disposable import lock_identities,check_key_ownership
+
+LIMIT,WINDOW=4,60
+DDL="""
+CREATE TABLE m42240.scoped_session_binding(
+ session_id uuid PRIMARY KEY REFERENCES m42240.session,
+ nonce uuid NOT NULL UNIQUE, actor uuid NOT NULL REFERENCES m42240.identity,
+ role text NOT NULL, tenant uuid REFERENCES m42240.tenant,
+ grant_id uuid REFERENCES m42240.admin_role_grant,
+ request_id uuid REFERENCES m42240.request,
+ revision bigint NOT NULL,generation bigint NOT NULL,expiry bigint NOT NULL,
+ intent_digest text NOT NULL, context_hash text NOT NULL
+);
+CREATE TABLE m42240.scoped_session_budget(
+ actor uuid PRIMARY KEY REFERENCES m42240.identity,
+ window_start bigint NOT NULL, attempts integer NOT NULL CHECK(attempts>0),last_seen bigint NOT NULL
+);
+REVOKE ALL ON m42240.scoped_session_binding,m42240.scoped_session_budget
+ FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42370_binding_rows BEFORE UPDATE OR DELETE ON m42240.scoped_session_binding
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42370_binding_truncate BEFORE TRUNCATE ON m42240.scoped_session_binding
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+"""
+
+
+def gate():
+    if os.environ.get("CI_M42370_DISPOSABLE")!="1":
+        raise RuntimeError("M42370_DISPOSABLE_ONLY")
+
+
+def connect():
+    gate()
+    return prior_connect()
+
+
+def context(conn,c):
+    gate()
+    attest(conn)
+    canonical(c)
+    lock_identities(conn,c.actor)
+    a=conn.execute("""SELECT active,master,email_verified,password_hash,public_key
+      FROM m42240.identity WHERE id=%s""",(c.actor,)).fetchone()
+    g=conn.execute("""SELECT generation,recovery_key FROM m42240.authenticator_state
+      WHERE actor=%s FOR UPDATE""",(c.actor,)).fetchone()
+    now=db_now(conn)
+    if (not a or not a[0] or not a[2] or not g or g[0]!=c.generation
+            or not now<c.expires<=now+120 or type(a[3]) is not str
+            or type(a[4]) is not bytes or len(a[4])!=32):
+        raise RecoveryDenied("M42370_IDENTITY")
+    if c.role=="MASTER":
+        if not a[1]:
+            raise RecoveryDenied("M42370_SCOPE")
+        fingerprint="MASTER_CONTEXT"
+    elif c.role=="PRELIMINARY":
+        # This is own onboarding status only, not a commercial or financial grant.
+        row=conn.execute("""SELECT r.candidate,r.tenant,r.revision,r.state,r.previous_hash,d.digest
+          FROM m42240.request r JOIN m42240.initial_credential_event e ON e.request_id=r.id AND e.actor=r.candidate
+          JOIN m42240.initial_credential_challenge q ON q.id=e.challenge AND q.request_id=r.id AND q.consumed
+          JOIN m42240.document d ON d.id=r.document AND d.published AND d.digest=q.document_digest
+          JOIN m42240.tenant t ON t.id=r.tenant AND t.active
+          WHERE r.id=%s AND r.previous_hash=q.approval_hash AND r.recipient_digest=q.recipient_digest
+          FOR UPDATE OF r,q,d,t""",(c.request,)).fetchone()
+        if a[1] or not row or row[:4]!=(c.actor,c.tenant,c.revision,"APPROVED"):
+            raise RecoveryDenied("M42370_SCOPE")
+        fingerprint=row[4]+":"+row[5]
+    else:
+        row=conn.execute("""SELECT actor,tenant,role,revision,active_from,active_until,revoked
+          FROM m42240.admin_role_grant WHERE id=%s FOR UPDATE""",(c.grant,)).fetchone()
+        tenant=conn.execute("SELECT active FROM m42240.tenant WHERE id=%s FOR UPDATE",(c.tenant,)).fetchone()
+        if (not row or row[:4]!=(c.actor,c.tenant,c.role,c.revision) or row[6]
+                or not row[4]<=now<c.expires<=row[5] or tenant!=(True,)):
+            raise RecoveryDenied("M42370_SCOPE")
+        fingerprint=str(row[4])+":"+str(row[5])
+    check_key_ownership(conn,((a[4],c.actor),(g[1],c.actor)),(),RecoveryDenied)
+    # Bind credential material as well as generation to detect stale/corrupt rows.
+    fingerprint=sha256(fingerprint.encode("ascii")+b"|"+a[4]+g[1]+sha256(a[3].encode("utf-8")).digest()).hexdigest()
+    return a,fingerprint,now
+
+
+def possession(c,a,signature):
+    if type(signature) is not bytes or len(signature)!=64:
+        raise RecoveryDenied("M42370_PROOF")
+    try:
+        Ed25519PublicKey.from_public_bytes(a[4]).verify(signature,canonical(c))
+    except (InvalidSignature,ValueError):
+        raise RecoveryDenied("M42370_PROOF") from None
+
+
+def reserve(c,signature):
+    # Valid current-key possession required before charging victim budget.
+    with connect() as conn:
+        with conn.transaction():
+            a,_,now=context(conn,c)
+            possession(c,a,signature)
+            row=conn.execute("SELECT window_start,attempts,last_seen FROM m42240.scoped_session_budget WHERE actor=%s FOR UPDATE",
+                             (c.actor,)).fetchone()
+            if row is None:
+                conn.execute("INSERT INTO m42240.scoped_session_budget VALUES(%s,%s,1,%s)",(c.actor,now,now))
+            elif now<row[2] or (now<row[0]+WINDOW and row[1]>=LIMIT):
+                raise RecoveryDenied("M42370_RATE_LIMIT")
+            elif now>=row[0]+WINDOW:
+                conn.execute("UPDATE m42240.scoped_session_budget SET window_start=%s,attempts=1,last_seen=%s WHERE actor=%s",(now,now,c.actor))
+            else:
+                conn.execute("UPDATE m42240.scoped_session_budget SET attempts=attempts+1,last_seen=%s WHERE actor=%s",(now,c.actor))
+
+
+def issue_locked(conn,c,password,signature):
+    gate()
+    attest(conn)
+    if type(password) is not str or not 16<=len(password)<=256:
+        raise RecoveryDenied("M42370_PASSWORD")
+    with conn.transaction():
+        a,scope,_=context(conn,c)
+        possession(c,a,signature)
+        try:
+            if HASHER.check_needs_rehash(a[3]) or not matches(a[3],password):
+                raise RecoveryDenied("M42370_PASSWORD")
+        except (InvalidHashError,ValueError):
+            raise RecoveryDenied("M42370_PASSWORD") from None
+        if conn.execute("SELECT 1 FROM m42240.scoped_session_binding WHERE nonce=%s",(c.nonce,)).fetchone():
+            raise RecoveryDenied("M42370_REPLAY")
+        sid,bearer=uuid4(),secrets.token_hex(32)
+        conn.execute("INSERT INTO m42240.session VALUES(%s,%s,%s,%s,%s,false)",
+                     (sid,c.actor,digest(bearer),c.role,c.expires))
+        # A global unique nonce protects against cross-identity concurrent reuse.
+        if conn.execute("""INSERT INTO m42240.scoped_session_binding VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+             ON CONFLICT(nonce) DO NOTHING RETURNING session_id""",
+             (sid,c.nonce,c.actor,c.role,c.tenant,c.grant,c.request,c.revision,c.generation,c.expires,
+              sha256(canonical(c)).hexdigest(),scope)).fetchone()!=(sid,):
+            raise RecoveryDenied("M42370_REPLAY")
+        if db_now(conn)>=c.expires:
+            raise RecoveryDenied("M42370_EXPIRED")
+    return sid,bearer
+
+
+def issue(c,password,signature):
+    gate()
+    reserve(c,signature)
+    with connect() as conn:
+        result=issue_locked(conn,c,password,signature)
+    return result
+
+
+def verify_session(conn,c,sid,bearer):
+    gate()
+    attest(conn)
+    if type(bearer) is not str or not re.fullmatch(r"[0-9a-f]{64}",bearer):
+        raise RecoveryDenied("M42370_SESSION")
+    _,scope,now=context(conn,c)
+    row=conn.execute("""SELECT s.actor,s.role,s.expiry,s.revoked,s.bearer_digest,
+        b.actor,b.nonce,b.role,b.tenant,b.grant_id,b.request_id,b.revision,b.generation,b.expiry,
+        b.intent_digest,b.context_hash FROM m42240.session s
+        JOIN m42240.scoped_session_binding b ON b.session_id=s.id WHERE s.id=%s FOR UPDATE OF s""",
+        (sid,)).fetchone()
+    if (not row or row[:4]!=(c.actor,c.role,c.expires,False) or now>=row[2]
+            or not hmac.compare_digest(row[4],digest(bearer))
+            or row[5:]!=(c.actor,c.nonce,c.role,c.tenant,c.grant,c.request,c.revision,c.generation,c.expires,
+                          sha256(canonical(c)).hexdigest(),scope)):
+        raise RecoveryDenied("M42370_SESSION")
+
+
+def use(c,sid,bearer,action="CONTEXT_READ"):
+    # No financial action implemented or permitted by this candidate boundary.
+    if action!="CONTEXT_READ":
+        raise RecoveryDenied("M42370_ACTION")
+    with connect() as conn:
+        with conn.transaction():
+            verify_session(conn,c,sid,bearer)
+            if db_now(conn)>=c.expires:
+                raise RecoveryDenied("M42370_EXPIRED")
+            return "PRELIMINARY_STATUS_ONLY" if c.role=="PRELIMINARY" else "ROLE_CONTEXT_SYNTHETIC_ONLY"
+
+
+def logout(c,sid,bearer):
+    with connect() as conn:
+        with conn.transaction():
+            verify_session(conn,c,sid,bearer)
+            conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(sid,))
+    return "SESSION_REVOKED"
+
+
+@pytest.fixture(scope="module",autouse=True)
+def install():
+    with connect() as conn:
+        with conn.transaction():
+            conn.execute(DDL)
+
+
+def admin_intent(admin,role="TENANT_ADMIN"):
+    a,_,_,t1,t2,g1,g2,_,keys=admin
+    with connect() as conn:
+        now=db_now(conn)
+    return SessionIntent(a,uuid4(),role,t1 if role=="TENANT_ADMIN" else t2,
+        g1 if role=="TENANT_ADMIN" else g2,None,0,0,now+90),keys[0],"synthetic-existing-admin-password"
+
+
+@pytest.fixture
+def preliminary(sample):
+    primary=Ed25519PrivateKey.generate()
+    c,args=prepare(sample,primary=primary)
+    assert call(c,args)=="INITIAL_CREDENTIAL_SYNTHETIC_ONLY"
+    with connect() as conn:
+        now=db_now(conn)
+    return SessionIntent(c.candidate,uuid4(),"PRELIMINARY",c.tenant,None,c.request,c.revision,0,now+90),primary,args["password"]
+
+
+def submit_login(data):
+    c,key,password=data
+    return issue(c,password,key.sign(canonical(c)))
+
+
+def count(actor):
+    with connect() as conn:
+        return conn.execute("SELECT count(*) FROM m42240.scoped_session_binding WHERE actor=%s",(actor,)).fetchone()[0]
+
+
+def budget(actor):
+    with connect() as conn:
+        row=conn.execute("SELECT attempts FROM m42240.scoped_session_budget WHERE actor=%s",(actor,)).fetchone()
+        return row[0] if row else 0
+
+
+def test_preliminary_login(preliminary):
+    c,key,password=preliminary
+    sid,bearer=submit_login(preliminary)
+    assert use(c,sid,bearer)=="PRELIMINARY_STATUS_ONLY"
+    assert count(c.actor)==1
+    with connect() as conn:
+        assert conn.execute("SELECT bearer_digest FROM m42240.session WHERE id=%s",(sid,)).fetchone()==(digest(bearer),)
+        assert conn.execute("SELECT count(*) FROM m42240.admin_role_grant WHERE actor=%s",(c.actor,)).fetchone()==(0,)
+    with pytest.raises(RecoveryDenied,match="REPLAY"): submit_login(preliminary)
+    assert count(c.actor)==1
+
+
+@pytest.mark.parametrize("role",["TENANT_ADMIN","TENANT_MEMBER"])
+def test_explicit_role_context(admin,role):
+    data=admin_intent(admin,role)
+    c,key,password=data
+    sid,bearer=submit_login(data)
+    assert use(c,sid,bearer)=="ROLE_CONTEXT_SYNTHETIC_ONLY"
+    with pytest.raises(RecoveryDenied,match="ACTION"): use(c,sid,bearer,"FINANCIAL_READ")
+
+
+def test_master_context(enrolled):
+    sample,_=enrolled
+    old,key,_,_,password=sample
+    with connect() as conn:
+        now=db_now(conn)
+    c=SessionIntent(old.master,uuid4(),"MASTER",None,None,None,0,0,now+90)
+    sid,bearer=submit_login((c,key,password))
+    assert use(c,sid,bearer)=="ROLE_CONTEXT_SYNTHETIC_ONLY"
+    with pytest.raises(RecoveryDenied,match="ACTION"): use(c,sid,bearer,"FINANCIAL_WRITE")
+
+
+@pytest.mark.parametrize("role",["MASTER","TENANT_ADMIN","TENANT_MEMBER"])
+def test_preliminary_cannot_escalate(preliminary,admin,role):
+    c,key,password=preliminary
+    elevated=replace(c,role=role,request=None,tenant=None if role=="MASTER" else admin[3],
+                     grant=None if role=="MASTER" else admin[5],revision=0)
+    with pytest.raises(RecoveryDenied): submit_login((elevated,key,password))
+    assert count(c.actor)==0
+
+
+@pytest.mark.parametrize("field",["tenant","grant","role","revision","generation","actor","nonce","expires"])
+def test_signed_scope(admin,field):
+    c,key,password=admin_intent(admin)
+    sig=key.sign(canonical(c))
+    value={"tenant":admin[4],"grant":admin[6],"role":"TENANT_MEMBER","revision":1,
+           "generation":1,"actor":admin[2],"nonce":uuid4(),"expires":0}[field]
+    with pytest.raises(RecoveryDenied): issue(replace(c,**{field:value}),password,sig)
+    assert count(c.actor)==0
+
+
+@pytest.mark.parametrize("field",["tenant","grant","role","revision","generation","actor","nonce","expires","bearer","session"])
+def test_session_scope(admin,field):
+    c,key,password=admin_intent(admin)
+    sid,bearer=submit_login((c,key,password))
+    if field=="bearer": bearer="0"*64
+    elif field=="session": sid=uuid4()
+    else:
+        value={"tenant":admin[4],"grant":admin[6],"role":"TENANT_MEMBER","revision":1,
+               "generation":1,"actor":admin[2],"nonce":uuid4(),"expires":0}[field]
+        c=replace(c,**{field:value})
+    with pytest.raises(RecoveryDenied): use(c,sid,bearer)
+
+
+@pytest.mark.parametrize("field",["grant","version","tenant","identity","email","generation","session","expiry"])
+def test_live_context_revocation(admin,field):
+    c,key,password=admin_intent(admin)
+    sid,bearer=submit_login((c,key,password))
+    sql,ident={
+       "grant":("UPDATE m42240.admin_role_grant SET revoked=true WHERE id=%s",c.grant),
+       "version":("UPDATE m42240.admin_role_grant SET revision=revision+1 WHERE id=%s",c.grant),
+       "tenant":("UPDATE m42240.tenant SET active=false WHERE id=%s",c.tenant),
+       "identity":("UPDATE m42240.identity SET active=false WHERE id=%s",c.actor),
+       "email":("UPDATE m42240.identity SET email_verified=false WHERE id=%s",c.actor),
+       "generation":("UPDATE m42240.authenticator_state SET generation=generation+1 WHERE actor=%s",c.actor),
+       "session":("UPDATE m42240.session SET revoked=true WHERE id=%s",sid),
+       "expiry":("UPDATE m42240.session SET expiry=0 WHERE id=%s",sid),
+    }[field]
+    with connect() as conn: conn.execute(sql,(ident,))
+    with pytest.raises(RecoveryDenied): use(c,sid,bearer)
+
+
+@pytest.mark.parametrize("field",["document","request","approval"])
+def test_preliminary_context_revocation(preliminary,field):
+    c,key,password=preliminary
+    sid,bearer=submit_login(preliminary)
+    with connect() as conn:
+        if field=="document":
+            conn.execute("UPDATE m42240.document SET published=false WHERE id=(SELECT document FROM m42240.request WHERE id=%s)",(c.request,))
+        elif field=="request":
+            conn.execute("UPDATE m42240.request SET state='MASTER_REVIEW' WHERE id=%s",(c.request,))
+        else:
+            conn.execute("UPDATE m42240.request SET previous_hash=%s WHERE id=%s",("f"*64,c.request))
+    with pytest.raises(RecoveryDenied): use(c,sid,bearer)
+
+
+def test_logout_isolated(admin):
+    a=admin_intent(admin); b=admin_intent(admin,"TENANT_MEMBER")
+    s1,t1=submit_login(a); s2,t2=submit_login(b)
+    assert logout(a[0],s1,t1)=="SESSION_REVOKED"
+    with pytest.raises(RecoveryDenied): use(a[0],s1,t1)
+    assert use(b[0],s2,t2)=="ROLE_CONTEXT_SYNTHETIC_ONLY"
+
+
+@pytest.mark.parametrize("flow",["reset","rotate"])
+def test_recovery_revokes_all_scopes(admin,flow):
+    a=admin_intent(admin); b=admin_intent(admin,"TENANT_MEMBER")
+    s1,t1=submit_login(a); s2,t2=submit_login(b)
+    req=command(admin) if flow=="reset" else request(admin,"ROTATE")
+    run=reset_call if flow=="reset" else replace_call
+    run(admin,req,"ISSUE");run(admin,req,"EXECUTE")
+    for data,sid,bearer in ((a,s1,t1),(b,s2,t2)):
+        with pytest.raises(RecoveryDenied): use(data[0],sid,bearer)
+    with connect() as conn:
+        assert conn.execute("SELECT revoked FROM m42240.session WHERE id IN (%s,%s)",(s1,s2)).fetchall()==[(True,),(True,)]
+
+
+def test_parallel_same_nonce(admin):
+    data=admin_intent(admin)
+    barrier=Barrier(4,timeout=10)
+    def attempt(_):
+        barrier.wait()
+        try: return submit_login(data)
+        except RecoveryDenied: return None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results=list(pool.map(attempt,range(4)))
+    assert results.count(None)==3 and count(data[0].actor)==1
+
+
+def test_cross_identity_nonce_collision(admin,preliminary):
+    a=admin_intent(admin)
+    b=(replace(preliminary[0],nonce=a[0].nonce),*preliminary[1:])
+    barrier=Barrier(2,timeout=10)
+    def attempt(data):
+        barrier.wait()
+        try: return submit_login(data)
+        except RecoveryDenied: return None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(attempt,(a,b)))
+    assert results.count(None)==1 and count(a[0].actor)+count(b[0].actor)==1
+
+
+def test_budget_and_invalid_proof(admin):
+    c,key,password=admin_intent(admin)
+    for _ in range(LIMIT+1):
+        with pytest.raises(RecoveryDenied): issue(c,password,bytes(64))
+    assert budget(c.actor)==0
+    for _ in range(LIMIT):
+        with pytest.raises(RecoveryDenied): issue(c,"incorrect-synthetic-password",key.sign(canonical(c)))
+    assert budget(c.actor)==LIMIT
+    with pytest.raises(RecoveryDenied,match="RATE_LIMIT"): submit_login((c,key,password))
+    assert count(c.actor)==0
+
+
+def test_budget_identity_wide(admin):
+    a=admin_intent(admin); b=admin_intent(admin,"TENANT_MEMBER")
+    for data in (a,b,a,b):
+        c,key,_=data
+        with pytest.raises(RecoveryDenied): issue(c,"incorrect-synthetic-password",key.sign(canonical(c)))
+    assert budget(a[0].actor)==LIMIT
+    with pytest.raises(RecoveryDenied,match="RATE_LIMIT"): submit_login(b)
+
+
+def test_rollback(admin):
+    c,key,password=admin_intent(admin)
+    sig=key.sign(canonical(c));reserve(c,sig)
+    with connect() as conn:
+        with pytest.raises(RuntimeError,match="synthetic_rollback"):
+            with conn.transaction():
+                issue_locked(conn,c,password,sig)
+                raise RuntimeError("synthetic_rollback")
+    assert count(c.actor)==0 and budget(c.actor)==1
+    assert use(c,*submit_login((c,key,password)))=="ROLE_CONTEXT_SYNTHETIC_ONLY"
+
+
+def test_foreign_key_alias(admin):
+    c,key,password=admin_intent(admin)
+    with connect() as conn:
+        conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",(public(key),admin[2]))
+    with pytest.raises(RecoveryDenied,match="KEY_OWNERSHIP"): submit_login((c,key,password))
+    assert count(c.actor)==0
+
+
+def test_legacy_session_not_accepted(admin):
+    c,key,password=admin_intent(admin)
+    with connect() as conn:
+        sid=conn.execute("SELECT id FROM m42240.session WHERE actor=%s AND role=%s",(c.actor,c.role)).fetchone()[0]
+    with pytest.raises(RecoveryDenied): use(c,sid,"a"*64)
+
+
+def test_gate(monkeypatch):
+    monkeypatch.setenv("CI_M42370_DISPOSABLE","0")
+    with pytest.raises(RuntimeError,match="M42370_DISPOSABLE_ONLY"): connect()
+
+
+@pytest.mark.parametrize("field",["password","primary"])
+def test_credential_change_without_generation(admin,field):
+    c,key,password=admin_intent(admin)
+    sid,bearer=submit_login((c,key,password))
+    with connect() as conn:
+        if field=="password":
+            conn.execute("UPDATE m42240.identity SET password_hash=%s WHERE id=%s",
+                         (HASHER.hash("different-synthetic-password"),c.actor))
+        else:
+            new=public(Ed25519PrivateKey.generate())
+            conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",(new,c.actor))
+    with pytest.raises(RecoveryDenied): use(c,sid,bearer)

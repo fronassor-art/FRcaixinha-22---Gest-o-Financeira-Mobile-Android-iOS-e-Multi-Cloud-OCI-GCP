@@ -22,6 +22,9 @@ on:
       - 'backend/tests/m42340_identity_key_ownership_disposable.py'
       - 'backend/app/m42350_initial_credential_candidate.py'
       - 'backend/app/m42360_initial_token_candidate.py'
+      - 'backend/app/m42370_session_context_candidate.py'
+      - 'backend/tests/m42370_session_context_disposable.py'
+      - 'docs/FR_FINANCE_M42370_SESSION_CONTEXT_CI.md'
       - 'docs/FR_FINANCE_M42360_INITIAL_TOKEN_CI.md'
       - 'backend/tests/m42350_initial_credential_disposable.py'
       - 'docs/FR_FINANCE_M42350_INITIAL_CREDENTIAL_CI.md'
@@ -64,6 +67,9 @@ on:
       - 'backend/tests/m42340_identity_key_ownership_disposable.py'
       - 'backend/app/m42350_initial_credential_candidate.py'
       - 'backend/app/m42360_initial_token_candidate.py'
+      - 'backend/app/m42370_session_context_candidate.py'
+      - 'backend/tests/m42370_session_context_disposable.py'
+      - 'docs/FR_FINANCE_M42370_SESSION_CONTEXT_CI.md'
       - 'docs/FR_FINANCE_M42360_INITIAL_TOKEN_CI.md'
       - 'backend/tests/m42350_initial_credential_disposable.py'
       - 'docs/FR_FINANCE_M42350_INITIAL_CREDENTIAL_CI.md'
@@ -134,6 +140,7 @@ jobs:
       CI_M42310_DISPOSABLE: '1'
       CI_M42320_DISPOSABLE: '1'
       CI_M42350_DISPOSABLE: '1'
+      CI_M42370_DISPOSABLE: '1'
       PYTHONPATH: backend
       FRCAIXINHA_CI_ISOLATED: '1'
       CI_M40700_DATABASE_URL: postgresql://postgres:only_m40700_synthetic_ci@127.0.0.1:55439/fr_m40700_disposable_ci
@@ -160,6 +167,7 @@ jobs:
           python -B -m pytest -q -p no:cacheprovider backend/tests/m42310_admin_replacement_disposable.py
           python -B -m pytest -q -p no:cacheprovider backend/tests/m42320_admin_security_integration_disposable.py
           python -B -m pytest -q -p no:cacheprovider backend/tests/m42350_initial_credential_disposable.py
+          python -B -m pytest -q -p no:cacheprovider backend/tests/m42370_session_context_disposable.py
           echo M40700_ORIGINAL_DATABASE=NEVER_CONNECTED
           echo M40700_HMAC_SECRET_COMPROMISE=NOT_REMEDIATED
           echo M40700_GUC_SPOOF_APP=NOT_REMEDIATED
