@@ -1545,3 +1545,81 @@ def test_m42420_concurrent_epoch_history(admin):
         assert m42420_history(conn,"tenant",obj)==[(1,),(2,),(3,),(4,),(5,)]
         assert context_epochs(conn,[("tenant",obj)])=="5"
         assert conn.execute("SELECT active FROM m42240.tenant WHERE id=%s",(obj,)).fetchone()==(True,)
+
+
+# M42430: independent synthetic verifier consumes actual disposable SQL rows.
+def m42430_export(conn,scope):
+    from app.m42430_security_evidence_candidate import Event,MAX_EVENTS
+    if scope.kind=="session_revocation":
+        rows=conn.execute("""SELECT 1,(extract(epoch from recorded_at)*1000000)::bigint
+          FROM m42240.session_revocation_event WHERE session_id=%s""",(scope.object_id,)).fetchall()
+    else:
+        rows=conn.execute("""SELECT epoch,(extract(epoch from recorded_at)*1000000)::bigint
+          FROM m42240.context_epoch_event WHERE kind=%s AND object_id=%s
+          ORDER BY epoch LIMIT %s""",(scope.kind,scope.object_id,MAX_EVENTS+1)).fetchall()
+    return tuple(Event(*row) for row in rows)
+
+
+def m42430_sign(key,scope,rows):
+    from app.m42430_security_evidence_candidate import snapshot,anchor_message,SignedAnchor
+    a=snapshot(scope,rows)
+    return SignedAnchor(a,key.sign(anchor_message(a)))
+
+
+def test_m42430_actual_epoch_extension_and_restore_detection(admin):
+    from app.m42430_security_evidence_candidate import Scope,verify_continuity,EvidenceDenied
+    key=Ed25519PrivateKey.generate()
+    scope=Scope(uuid4(),"tenant",admin[3])
+    with connect() as conn:
+        before=m42430_export(conn,scope)
+        previous=m42430_sign(key,scope,before)
+        conn.execute("UPDATE m42240.tenant SET active=false WHERE id=%s",(scope.object_id,))
+        conn.execute("UPDATE m42240.tenant SET active=true WHERE id=%s",(scope.object_id,))
+        rows=m42430_export(conn,scope)
+    current=m42430_sign(key,scope,rows)
+    assert len(before)==1 and len(rows)==3
+    assert verify_continuity(scope,rows,previous,current,public(key))==current.anchor
+    with pytest.raises(EvidenceDenied,match="ROLLBACK"):
+        verify_continuity(scope,before,current,previous,public(key))
+    with pytest.raises(EvidenceDenied,match="LENGTH"):
+        verify_continuity(scope,before,previous,current,public(key))
+
+
+def test_m42430_actual_revocation_evidence(http_client,admin):
+    from app.m42430_security_evidence_candidate import Scope,verify_continuity,EvidenceDenied
+    key=Ed25519PrivateKey.generate()
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    scope=Scope(uuid4(),"session_revocation",session[0])
+    with connect() as conn:
+        assert m42430_export(conn,scope)==()
+        previous=m42430_sign(key,scope,())
+    assert http_client.post("/ci/m42390/logout",json=http_action_body(data,session,"LOGOUT"),
+                            headers=auth(session)).status_code==200
+    with connect() as conn:
+        rows=m42430_export(conn,scope)
+    current=m42430_sign(key,scope,rows)
+    assert len(rows)==1
+    assert verify_continuity(scope,rows,previous,current,public(key))==current.anchor
+    with pytest.raises(EvidenceDenied,match="LENGTH"):
+        verify_continuity(scope,(),previous,current,public(key))
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+
+
+def test_m42430_concurrent_committed_history(admin):
+    from app.m42430_security_evidence_candidate import Scope,verify_continuity
+    key=Ed25519PrivateKey.generate()
+    scope=Scope(uuid4(),"tenant",admin[3])
+    with connect() as conn:
+        previous=m42430_sign(key,scope,m42430_export(conn,scope))
+    barrier=Barrier(4,timeout=10)
+    def work(_):
+        with connect() as conn:
+            barrier.wait()
+            conn.execute("UPDATE m42240.tenant SET active=NOT active WHERE id=%s",(scope.object_id,))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(work,range(4)))
+    with connect() as conn:
+        rows=m42430_export(conn,scope)
+    assert len(rows)==5
+    assert verify_continuity(scope,rows,previous,m42430_sign(key,scope,rows),public(key)).count==5
