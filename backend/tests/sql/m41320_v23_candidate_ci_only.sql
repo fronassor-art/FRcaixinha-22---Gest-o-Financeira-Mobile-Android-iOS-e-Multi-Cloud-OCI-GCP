@@ -609,17 +609,37 @@ BEGIN
  INSERT INTO public.fr_v23_member_consent(cycle_id,membership_id,acceptance_id,actor,policy_hash,joined,quotas)
  VALUES(p_cycle,m,acc,a,p_hash,p_joined,p_quotas) RETURNING id INTO cid;RETURN cid;
 END $$;
+-- M42525: internal canonical capacity calculation, shared by admission and
+-- synthetic commercial plan review. Suspension alone is not proof of a freed
+-- seat. Historical admissions in unsettled cycles remain occupied.
+CREATE FUNCTION public.fr_v23_capacity_usage(p_tenant uuid)
+RETURNS TABLE(members_used bigint,quotas_used bigint)
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+ SELECT
+ (SELECT count(*) FROM (
+  SELECT m.id FROM public.memberships m
+  WHERE m.tenant_id=p_tenant AND m.role='TENANT_MEMBER' AND m.status IN ('ATIVA','SUSPENSA')
+  UNION SELECT ad.membership_id FROM public.fr_v23_admission ad
+  JOIN public.cycles c ON c.id=ad.cycle_id WHERE c.tenant_id=p_tenant AND c.status<>'LIQUIDADO'
+ ) used),
+ (SELECT count(*) FROM public.quotas q WHERE q.tenant_id=p_tenant AND q.status='ATIVA')
+ + (SELECT coalesce(sum(ad.quotas),0) FROM public.fr_v23_admission ad
+ JOIN public.cycles c ON c.id=ad.cycle_id WHERE c.tenant_id=p_tenant AND c.status<>'LIQUIDADO');
+$$;
 CREATE FUNCTION public.fr_v23_admit(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_joined date,p_quotas int)
 RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
-DECLARE a uuid;p record;acc uuid;consent uuid;prior record;n int;lim record;
+DECLARE a uuid;p record;acc uuid;consent uuid;prior record;n int;lim record;used record;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
+ -- Recheck the authenticated actor after waiting for the serialization lock.
+ a:=public.fr_v23_actor(p_token,p_tenant,true);
  SELECT pol.*,c.start_date INTO p FROM public.fr_v23_policy pol JOIN public.cycles c ON c.id=pol.cycle_id WHERE pol.tenant_id=p_tenant AND pol.cycle_id=p_cycle AND c.status='ABERTO';
  IF NOT FOUND THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
  IF p_joined IS NULL OR p_joined<p.start_date OR p_joined>p.last_due OR p_quotas IS NULL OR p_quotas NOT BETWEEN 1 AND 400 OR p.quota_cents*p_quotas>100000000
  THEN RAISE EXCEPTION 'invalid admission' USING ERRCODE='22023'; END IF;
  SELECT x.id INTO acc FROM public.memberships m JOIN public.contract_acceptances x ON x.user_id=m.user_id AND x.tenant_id=m.tenant_id
- WHERE m.id=p_member AND m.tenant_id=p_tenant AND m.role='TENANT_MEMBER' AND m.status='ATIVA' AND x.document_id=p.document_id AND m.joined_at<=p_joined;
+ WHERE m.id=p_member AND m.tenant_id=p_tenant AND m.role='TENANT_MEMBER' AND m.status='ATIVA' AND x.document_id=p.document_id AND m.joined_at<=p_joined
+ FOR SHARE OF m,x;
  IF acc IS NULL THEN RAISE EXCEPTION 'member acceptance missing' USING ERRCODE='42501'; END IF;
  SELECT c.id INTO consent FROM public.fr_v23_member_consent c JOIN public.memberships m ON m.id=c.membership_id
  WHERE c.cycle_id=p_cycle AND c.membership_id=p_member AND c.actor=m.user_id AND c.acceptance_id=acc
@@ -629,14 +649,9 @@ BEGIN
  RETURN (SELECT count(*)::int FROM public.contributions WHERE cycle_id=p_cycle AND membership_id=p_member); END IF;
  IF consent IS NULL THEN RAISE EXCEPTION 'specific cycle consent missing' USING ERRCODE='42501'; END IF;
  SELECT * INTO lim FROM public.fr_v23_license(p_tenant,a);
- -- Count legacy active seats/quotas conservatively as well as V2.3 admissions;
- -- do not infer released capacity from suspension or cancellation of a member with an open admission.
- IF (SELECT count(*) FROM (
-  SELECT m.id FROM public.memberships m WHERE m.tenant_id=p_tenant AND m.role='TENANT_MEMBER' AND m.status='ATIVA'
-  UNION SELECT ad.membership_id FROM public.fr_v23_admission ad JOIN public.cycles c ON c.id=ad.cycle_id WHERE c.tenant_id=p_tenant AND c.status<>'LIQUIDADO'
- ) used)>lim.members_limit
- OR (SELECT count(*) FROM public.quotas q WHERE q.tenant_id=p_tenant AND q.status='ATIVA')
- + (SELECT coalesce(sum(ad.quotas),0) FROM public.fr_v23_admission ad JOIN public.cycles c ON c.id=ad.cycle_id WHERE c.tenant_id=p_tenant AND c.status<>'LIQUIDADO')+p_quotas>lim.quotas_limit
+ -- Conservative CI fence, not a new commercial entitlement or release rule.
+ SELECT * INTO STRICT used FROM public.fr_v23_capacity_usage(p_tenant);
+ IF used.members_used>lim.members_limit OR used.quotas_used+p_quotas>lim.quotas_limit
  THEN RAISE EXCEPTION 'capacity' USING ERRCODE='23514'; END IF;
  INSERT INTO public.fr_v23_admission(cycle_id,membership_id,acceptance_id,consent_id,joined,quotas) VALUES(p_cycle,p_member,acc,consent,p_joined,p_quotas);
  INSERT INTO public.contributions(tenant_id,cycle_id,membership_id,competence,due_date,amount_due)

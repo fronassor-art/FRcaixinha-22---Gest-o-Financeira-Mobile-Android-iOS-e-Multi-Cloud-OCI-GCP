@@ -155,6 +155,45 @@ async def main():
             await bind_invite(extras[0],member_id=mb,status=403)
             assert (await post("/cycles",payload))["cycle_id"]==c
             await owner.execute("UPDATE public.saas_license_entitlements SET status='ACTIVE' WHERE id=$1",ent)
+            # M42525: a suspended legacy member with no cycle admission still
+            # occupies a seat. A second cycle must not count the same member twice.
+            base_usage=await owner.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",t)
+            assert tuple(base_usage)==(2,4)
+            assert tuple(await owner.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",other))==(0,0)
+            async with pool.acquire() as app_conn:
+                try:
+                    await app_conn.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",t)
+                except asyncpg.InsufficientPrivilegeError: pass
+                else: raise AssertionError("private capacity helper exposed to app role")
+            # Synthetic changes are confined to the existing disposable owner
+            # transaction, rolled back before the real API concurrency test.
+            tx=owner.transaction()
+            await tx.start()
+            try:
+                await owner.execute("UPDATE public.memberships SET status='SUSPENSA' WHERE id=$1",mb)
+                assert tuple(await owner.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",t))==(2,4)
+                limit=await owner.fetchval("SELECT members_limit FROM public.fr_v23_license($1,$2)",t,admin)
+                assert 2<=limit<=200
+                for _ in range(limit-1):
+                    synthetic=await user()
+                    await owner.execute("INSERT INTO public.memberships(tenant_id,user_id,role,status) VALUES($1,$2,'TENANT_MEMBER','SUSPENSA')",t,synthetic)
+                assert tuple(await owner.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",t))==(limit+1,4)
+                before=await owner.fetchval("SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=$1",UUID(extras[0]))
+                try:
+                    async with owner.transaction():
+                        await owner.fetchval("SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6)",
+                            h["Authorization"].split()[1],t,UUID(extras[0]),ma,date(2027,1,10),36)
+                except asyncpg.CheckViolationError as exc:
+                    assert "capacity" in str(exc)
+                else: raise AssertionError("suspended seats released without evidence")
+                assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=$1",UUID(extras[0]))==before
+                assert await owner.fetchval("SELECT count(*) FROM public.contributions WHERE cycle_id=$1",UUID(extras[0]))==0
+                # Existing admission replay preserves obligations, does not claim a new seat.
+                assert await owner.fetchval("SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6)",
+                    h["Authorization"].split()[1],t,UUID(c),ma,date(2027,1,10),2)==11
+            finally:
+                await tx.rollback()
+            assert tuple(await owner.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",t))==(2,4)
             outcomes=await asyncio.gather(*[client.post(prefix+f"/cycles/{ec}/admissions",json={**admission,"quotas":36},headers=h) for ec in extras])
             assert sorted(x.status_code for x in outcomes)==[200,409],[(x.status_code,x.text) for x in outcomes]
             assert await owner.fetchval("SELECT sum(ad.quotas) FROM public.fr_v23_admission ad JOIN public.cycles c ON c.id=ad.cycle_id WHERE c.tenant_id=$1",t)==40

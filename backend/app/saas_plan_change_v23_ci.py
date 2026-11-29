@@ -43,18 +43,12 @@ def _stamp(t):
     return _instant(t).isoformat(timespec="microseconds")
 
 def _capacity(conn,tenant):
-    # Same conservative active/open-obligation fence as fr_v23_admit; pending
-    # invitations alone never consume a place under V2.3 3.4.
-    members=conn.execute(
-        "SELECT count(*) FROM (SELECT m.id FROM public.memberships m WHERE m.tenant_id=%s "
-        "AND m.role='TENANT_MEMBER' AND m.status='ATIVA' UNION SELECT a.membership_id "
-        "FROM public.fr_v23_admission a JOIN public.cycles c ON c.id=a.cycle_id "
-        "WHERE c.tenant_id=%s AND c.status<>'LIQUIDADO') u",(tenant,tenant)).fetchone()[0]
-    quotas=conn.execute("SELECT (SELECT count(*) FROM public.quotas WHERE tenant_id=%s AND status='ATIVA') "
-                       "+(SELECT coalesce(sum(a.quotas),0) FROM public.fr_v23_admission a "
-                       "JOIN public.cycles c ON c.id=a.cycle_id WHERE c.tenant_id=%s AND c.status<>'LIQUIDADO')",
-                       (tenant,tenant)).fetchone()[0]
-    return members,quotas
+    # Same private canonical calculation as fr_v23_admit. This is used only
+    # by the existing guarded disposable owner transaction; no app grant.
+    return conn.execute(
+        "SELECT members_used,quotas_used FROM public.fr_v23_capacity_usage(%s)",
+        (tenant,)).fetchone()
+
 
 def _decision(current,target,members,quotas,ml,ql,total):
     if current not in RANK or target not in RANK or current==target:
