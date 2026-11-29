@@ -282,7 +282,7 @@ def charge_locked(conn,actor,now):
         conn.execute("UPDATE m42240.scoped_session_budget SET attempts=attempts+1,last_seen=%s WHERE actor=%s",(now,actor))
 
 
-def issue_locked(conn,c,password,signature):
+def issue_locked(conn,c,password,signature,*,reserved_sid=None):
     gate()
     attest(conn)
     if type(password) is not str or not 16<=len(password)<=256:
@@ -297,7 +297,7 @@ def issue_locked(conn,c,password,signature):
             raise RecoveryDenied("M42370_PASSWORD") from None
         if conn.execute("SELECT 1 FROM m42240.scoped_session_binding WHERE nonce=%s",(c.nonce,)).fetchone():
             raise RecoveryDenied("M42370_REPLAY")
-        sid,bearer=uuid4(),secrets.token_hex(32)
+        sid,bearer=(uuid4() if reserved_sid is None else reserved_sid),secrets.token_hex(32)
         conn.execute("INSERT INTO m42240.session VALUES(%s,%s,%s,%s,%s,false)",
                      (sid,c.actor,digest(bearer),c.role,c.expires))
         # A global unique nonce protects against cross-identity concurrent reuse.
@@ -1489,9 +1489,10 @@ def test_m42420_existing_login_acl(index):
     login,password,role=ROLES[index]
     tables=("context_epoch","context_epoch_event","session_revocation_event",
             "scoped_session_binding","login_challenge_session","session_request_claim",
-            "login_challenge","login_challenge_claim","scoped_session_budget","m42490_receipt")
+            "login_challenge","login_challenge_claim","scoped_session_budget","m42490_receipt",
+            "m42500_issuance_pin","m42500_issuance_receipt","m42500_revocation_outbox","m42500_publication_ack")
     functions=("guard_epoch_head","record_epoch_event","record_session_revocation",
-               "bump_context_epoch","guard_session_monotonic")
+               "bump_context_epoch","guard_session_monotonic","m42500_enqueue_revocation")
     # Resolve OIDs in the already attested disposable owner connection.
     # Name-based privilege introspection under a NOINHERIT login itself
     # requires schema USAGE. Never grant that privilege just to run a test.
@@ -1926,3 +1927,338 @@ def test_m42490_concurrent_nonce_exactly_one_commit(http_client,admin):
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert list(pool.map(work,range(4))).count("ROLE_CONTEXT_SYNTHETIC_ONLY")==1
     assert m42490_counts(session[0],params[3])==(1,1)
+
+
+# M42500: same PG18 disposable fixture; no production schema or service.
+DDL += """
+CREATE TABLE m42240.m42500_issuance_pin(
+ nonce uuid PRIMARY KEY REFERENCES m42240.login_challenge,
+ session_id uuid NOT NULL UNIQUE, binding bytea NOT NULL CHECK(octet_length(binding)=32)
+);
+CREATE TABLE m42240.m42500_issuance_receipt(
+ nonce uuid PRIMARY KEY REFERENCES m42240.login_challenge_session,
+ session_id uuid NOT NULL UNIQUE REFERENCES m42240.session,
+ binding bytea NOT NULL CHECK(octet_length(binding)=32)
+);
+CREATE TABLE m42240.m42500_revocation_outbox(
+ session_id uuid PRIMARY KEY REFERENCES m42240.session_revocation_event,
+ recorded_at timestamptz NOT NULL
+);
+CREATE TABLE m42240.m42500_publication_ack(
+ session_id uuid PRIMARY KEY REFERENCES m42240.m42500_revocation_outbox,
+ evidence bytea NOT NULL CHECK(octet_length(evidence)=32)
+);
+CREATE FUNCTION m42240.m42500_enqueue_revocation() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog AS $m42500$
+BEGIN
+ INSERT INTO m42240.m42500_revocation_outbox VALUES(NEW.session_id,NEW.recorded_at);
+ RETURN NEW;
+END $m42500$;
+REVOKE ALL ON FUNCTION m42240.m42500_enqueue_revocation() FROM PUBLIC,
+ m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42500_enqueue AFTER INSERT ON m42240.session_revocation_event
+ FOR EACH ROW EXECUTE FUNCTION m42240.m42500_enqueue_revocation();
+"""
+for _table in ("m42500_issuance_pin","m42500_issuance_receipt",
+               "m42500_revocation_outbox","m42500_publication_ack"):
+    DDL += f"""
+REVOKE ALL ON m42240.{_table} FROM PUBLIC,m40680_auth,m40650_app,
+ m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42500_rows BEFORE UPDATE OR DELETE ON m42240.{_table}
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42500_truncate BEFORE TRUNCATE ON m42240.{_table}
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+"""
+
+
+def m42500_bind(evidence,c):
+    """Internal CI provisioning, not a client-controlled pin or real signer."""
+    from app.m42500_issuance_candidate import issuance_digest
+    from app.m42430_security_evidence_candidate import EvidenceDenied
+    binding=issuance_digest(evidence,c)
+    sid=evidence.pin.session
+    try:
+        with connect() as conn:
+            with conn.transaction():
+                _,fingerprint,now,keys=context(conn,c,include_keys=True)
+                row=conn.execute("""SELECT actor,intent_digest,context_hash,created,deadline
+                    FROM m42240.login_challenge WHERE nonce=%s FOR UPDATE""",(c.nonce,)).fetchone()
+                if (not row or row[:3]!=(c.actor,sha256(canonical(c)).hexdigest(),fingerprint)
+                        or not row[3]<=now<row[4]
+                        or conn.execute("SELECT 1 FROM m42240.login_challenge_claim WHERE nonce=%s",(c.nonce,)).fetchone()
+                        or conn.execute("SELECT 1 FROM m42240.session WHERE id=%s",(sid,)).fetchone()):
+                    raise RecoveryDenied("M42500_CHALLENGE")
+                evidence.verify(keys,sid,lambda scope:m42430_export(conn,scope))
+                if conn.execute("""INSERT INTO m42240.m42500_issuance_pin VALUES(%s,%s,%s)
+                    ON CONFLICT DO NOTHING RETURNING nonce""",(c.nonce,sid,binding)).fetchone()!=(c.nonce,):
+                    raise RecoveryDenied("M42500_PIN_EXISTS")
+    except EvidenceDenied:
+        raise RecoveryDenied("M42500_TRUST_DENIED") from None
+
+
+def m42500_redeem(evidence,c,password,signature,*,before_commit=None,after_commit=None):
+    from app.m42500_issuance_candidate import issuance_digest
+    from app.m42430_security_evidence_candidate import EvidenceDenied
+    binding=issuance_digest(evidence,c)
+    sid=evidence.pin.session
+    denied=None
+    result=None
+    try:
+        with connect() as conn:
+            with conn.transaction():
+                a,fingerprint,now,keys=context(conn,c,include_keys=True)
+                possession(c,a,signature)
+                row=conn.execute("""SELECT actor,intent_digest,context_hash,created,deadline
+                    FROM m42240.login_challenge WHERE nonce=%s FOR UPDATE""",(c.nonce,)).fetchone()
+                if (not row or row[:3]!=(c.actor,sha256(canonical(c)).hexdigest(),fingerprint)
+                        or not row[3]<=now<row[4]):
+                    raise RecoveryDenied("M42500_CHALLENGE")
+                if conn.execute("SELECT session_id,binding FROM m42240.m42500_issuance_pin WHERE nonce=%s",
+                                (c.nonce,)).fetchone()!=(sid,binding):
+                    raise RecoveryDenied("M42500_PIN")
+                if conn.execute("SELECT 1 FROM m42240.login_challenge_claim WHERE nonce=%s",(c.nonce,)).fetchone():
+                    raise RecoveryDenied("M42380_REPLAY")
+                export=lambda scope:m42430_export(conn,scope)
+                evidence.verify(keys,sid,export)
+                charge_locked(conn,c.actor,now)
+                conn.execute("INSERT INTO m42240.login_challenge_claim VALUES(%s,%s)",(c.nonce,now))
+                try:
+                    with conn.transaction():
+                        result=issue_locked(conn,c,password,signature,reserved_sid=sid)
+                        conn.execute("INSERT INTO m42240.login_challenge_session VALUES(%s,%s)",(c.nonce,sid))
+                        evidence.verify(keys,sid,export)
+                        conn.execute("INSERT INTO m42240.m42500_issuance_receipt VALUES(%s,%s,%s)",
+                                     (c.nonce,sid,binding))
+                        if not row[3]<=db_now(conn)<row[4]:
+                            raise RecoveryDenied("M42500_EXPIRED")
+                except (RecoveryDenied,EvidenceDenied) as exc:
+                    denied=exc
+                    result=None
+                if before_commit is not None:
+                    before_commit()
+        if denied is not None:
+            raise RecoveryDenied("M42500_REDEEM_DENIED") from None
+        if after_commit is not None:
+            after_commit()
+        return result
+    except EvidenceDenied:
+        raise RecoveryDenied("M42500_TRUST_DENIED") from None
+
+
+def m42500_reconcile(evidence,c):
+    from app.m42500_issuance_candidate import issuance_digest
+    binding=issuance_digest(evidence,c)
+    with connect() as conn:
+        row=conn.execute("SELECT session_id,binding FROM m42240.m42500_issuance_receipt WHERE nonce=%s",
+                         (c.nonce,)).fetchone()
+    if row is None:
+        return "UNKNOWN"
+    if row!=(evidence.pin.session,binding):
+        raise RecoveryDenied("M42500_RECEIPT")
+    return "COMMITTED_EVIDENCE_ONLY"
+
+
+def m42500_ack(evidence,store):
+    """Internal evidence-only reconciliation of committed outbox, not a signer."""
+    from app.m42500_issuance_candidate import verify_publication
+    from app.m42430_security_evidence_candidate import EvidenceDenied
+    sid=evidence.pin.session
+    binding=next(b for b in evidence.pin.bindings if b.scope.kind=="session_revocation")
+    if evidence._stores[binding.scope] is not store:
+        raise RecoveryDenied("M42500_REGISTRY")
+    try:
+        with connect() as conn:
+            with conn.transaction():
+                row=conn.execute("""SELECT o.recorded_at=e.recorded_at
+                  FROM m42240.m42500_revocation_outbox o
+                  JOIN m42240.session_revocation_event e USING(session_id)
+                  WHERE o.session_id=%s FOR UPDATE OF o""",(sid,)).fetchone()
+                if row!=(True,):
+                    raise RecoveryDenied("M42500_OUTBOX")
+                events=m42430_export(conn,binding.scope)
+                proof=verify_publication(store,binding.scope,events,binding.digest)
+                existing=conn.execute("SELECT evidence FROM m42240.m42500_publication_ack WHERE session_id=%s",
+                                      (sid,)).fetchone()
+                if existing is None:
+                    conn.execute("INSERT INTO m42240.m42500_publication_ack VALUES(%s,%s)",(sid,proof))
+                elif existing!=(proof,):
+                    raise RecoveryDenied("M42500_ACK_CONFLICT")
+        return "PUBLICATION_EVIDENCE_ONLY"
+    except EvidenceDenied:
+        raise RecoveryDenied("M42500_PUBLICATION_DENIED") from None
+
+
+def m42500_fixture(data):
+    from app.m42430_security_evidence_candidate import Scope,_scope
+    from app.m42450_trust_state_candidate import TrustState,state_digest
+    from app.m42460_trust_journal_candidate import Journal,JournaledTrustStore
+    from app.m42490_locked_evidence_candidate import Binding,LockedPin,LockedEvidence
+    from test_m42460_trust_journal_candidate import MemoryBackend,MemoryWitness,pub
+    c,_,_=data
+    sid,deployment=uuid4(),uuid4()
+    stores,authorities={},{}
+    with connect() as conn:
+        with conn.transaction():
+            _,_,_,keys=context(conn,c,include_keys=True)
+            scopes=tuple(sorted(tuple(Scope(deployment,k,o) for k,o in keys)
+                                +(Scope(deployment,"session_revocation",sid),),key=_scope))
+            for scope in scopes:
+                a,w,floor=(Ed25519PrivateKey.generate() for _ in range(3))
+                rows=m42430_export(conn,scope)
+                state=TrustState(scope,0,pub(a),pub(w),m42430_sign(a,scope,rows),(pub(a),pub(w)))
+                raw=MemoryBackend(scope,Journal(state_digest(state),state))
+                witness=MemoryWitness(raw,floor)
+                store=JournaledTrustStore(scope,state_digest(state),raw,witness,pub(floor))
+                stores[scope]=store
+                authorities[scope.kind]=(scope,a,w,floor,raw,witness,store)
+    pin=LockedPin(deployment,sid,tuple(Binding(scope,store._digest(store.inspect(scope)))
+                                      for scope,store in stores.items()))
+    evidence=LockedEvidence(stores,pin)
+    m42500_bind(evidence,c)
+    return evidence,authorities
+
+
+def m42500_params(data):
+    c,key,password=data
+    return c,password,key.sign(canonical(c))
+
+
+def m42500_counts(c):
+    with connect() as conn:
+        return tuple(conn.execute("SELECT count(*) FROM m42240."+table+" WHERE nonce=%s",
+            (c.nonce,)).fetchone()[0] for table in ("login_challenge_claim",
+                "login_challenge_session","m42500_issuance_receipt"))
+
+
+@pytest.mark.parametrize("role",["TENANT_ADMIN","TENANT_MEMBER"])
+def test_m42500_http_issuance_and_action(http_client,admin,role):
+    from fastapi.testclient import TestClient
+    from app.m42390_http_session_candidate import create_ci_app
+    data=http_challenge(http_client,admin_intent(admin,role))
+    evidence,_=m42500_fixture(data)
+    app=create_ci_app(issue=request_challenge,redeem=lambda *a:m42500_redeem(evidence,*a),
+                       session_action=lambda *a:m42490_action(evidence,*a))
+    with TestClient(app,base_url="https://testserver") as client:
+        session=http_login(client,data)
+        assert session[0]==evidence.pin.session
+        assert client.post("/ci/m42390/context",json=http_action_body(data,session),
+                           headers=auth(session)).status_code==200
+        denied(client.post("/ci/m42390/login",json=http_login_body(data)))
+    assert m42500_counts(data[0])==(1,1,1)
+    assert m42500_reconcile(evidence,data[0])=="COMMITTED_EVIDENCE_ONLY"
+
+
+@pytest.mark.parametrize("mode",["wrong_password","wrong_signature","witness_down","pin_changed"])
+def test_m42500_denied_issuance(http_client,admin,mode):
+    data=http_challenge(http_client,admin_intent(admin))
+    evidence,auths=m42500_fixture(data)
+    c,password,sig=m42500_params(data)
+    if mode=="wrong_password": password="synthetic-incorrect-password"
+    elif mode=="wrong_signature": sig=bytes(64)
+    elif mode=="witness_down": auths["tenant"][5].mode="down"
+    else:
+        scope,a,w,floor,raw,witness,store=auths["tenant"]
+        from app.m42450_trust_state_candidate import state_digest
+        state=store.read(scope)
+        assert store.compare_and_swap(scope,state_digest(state),replace(state,revision=1))
+    with pytest.raises(RecoveryDenied):
+        m42500_redeem(evidence,c,password,sig)
+    assert m42500_counts(c)==((1,0,0) if mode=="wrong_password" else (0,0,0))
+    assert m42500_reconcile(evidence,c)=="UNKNOWN"
+
+
+@pytest.mark.parametrize("stage",["before","after"])
+def test_m42500_lost_response_no_bearer_recovery(http_client,admin,stage):
+    data=http_challenge(http_client,admin_intent(admin))
+    evidence,_=m42500_fixture(data)
+    def broken(): raise OSError("synthetic response loss")
+    with pytest.raises(OSError):
+        m42500_redeem(evidence,*m42500_params(data),**{stage+"_commit":broken})
+    assert m42500_counts(data[0])==((0,0,0) if stage=="before" else (1,1,1))
+    assert m42500_reconcile(evidence,data[0])==("UNKNOWN" if stage=="before" else "COMMITTED_EVIDENCE_ONLY")
+    if stage=="after":
+        with pytest.raises(RecoveryDenied):
+            m42500_redeem(evidence,*m42500_params(data))
+
+
+def test_m42500_concurrent_redemption(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    evidence,_=m42500_fixture(data)
+    barrier=Barrier(4,timeout=10)
+    def work(_):
+        barrier.wait()
+        try:
+            return m42500_redeem(evidence,*m42500_params(data))
+        except RecoveryDenied:
+            return None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results=list(pool.map(work,range(4)))
+    assert sum(x is not None for x in results)==1
+    assert m42500_counts(data[0])==(1,1,1)
+
+
+def test_m42500_no_repin_or_missing_pin(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    evidence,_=m42500_fixture(data)
+    with pytest.raises(RecoveryDenied,match="PIN_EXISTS"):
+        m42500_bind(evidence,data[0])
+    other=http_challenge(http_client,admin_intent(admin))
+    with pytest.raises(RecoveryDenied,match="PIN"):
+        m42500_redeem(evidence,*m42500_params(other))
+
+
+def test_m42500_publication_and_ack(http_client,admin):
+    from app.m42450_trust_state_candidate import Advance
+    from app.m42440_anchor_freshness_candidate import witness_message
+    data=http_challenge(http_client,admin_intent(admin))
+    evidence,auths=m42500_fixture(data)
+    session=m42500_redeem(evidence,*m42500_params(data))
+    scope,a,w,floor,raw,witness,store=auths["session_revocation"]
+    with pytest.raises(RecoveryDenied,match="OUTBOX"):
+        m42500_ack(evidence,store)
+    assert m42490_action(evidence,*m42490_params(data,session,"LOGOUT"))=="SESSION_REVOKED"
+    with pytest.raises(RecoveryDenied,match="PUBLICATION_DENIED"):
+        m42500_ack(evidence,store)
+    with connect() as conn:
+        rows=m42430_export(conn,scope)
+    # Explicit synthetic publisher proves continuity using the prior pinned
+    # journal and independent freshness signature, after SQL commit only.
+    op=Advance(store,scope)
+    head=m42430_sign(a,scope,rows)
+    op.accept(rows,head,w.sign(witness_message(op.challenge,head)))
+    assert m42500_ack(evidence,store)=="PUBLICATION_EVIDENCE_ONLY"
+    assert m42500_ack(evidence,store)=="PUBLICATION_EVIDENCE_ONLY"
+    with connect() as conn:
+        assert conn.execute("SELECT count(*) FROM m42240.m42500_publication_ack WHERE session_id=%s",
+                            (session[0],)).fetchone()==(1,)
+    with pytest.raises(RecoveryDenied):
+        m42490_action(evidence,*m42490_params(data,session))
+
+
+def test_m42500_revocation_outbox_rollback(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    evidence,auths=m42500_fixture(data)
+    session=m42500_redeem(evidence,*m42500_params(data))
+    def broken(): raise OSError("synthetic")
+    with pytest.raises(OSError):
+        m42490_action(evidence,*m42490_params(data,session,"LOGOUT"),before_commit=broken)
+    with connect() as conn:
+        assert conn.execute("SELECT count(*) FROM m42240.m42500_revocation_outbox WHERE session_id=%s",
+                            (session[0],)).fetchone()==(0,)
+    assert m42490_action(evidence,*m42490_params(data,session))=="ROLE_CONTEXT_SYNTHETIC_ONLY"
+
+
+def test_m42500_password_recovery_enqueues_all_sessions(http_client,admin):
+    first=http_challenge(http_client,admin_intent(admin))
+    second=http_challenge(http_client,admin_intent(admin,"TENANT_MEMBER"))
+    a,_=m42500_fixture(first);b,_=m42500_fixture(second)
+    s1=m42500_redeem(a,*m42500_params(first));s2=m42500_redeem(b,*m42500_params(second))
+    req=command(admin)
+    reset_call(admin,req,"ISSUE");reset_call(admin,req,"EXECUTE")
+    with connect() as conn:
+        for sid,_ in (s1,s2):
+            assert conn.execute("SELECT count(*) FROM m42240.m42500_revocation_outbox WHERE session_id=%s",
+                                (sid,)).fetchone()==(1,)
+    for e,d,session in ((a,first,s1),(b,second,s2)):
+        with pytest.raises(RecoveryDenied):
+            m42490_action(e,*m42490_params(d,session))
