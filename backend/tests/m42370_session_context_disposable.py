@@ -289,6 +289,7 @@ def redeem_challenge(c,password,signature):
             try:
                 with conn.transaction():
                     result=issue_locked(conn,c,password,signature)
+                    conn.execute("INSERT INTO m42240.login_challenge_session VALUES(%s,%s)",(c.nonce,result[0]))
                     if not row[3]<=db_now(conn)<row[4]:
                         raise RecoveryDenied("M42380_EXPIRED")
             except RecoveryDenied as exc:
@@ -296,6 +297,66 @@ def redeem_challenge(c,password,signature):
                 result=None
     if denied is not None:
         raise denied
+    return result
+
+
+
+
+# M42390: request proof and HTTP boundary use the same disposable fixture.
+DDL += """
+CREATE TABLE m42240.login_challenge_session(
+ nonce uuid PRIMARY KEY REFERENCES m42240.login_challenge_claim,
+ session_id uuid NOT NULL UNIQUE REFERENCES m42240.session
+);
+REVOKE ALL ON m42240.login_challenge_session
+ FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42390_origin_rows BEFORE UPDATE OR DELETE ON m42240.login_challenge_session
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42390_origin_truncate BEFORE TRUNCATE ON m42240.login_challenge_session
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TABLE m42240.session_request_claim(
+ session_id uuid NOT NULL REFERENCES m42240.session,
+ nonce uuid NOT NULL, action text NOT NULL CHECK(action IN ('CONTEXT_READ','LOGOUT')),
+ claimed_at bigint NOT NULL, PRIMARY KEY(session_id,nonce)
+);
+REVOKE ALL ON m42240.session_request_claim
+ FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42390_request_rows BEFORE UPDATE OR DELETE ON m42240.session_request_claim
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42390_request_truncate BEFORE TRUNCATE ON m42240.session_request_claim
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+"""
+
+
+def http_session_action(c,sid,bearer,nonce,action,signature):
+    from app.m42390_http_session_candidate import gate as http_gate,session_proof
+    http_gate()
+    proof=session_proof(c,sid,bearer,nonce,action)
+    with connect() as conn:
+        with conn.transaction():
+            verify_session(conn,c,sid,bearer)
+            a,scope,now=context(conn,c)
+            # Reject historical direct issuance even if its bearer is valid.
+            origin=conn.execute("""SELECT 1 FROM m42240.login_challenge q
+                JOIN m42240.login_challenge_session h ON h.nonce=q.nonce
+                WHERE q.nonce=%s AND q.actor=%s AND q.intent_digest=%s AND q.context_hash=%s AND h.session_id=%s""",
+                (c.nonce,c.actor,sha256(canonical(c)).hexdigest(),scope,sid)).fetchone()
+            if not origin or type(signature) is not bytes or len(signature)!=64:
+                raise RecoveryDenied("M42390_PROOF")
+            try:
+                Ed25519PublicKey.from_public_bytes(a[4]).verify(signature,proof)
+            except (InvalidSignature,ValueError):
+                raise RecoveryDenied("M42390_PROOF") from None
+            if conn.execute("""INSERT INTO m42240.session_request_claim VALUES(%s,%s,%s,%s)
+                ON CONFLICT DO NOTHING RETURNING nonce""",(sid,nonce,action,now)).fetchone()!=(nonce,):
+                raise RecoveryDenied("M42390_REPLAY")
+            if action=="LOGOUT":
+                conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(sid,))
+                result="SESSION_REVOKED"
+            else:
+                result="PRELIMINARY_STATUS_ONLY" if c.role=="PRELIMINARY" else "ROLE_CONTEXT_SYNTHETIC_ONLY"
+            if db_now(conn)>=c.expires:
+                raise RecoveryDenied("M42390_EXPIRED")
     return result
 
 
@@ -710,3 +771,241 @@ def test_m42380_gate(admin,monkeypatch):
     data=admin_intent(admin)
     monkeypatch.setenv("CI_M42370_DISPOSABLE","0")
     with pytest.raises(RuntimeError,match="DISPOSABLE_ONLY"): server_challenge(data)
+
+
+@pytest.fixture
+def http_client():
+    from fastapi.testclient import TestClient
+    from app.m42390_http_session_candidate import create_ci_app
+    with TestClient(create_ci_app(issue=request_challenge,redeem=redeem_challenge,
+                    session_action=http_session_action),base_url="https://testserver") as client:
+        yield client
+
+
+def http_challenge(client,data):
+    from app.m42390_http_session_candidate import intent_wire,intent_from_wire,PREFIX
+    c,key,password=data
+    r=client.post(PREFIX+"/challenge",json={"intent":intent_wire(c),
+        "signature":key.sign(challenge_request_message(c)).hex()})
+    assert r.status_code==201 and r.headers["cache-control"]=="no-store"
+    assert set(r.json())=={"intent","mode"}
+    return intent_from_wire(r.json()["intent"]),key,password
+
+
+def http_login_body(data):
+    from app.m42390_http_session_candidate import intent_wire
+    c,key,password=data
+    return {"intent":intent_wire(c),"password":password,"signature":key.sign(canonical(c)).hex()}
+
+
+def http_login(client,data):
+    r=client.post("/ci/m42390/login",json=http_login_body(data))
+    assert r.status_code==201 and r.headers["cache-control"]=="no-store"
+    assert set(r.json())=={"session","bearer","mode"}
+    from uuid import UUID
+    return UUID(r.json()["session"]),r.json()["bearer"]
+
+
+def http_action_body(data,session,action="CONTEXT_READ",nonce=None):
+    from app.m42390_http_session_candidate import intent_wire,session_proof
+    c,key,_=data
+    sid,bearer=session
+    nonce=nonce or uuid4()
+    return {"intent":intent_wire(c),"session":str(sid),"request_nonce":str(nonce),
+            "signature":key.sign(session_proof(c,sid,bearer,nonce,action)).hex()}
+
+
+def auth(session):
+    return {"Authorization":"Bearer "+session[1]}
+
+
+def denied(r,status=401):
+    assert r.status_code==status
+    assert r.json()=={"error":{400:"invalid_request",401:"denied",503:"unavailable"}[status]}
+    assert r.headers["cache-control"]=="no-store"
+
+
+@pytest.mark.parametrize("role",["TENANT_ADMIN","TENANT_MEMBER"])
+def test_m42390_http_lifecycle(http_client,admin,role):
+    data=http_challenge(http_client,admin_intent(admin,role))
+    session=http_login(http_client,data)
+    body=http_action_body(data,session)
+    r=http_client.post("/ci/m42390/context",json=body,headers=auth(session))
+    assert r.json()=={"status":"ROLE_CONTEXT_SYNTHETIC_ONLY","mode":"SYNTHETIC_ONLY"}
+    denied(http_client.post("/ci/m42390/context",json=body,headers=auth(session)))
+    logout_body=http_action_body(data,session,"LOGOUT")
+    assert http_client.post("/ci/m42390/logout",json=logout_body,headers=auth(session)).json()["status"]=="SESSION_REVOKED"
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+
+
+def test_m42390_preliminary(http_client,preliminary):
+    data=http_challenge(http_client,preliminary)
+    session=http_login(http_client,data)
+    r=http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session))
+    assert r.json()=={"status":"PRELIMINARY_STATUS_ONLY","mode":"SYNTHETIC_ONLY"}
+
+
+def test_m42390_master(http_client,enrolled):
+    old,key,_,_,password=enrolled[0]
+    with connect() as conn: now=db_now(conn)
+    data=http_challenge(http_client,(SessionIntent(old.master,uuid4(),"MASTER",None,None,None,0,0,now+90),key,password))
+    session=http_login(http_client,data)
+    assert http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)).json()["status"]=="ROLE_CONTEXT_SYNTHETIC_ONLY"
+
+
+def test_m42390_no_client_nonce(http_client,admin):
+    denied(http_client.post("/ci/m42390/login",json=http_login_body(admin_intent(admin))))
+    assert budget(admin[0])==0
+
+
+def test_m42390_old_session(http_client,admin):
+    data=admin_intent(admin)
+    session=submit_login(data)
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+
+
+@pytest.mark.parametrize("field",["missing","duplicate","bad_signature","wrong_role","bool_revision","bad_uuid",
+    "extra","oversize","bad_json","nan","bad_utf8","array","deep_json"])
+def test_m42390_wire_rejection(http_client,admin,field):
+    import json
+    body=http_login_body(admin_intent(admin))
+    if field=="missing": del body["password"]
+    elif field=="bad_signature": body["signature"]="g"*128
+    elif field=="wrong_role": body["intent"]["role"]="ROOT"
+    elif field=="bool_revision": body["intent"]["revision"]=False
+    elif field=="bad_uuid": body["intent"]["actor"]="not-a-uuid"
+    elif field=="extra": body["tenant"]="injected"
+    raw=json.dumps(body).encode()
+    if field=="duplicate": raw=raw[:-1]+b',"password":"duplicate"}'
+    elif field=="oversize": raw=b" "*4097
+    elif field=="bad_json": raw=b"{"
+    elif field=="nan": raw=b'{"intent":NaN}'
+    elif field=="bad_utf8": raw=b'{"intent":"\xff"}'
+    elif field=="array": raw=b"[]"
+    elif field=="deep_json": raw=b"["*1500+b"]"*1500
+    denied(http_client.post("/ci/m42390/login",content=raw,headers={"Content-Type":"application/json"}),400)
+    assert budget(admin[0])==0
+
+
+@pytest.mark.parametrize("kind",["query","cookie","origin","encoding","wrong_type","wrong_host","http","duplicate_type"])
+def test_m42390_transport_shape(http_client,admin,kind):
+    import json
+    body=http_login_body(admin_intent(admin))
+    url="/ci/m42390/login"
+    headers=[("Content-Type","application/json")]
+    if kind=="query": url+="?bearer=synthetic"
+    elif kind=="cookie": headers.append(("Cookie","auth=synthetic"))
+    elif kind=="origin": headers.append(("Origin","https://other.invalid"))
+    elif kind=="encoding": headers.append(("Content-Encoding","gzip"))
+    elif kind=="wrong_type": headers=[("Content-Type","text/plain")]
+    elif kind=="wrong_host": headers.append(("Host","other.invalid"))
+    elif kind=="http": url="http://testserver"+url
+    elif kind=="duplicate_type": headers.append(("Content-Type","application/json"))
+    denied(http_client.post(url,content=json.dumps(body),headers=headers),400)
+    assert budget(admin[0])==0
+
+
+@pytest.mark.parametrize("kind",["missing","bad_bearer","duplicate","wrong_signature","wrong_action",
+    "wrong_nonce","wrong_session","wrong_tenant","wrong_role","wrong_actor"])
+def test_m42390_request_binding(http_client,admin,kind):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    body=http_action_body(data,session)
+    headers=auth(session)
+    if kind=="missing": headers={}
+    elif kind=="bad_bearer": headers={"Authorization":"Bearer "+"0"*64}
+    elif kind=="duplicate": headers=list(headers.items())*2
+    elif kind=="wrong_signature": body["signature"]="00"*64
+    elif kind=="wrong_action": body=http_action_body(data,session,"LOGOUT")
+    elif kind=="wrong_nonce": body["request_nonce"]=str(uuid4())
+    elif kind=="wrong_session": body["session"]=str(uuid4())
+    elif kind=="wrong_tenant": body["intent"]["tenant"]=str(admin[4])
+    elif kind=="wrong_role": body["intent"]["role"]="TENANT_MEMBER"
+    elif kind=="wrong_actor": body["intent"]["actor"]=str(admin[2])
+    denied(http_client.post("/ci/m42390/context",json=body,headers=headers))
+    assert http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)).status_code==200
+
+
+def test_m42390_login_denial_no_leak(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    body=http_login_body(data)
+    body["password"]="incorrect-synthetic-password"
+    denied(http_client.post("/ci/m42390/login",json=body))
+    denied(http_client.post("/ci/m42390/login",json=http_login_body(data)))
+    assert claims(data[0])==1 and budget(admin[0])==1 and count(admin[0])==0
+
+
+def test_m42390_parallel_request(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    nonce=uuid4()
+    body=http_action_body(data,session,nonce=nonce)
+    barrier=Barrier(4,timeout=10)
+    def attempt(_):
+        barrier.wait()
+        return http_client.post("/ci/m42390/context",json=body,headers=auth(session)).status_code
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sorted(pool.map(attempt,range(4)))==[200,401,401,401]
+
+
+def test_m42390_revoked_context(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    with connect() as conn:
+        conn.execute("UPDATE m42240.admin_role_grant SET revoked=true WHERE id=%s",(data[0].grant,))
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+
+
+@pytest.mark.parametrize("path",["/openapi.json","/docs","/redoc","/ci/m42390/financial","/ci/m42390/activate","/ci/m42390/context/"])
+def test_m42390_no_extra_routes(http_client,path):
+    r=http_client.post(path,json={})
+    assert r.status_code==404 and r.headers["cache-control"]=="no-store"
+
+
+def test_m42390_fail_closed(http_client,monkeypatch):
+    monkeypatch.setenv("PIX_REAL","ON")
+    denied(http_client.post("/ci/m42390/challenge",json={}),503)
+    from app.m42390_http_session_candidate import create_ci_app
+    with pytest.raises(RuntimeError,match="DISPOSABLE_ONLY"):
+        create_ci_app(issue=request_challenge,redeem=redeem_challenge,session_action=http_session_action)
+
+
+def test_m42390_internal_error(http_client,admin,monkeypatch):
+    data=http_challenge(http_client,admin_intent(admin))
+    def broken(*args): raise RuntimeError("synthetic-secret-never-return")
+    from app.m42390_http_session_candidate import create_ci_app
+    from fastapi.testclient import TestClient
+    with TestClient(create_ci_app(issue=request_challenge,redeem=broken,session_action=http_session_action),
+                    base_url="https://testserver") as client:
+        denied(client.post("/ci/m42390/login",json=http_login_body(data)),503)
+
+
+def test_m42390_claimed_but_unsuccessful_origin(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    body=http_login_body(data)
+    body["password"]="incorrect-synthetic-password"
+    denied(http_client.post("/ci/m42390/login",json=body))
+    # Historical helper can mint a binding, but cannot attest successful challenge redemption.
+    session=submit_login(data)
+    denied(http_client.post("/ci/m42390/context",json=http_action_body(data,session),headers=auth(session)))
+
+
+def test_m42390_request_rollback(http_client,admin):
+    data=http_challenge(http_client,admin_intent(admin))
+    session=http_login(http_client,data)
+    body=http_action_body(data,session,"LOGOUT")
+    from uuid import UUID
+    nonce=UUID(body["request_nonce"])
+    signature=bytes.fromhex(body["signature"])
+    # Force a database error after claim insertion by rolling back an outer transaction
+    # only in the fixture, then verify both state and proof remain usable.
+    with connect() as conn:
+        with pytest.raises(RuntimeError,match="synthetic_rollback"):
+            with conn.transaction():
+                verify_session(conn,data[0],session[0],session[1])
+                conn.execute("INSERT INTO m42240.session_request_claim VALUES(%s,%s,'LOGOUT',%s)",
+                             (session[0],nonce,db_now(conn)))
+                conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(session[0],))
+                raise RuntimeError("synthetic_rollback")
+    assert len(signature)==64
+    assert http_client.post("/ci/m42390/logout",json=body,headers=auth(session)).json()["status"]=="SESSION_REVOKED"
