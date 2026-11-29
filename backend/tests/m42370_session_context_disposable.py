@@ -1460,7 +1460,7 @@ def test_m42420_revocation_history_append_only(http_client,admin,operation):
     query={"UPDATE":"UPDATE m42240.session_revocation_event SET recorded_at=clock_timestamp() WHERE session_id=%s",
            "DELETE":"DELETE FROM m42240.session_revocation_event WHERE session_id=%s",
            "TRUNCATE":"TRUNCATE m42240.session_revocation_event",
-           "TRUNCATE_ALL":"TRUNCATE m42240.session_revocation_event,m42240.m42500_revocation_outbox,m42240.m42500_publication_ack",
+           "TRUNCATE_ALL":"TRUNCATE m42240.session_revocation_event,m42240.m42500_revocation_outbox,m42240.m42500_publication_ack,m42240.m42510_publication_plan,m42240.m42510_publication_receipt",
            "TRUNCATE_CASCADE":"TRUNCATE m42240.session_revocation_event CASCADE"}[operation]
     with connect() as conn:
         # PostgreSQL rejects single-table TRUNCATE on the new FK before
@@ -1498,7 +1498,8 @@ def test_m42420_existing_login_acl(index):
     tables=("context_epoch","context_epoch_event","session_revocation_event",
             "scoped_session_binding","login_challenge_session","session_request_claim",
             "login_challenge","login_challenge_claim","scoped_session_budget","m42490_receipt",
-            "m42500_issuance_pin","m42500_issuance_receipt","m42500_revocation_outbox","m42500_publication_ack")
+            "m42500_issuance_pin","m42500_issuance_receipt","m42500_revocation_outbox","m42500_publication_ack",
+            "m42510_publication_plan","m42510_publication_receipt")
     functions=("guard_epoch_head","record_epoch_event","record_session_revocation",
                "bump_context_epoch","guard_session_monotonic","m42500_enqueue_revocation")
     # Resolve OIDs in the already attested disposable owner connection.
@@ -2270,3 +2271,211 @@ def test_m42500_password_recovery_enqueues_all_sessions(http_client,admin):
     for e,d,session in ((a,first,s1),(b,second,s2)):
         with pytest.raises(RecoveryDenied):
             m42490_action(e,*m42490_params(d,session))
+
+
+# M42510: durable intent/receipt digests in the SAME disposable fixture.
+# No actual publisher service. Independent evidence retained by test caller.
+DDL += """
+CREATE TABLE m42240.m42510_publication_plan(
+ session_id uuid PRIMARY KEY REFERENCES m42240.m42500_revocation_outbox,
+ plan_digest bytea NOT NULL CHECK(octet_length(plan_digest)=32)
+);
+CREATE TABLE m42240.m42510_publication_receipt(
+ session_id uuid PRIMARY KEY REFERENCES m42240.m42510_publication_plan,
+ proof_digest bytea NOT NULL CHECK(octet_length(proof_digest)=32)
+);
+"""
+for _table in ("m42510_publication_plan","m42510_publication_receipt"):
+    DDL += f"""
+REVOKE ALL ON m42240.{_table} FROM PUBLIC,m40680_auth,m40650_app,
+ m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42510_rows BEFORE UPDATE OR DELETE ON m42240.{_table}
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42510_truncate BEFORE TRUNCATE ON m42240.{_table}
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+"""
+
+
+def m42510_outbox(conn,evidence):
+    sid=evidence.pin.session
+    binding=next(b for b in evidence.pin.bindings if b.scope.kind=="session_revocation")
+    row=conn.execute("""SELECT o.recorded_at=e.recorded_at AND s.revoked
+        FROM m42240.m42500_revocation_outbox o
+        JOIN m42240.session_revocation_event e USING(session_id)
+        JOIN m42240.session s ON s.id=o.session_id
+        WHERE o.session_id=%s FOR UPDATE OF o,s""",(sid,)).fetchone()
+    if row!=(True,):
+        raise RecoveryDenied("M42510_OUTBOX")
+    return m42430_export(conn,binding.scope)
+
+
+def m42510_prepare(evidence,plan):
+    from app.m42510_publication_candidate import plan_digest,prepare
+    from app.m42430_security_evidence_candidate import EvidenceDenied
+    try:
+        with connect() as conn:
+            with conn.transaction():
+                events=m42510_outbox(conn,evidence)
+                digest=plan_digest(evidence,plan,events)
+                sid=evidence.pin.session
+                existing=conn.execute("SELECT plan_digest FROM m42240.m42510_publication_plan WHERE session_id=%s",
+                                      (sid,)).fetchone()
+                if existing is None:
+                    if prepare(evidence,plan,events)!=digest:
+                        raise RecoveryDenied("M42510_PLAN_CONFLICT")
+                    conn.execute("INSERT INTO m42240.m42510_publication_plan VALUES(%s,%s)",(sid,digest))
+                elif existing!=(digest,):
+                    raise RecoveryDenied("M42510_PLAN_CONFLICT")
+        return "PLAN_EVIDENCE_ONLY"
+    except EvidenceDenied:
+        raise RecoveryDenied("M42510_TRUST_DENIED") from None
+
+
+def m42510_reconcile(evidence,plan,*,before_commit=None,after_commit=None):
+    from app.m42510_publication_candidate import plan_digest,observe
+    from app.m42430_security_evidence_candidate import EvidenceDenied
+    try:
+        with connect() as conn:
+            with conn.transaction():
+                events=m42510_outbox(conn,evidence)
+                digest=plan_digest(evidence,plan,events)
+                sid=evidence.pin.session
+                if conn.execute("SELECT plan_digest FROM m42240.m42510_publication_plan WHERE session_id=%s",
+                                (sid,)).fetchone()!=(digest,):
+                    raise RecoveryDenied("M42510_PLAN_REQUIRED")
+                status,proof=observe(evidence,plan,events)
+                existing=conn.execute("SELECT proof_digest FROM m42240.m42510_publication_receipt WHERE session_id=%s",
+                                      (sid,)).fetchone()
+                if existing is not None and (proof is None or existing!=(proof,)):
+                    raise RecoveryDenied("M42510_RECEIPT_CONFLICT")
+                if proof is not None and existing is None:
+                    conn.execute("INSERT INTO m42240.m42510_publication_receipt VALUES(%s,%s)",(sid,proof))
+                if before_commit is not None:
+                    before_commit()
+        if after_commit is not None:
+            after_commit()
+        return status
+    except EvidenceDenied:
+        raise RecoveryDenied("M42510_TRUST_DENIED") from None
+
+
+def m42510_fixture(http_client,admin):
+    from app.m42510_publication_candidate import PublicationPlan
+    data=http_challenge(http_client,admin_intent(admin))
+    evidence,auths=m42500_fixture(data)
+    session=m42500_redeem(evidence,*m42500_params(data))
+    scope,a,w,floor,raw,witness,store=auths["session_revocation"]
+    old=store.inspect(scope)
+    assert m42490_action(evidence,*m42490_params(data,session,"LOGOUT"))=="SESSION_REVOKED"
+    with connect() as conn:
+        rows=m42430_export(conn,scope)
+    plan=PublicationPlan(old,m42430_sign(a,scope,rows))
+    return evidence,plan,rows,auths["session_revocation"],data,session
+
+
+def m42510_publish(plan,rows,authority):
+    from app.m42450_trust_state_candidate import Advance
+    from app.m42440_anchor_freshness_candidate import witness_message
+    scope,a,w,floor,raw,witness,store=authority
+    op=Advance(store,scope)
+    return op.accept(rows,plan.candidate,w.sign(witness_message(op.challenge,plan.candidate)))
+
+
+def m42510_counts(sid):
+    with connect() as conn:
+        return tuple(conn.execute("SELECT count(*) FROM m42240."+t+" WHERE session_id=%s",
+            (sid,)).fetchone()[0] for t in ("m42510_publication_plan","m42510_publication_receipt"))
+
+
+def test_m42510_plan_and_ack_idempotent(http_client,admin):
+    e,p,rows,authority,data,session=m42510_fixture(http_client,admin)
+    with pytest.raises(RecoveryDenied,match="PLAN_REQUIRED"):
+        m42510_reconcile(e,p)
+    assert m42510_prepare(e,p)==m42510_prepare(e,p)=="PLAN_EVIDENCE_ONLY"
+    assert m42510_reconcile(e,p)=="UNKNOWN"
+    m42510_publish(p,rows,authority)
+    assert m42510_reconcile(e,p)==m42510_reconcile(e,p)=="COMMITTED_EVIDENCE_ONLY"
+    assert m42510_counts(session[0])==(1,1)
+    assert authority[4].calls==2
+    with pytest.raises(RecoveryDenied):
+        m42490_action(e,*m42490_params(data,session))
+
+
+@pytest.mark.parametrize("step,expected",[(1,"PENDING_RECONCILIATION"),(2,"COMMITTED_EVIDENCE_ONLY")])
+def test_m42510_external_commit_uncertainty(http_client,admin,step,expected):
+    from app.m42430_security_evidence_candidate import EvidenceDenied
+    e,p,rows,authority,_,session=m42510_fixture(http_client,admin)
+    scope,a,w,floor,raw,witness,store=authority
+    m42510_prepare(e,p)
+    raw.fail_at,raw.failure=step,"after"
+    with pytest.raises(EvidenceDenied,match="COMMIT_UNCERTAIN"):
+        m42510_publish(p,rows,authority)
+    assert m42510_reconcile(e,p)==expected
+    if step==1:
+        assert m42510_counts(session[0])==(1,0)
+        pending=store.inspect(scope).pending
+        assert store.reconcile(scope,pending.operation).committed is False
+        assert m42510_reconcile(e,p)=="ABORTED_EVIDENCE_ONLY"
+    else:
+        assert m42510_counts(session[0])==(1,1)
+    assert raw.calls==2
+
+
+@pytest.mark.parametrize("stage",["before","after"])
+def test_m42510_local_ack_uncertainty(http_client,admin,stage):
+    e,p,rows,authority,_,session=m42510_fixture(http_client,admin)
+    m42510_prepare(e,p)
+    m42510_publish(p,rows,authority)
+    def lost(): raise OSError("synthetic response loss")
+    with pytest.raises(OSError):
+        m42510_reconcile(e,p,**{stage+"_commit":lost})
+    assert m42510_counts(session[0])==((1,0) if stage=="before" else (1,1))
+    assert m42510_reconcile(e,p)=="COMMITTED_EVIDENCE_ONLY"
+    assert m42510_counts(session[0])==(1,1)
+    assert authority[4].calls==2
+
+
+@pytest.mark.parametrize("mode",["down","replay","bad","restore","divergent","wrong_signature","wrong_origin"])
+def test_m42510_evidence_denial(http_client,admin,mode):
+    from app.m42430_security_evidence_candidate import Event
+    from app.m42450_trust_state_candidate import state_digest
+    e,p,rows,authority,_,session=m42510_fixture(http_client,admin)
+    scope,a,w,floor,raw,witness,store=authority
+    m42510_prepare(e,p)
+    if mode=="wrong_signature":
+        p=replace(p,candidate=replace(p.candidate,signature=bytes(64)))
+    elif mode=="wrong_origin":
+        p=replace(p,original=replace(p.original,genesis=bytes(32)))
+    elif mode=="divergent":
+        different=m42430_sign(a,scope,(Event(1,0),))
+        assert store.compare_and_swap(scope,state_digest(p.original.state),
+            replace(p.original.state,revision=p.original.state.revision+1,head=different))
+    else:
+        m42510_publish(p,rows,authority)
+        if mode=="restore": raw.record=p.original
+        else: witness.mode=mode
+    with pytest.raises(RecoveryDenied,match="TRUST_DENIED"):
+        m42510_reconcile(e,p)
+    assert m42510_counts(session[0])==(1,0)
+
+
+def test_m42510_no_plan_after_unplanned_external_write(http_client,admin):
+    e,p,rows,authority,_,session=m42510_fixture(http_client,admin)
+    m42510_publish(p,rows,authority)
+    with pytest.raises(RecoveryDenied,match="TRUST_DENIED"):
+        m42510_prepare(e,p)
+    assert m42510_counts(session[0])==(0,0)
+
+
+def test_m42510_concurrent_reconciliation(http_client,admin):
+    e,p,rows,authority,_,session=m42510_fixture(http_client,admin)
+    m42510_prepare(e,p)
+    m42510_publish(p,rows,authority)
+    barrier=Barrier(4,timeout=10)
+    def work(_):
+        barrier.wait()
+        return m42510_reconcile(e,p)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(work,range(4)))==["COMMITTED_EVIDENCE_ONLY"]*4
+    assert m42510_counts(session[0])==(1,1)
+    assert authority[4].calls==2
