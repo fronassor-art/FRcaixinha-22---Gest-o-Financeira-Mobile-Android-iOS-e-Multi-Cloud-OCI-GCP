@@ -423,6 +423,217 @@ def exercise_m42535_witness(before, after):
     print("M42535_DURABLE_WITNESS_RESTART_AND_REOPENING=NOT_ATTESTED_NO_GO")
 
 
+
+# M42536: signed journal verification and ambiguous acknowledgement handling.
+# CTM 13.1/13.4; CP26-0061/0062/0063/0066/0257; no matrix promotion.
+# Anonymous temporary file in existing disposable CI; external witness is the
+# volatile M42535 model. No production journal, actual restore or reopen path.
+M42536_FRAME_SIZE = 136  # uint64 epoch + previous tip + state + Ed25519 signature
+M42536_MAX_RECORDS = 128
+M42536_MATCH = "MATCHED_EVIDENCE_ONLY_NO_GO"
+
+
+def m42536_frame(instance, epoch, predecessor, state, signature):
+    m42535_transition(instance, epoch, predecessor, state)
+    if type(signature) is not bytes or len(signature) != 64:
+        raise ValueError("M42536_SIGNATURE")
+    return epoch.to_bytes(8, "big") + predecessor + state + signature
+
+
+def m42536_validate(raw, *, instance, key, root):
+    """Return a verified chain, never trust an embedded root or current tip."""
+    from hashlib import sha256
+    from hmac import compare_digest
+
+    if (type(raw) is not bytes or len(raw) % M42536_FRAME_SIZE
+            or len(raw) > M42536_FRAME_SIZE * M42536_MAX_RECORDS
+            or root[0] != 1):
+        raise ValueError("M42536_FORMAT")
+    expected_root = sha256(b"FRF-M42535-ROOT|v1|" +
+                           m42534_evidence_payload(instance, 1, root[2], bytes(32))).digest()
+    if not compare_digest(expected_root, root[1]):
+        raise ValueError("M42536_ROOT")
+    history = [root]
+    seen = {root[2]}
+    for offset in range(0, len(raw), M42536_FRAME_SIZE):
+        row = raw[offset:offset + M42536_FRAME_SIZE]
+        epoch = int.from_bytes(row[:8], "big")
+        predecessor, state, signature = row[8:40], row[40:72], row[72:]
+        previous = history[-1]
+        if (epoch != previous[0] + 1 or not compare_digest(predecessor, previous[1])
+                or state in seen):
+            raise ValueError("M42536_CHAIN")
+        payload = m42535_transition(instance, epoch, predecessor, state)
+        key.verify(signature, payload)
+        history.append((epoch, sha256(payload + signature).digest(), state))
+        seen.add(state)
+    return tuple(history)
+
+
+def m42536_read(stream):
+    stream.seek(0)
+    return stream.read(M42536_FRAME_SIZE * M42536_MAX_RECORDS + 1)
+
+
+def m42536_inspect(stream, *, instance, key, root, witness, observed_state):
+    """Fail closed on missing anchor, corrupt/partial journal or unequal tips."""
+    from cryptography.exceptions import InvalidSignature
+    from hmac import compare_digest
+
+    require_disposable()
+    try:
+        pin = witness.pin()
+        if pin is None:
+            return "AUTHORITY_UNAVAILABLE_NO_GO"
+        history = m42536_validate(m42536_read(stream), instance=instance, key=key, root=root)
+        if history[-1] != pin:
+            return "UNCONFIRMED_OR_MISSING_HISTORY_NO_GO"
+        if (type(observed_state) is not bytes or len(observed_state) != 32
+                or not compare_digest(observed_state, pin[2])):
+            return "STATE_MISMATCH_NO_GO"
+        # A changed or lost witness while reading invalidates the result.
+        if witness.pin() != pin:
+            return "AUTHORITY_CHANGED_NO_GO"
+        return M42536_MATCH
+    except (OSError, ValueError, TypeError, InvalidSignature, RuntimeError, AttributeError, IndexError):
+        return "INVALID_OR_UNREADABLE_HISTORY_NO_GO"
+
+
+class M42536Journal:
+    """CI coordinator; append + fsync before witness CAS. No automatic repair."""
+    def __init__(self, stream, *, instance, key, root, witness):
+        from threading import Lock
+        require_disposable()
+        self.stream, self.instance, self.key = stream, instance, key
+        self.root, self.witness = root, witness
+        self.lock = Lock()
+        self.stopped = False
+
+    def advance(self, epoch, predecessor, state, signature, *, fault=None):
+        import os
+        from cryptography.exceptions import InvalidSignature
+        from hashlib import sha256
+
+        with self.lock:
+            if self.stopped:
+                return "STOPPED_NO_GO"
+            try:
+                pin = self.witness.pin()
+                if pin is None:
+                    self.stopped = True
+                    return "STOPPED_NO_GO"
+                raw = m42536_read(self.stream)
+                chain = m42536_validate(raw, instance=self.instance, key=self.key, root=self.root)
+                if chain[-1] != pin:
+                    self.stopped = True
+                    return "STOPPED_NO_GO"
+                frame = m42536_frame(self.instance, epoch, predecessor, state, signature)
+                if len(chain) > M42536_MAX_RECORDS:
+                    return "DENIED_NO_GO"
+                try:
+                    candidate = m42536_validate(raw + frame, instance=self.instance,
+                                                key=self.key, root=self.root)
+                except (ValueError, TypeError, InvalidSignature):
+                    return "DENIED_NO_GO"
+                if candidate[:-1] != chain:
+                    return "DENIED_NO_GO"
+                self.stream.seek(0, os.SEEK_END)
+                data = frame[:len(frame)//2] if fault == "partial" else frame
+                if self.stream.write(data) != len(data):
+                    raise OSError("M42536_SHORT_WRITE")
+                self.stream.flush()
+                os.fsync(self.stream.fileno())
+                if fault in ("partial", "before_cas"):
+                    raise OSError("M42536_SYNTHETIC_INTERRUPTION")
+                if not self.witness.advance(epoch, predecessor, state, signature):
+                    raise OSError("M42536_CAS_UNCERTAIN")
+                if self.witness.pin() != candidate[-1] or fault == "after_cas":
+                    raise OSError("M42536_ACK_UNCERTAIN")
+                return "RECORDED_EVIDENCE_ONLY_NO_GO"
+            except (OSError, ValueError, TypeError, InvalidSignature, RuntimeError, AttributeError):
+                self.stopped = True
+                return "UNCERTAIN_NO_GO"
+
+
+def exercise_m42536_journal(before, after):
+    from concurrent.futures import ThreadPoolExecutor
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from hashlib import sha256
+    from io import BytesIO
+    from tempfile import TemporaryFile
+
+    require_disposable()
+    instance = uuid4().bytes
+    signer = Ed25519PrivateKey.generate()
+    key = signer.public_key()
+    def make_witness():
+        return M42535Witness(key, instance, before)
+    def sign(epoch, predecessor, state):
+        return signer.sign(m42535_transition(instance, epoch, predecessor, state))
+    def inspect(stream, root, witness, state=after, **overrides):
+        args = dict(instance=instance, key=key, root=root, witness=witness, observed_state=state)
+        args.update(overrides)
+        return m42536_inspect(stream, **args)
+
+    for fault in ("partial", "before_cas", "after_cas", None):
+        witness = make_witness()
+        root = witness.pin()
+        with TemporaryFile(mode="w+b") as stream:
+            coordinator = M42536Journal(stream, instance=instance, key=key, root=root, witness=witness)
+            signature = sign(2, root[1], after)
+            assert inspect(stream, root, witness, before) == M42536_MATCH
+            result = coordinator.advance(2, root[1], after, signature, fault=fault)
+            raw = m42536_read(stream)
+            if fault is not None:
+                assert result == "UNCERTAIN_NO_GO"
+                assert coordinator.advance(2, root[1], after, signature) == "STOPPED_NO_GO"
+                assert m42536_read(stream) == raw
+            else:
+                assert result == "RECORDED_EVIDENCE_ONLY_NO_GO"
+            if fault == "partial":
+                assert witness.pin() == root
+                assert inspect(stream, root, witness, before) == "INVALID_OR_UNREADABLE_HISTORY_NO_GO"
+            elif fault == "before_cas":
+                assert witness.pin() == root
+                assert inspect(stream, root, witness, before) == "UNCONFIRMED_OR_MISSING_HISTORY_NO_GO"
+            else:
+                assert witness.pin()[0] == 2
+                # A new read-only verifier can distinguish a lost ACK from a
+                # lost commit without retry, rewriting the journal or reopening.
+                assert inspect(stream, root, witness) == M42536_MATCH
+                assert inspect(BytesIO(b""), root, witness) == "UNCONFIRMED_OR_MISSING_HISTORY_NO_GO"
+                assert inspect(stream, root, witness, before) == "STATE_MISMATCH_NO_GO"
+                for corrupt in (raw[:-1], raw + raw, raw + b"x",
+                                raw[:80] + bytes([raw[80] ^ 1]) + raw[81:],
+                                raw[:40] + before + raw[72:],
+                                bytes(M42536_FRAME_SIZE * (M42536_MAX_RECORDS + 1))):
+                    assert inspect(BytesIO(corrupt), root, witness) == "INVALID_OR_UNREADABLE_HISTORY_NO_GO"
+                assert inspect(stream, root, witness, key=Ed25519PrivateKey.generate().public_key()) != M42536_MATCH
+                assert inspect(stream, root, witness, instance=uuid4().bytes) != M42536_MATCH
+                assert m42536_read(stream) == raw
+            witness.lose()
+            assert inspect(stream, root, witness) == "AUTHORITY_UNAVAILABLE_NO_GO"
+
+    # Concurrent appends to a single serialized CI coordinator: no fork or tail.
+    witness = make_witness()
+    root = witness.pin()
+    with TemporaryFile(mode="w+b") as stream:
+        coordinator = M42536Journal(stream, instance=instance, key=key, root=root, witness=witness)
+        candidates = [after, sha256(b"FRF-M42536-SYNTHETIC|" + after).digest()]
+        def attempt(state):
+            return coordinator.advance(2, root[1], state, sign(2, root[1], state))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(attempt, candidates))
+        assert sorted(results) == ["DENIED_NO_GO", "RECORDED_EVIDENCE_ONLY_NO_GO"]
+        assert len(m42536_read(stream)) == M42536_FRAME_SIZE
+        assert len(witness.history()) == 2
+        assert inspect(stream, root, witness, witness.pin()[2]) == M42536_MATCH
+
+    print("M42536_PARTIAL_UNCONFIRMED_LOST_ACK_FAIL_CLOSED=PASS_DISPOSABLE_ONLY")
+    print("M42536_SIGNED_HISTORY_TRUNCATION_TAMPER_CONCURRENT_APPEND=PASS_DISPOSABLE_ONLY")
+    print("M42536_REAL_CRASH_EXTERNAL_DURABILITY_REOPENING=NOT_ATTESTED_NO_GO")
+
+
 async def exercise(dsn: str) -> None:
     import asyncpg
     import psycopg
@@ -2004,6 +2215,7 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                 assert post_fence_digest == m42534_state_digest(owner)
                 exercise_m42534_evidence(pre_fence_digest, post_fence_digest)
                 exercise_m42535_witness(pre_fence_digest, post_fence_digest)
+                exercise_m42536_journal(pre_fence_digest, post_fence_digest)
                 assert post_fence_digest == m42534_state_digest(owner)
             assert not dest.is_in_transaction()
             assert not await dest.fetch("SELECT * FROM m41050.current_claims_v4()")
