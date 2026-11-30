@@ -1525,6 +1525,125 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
             assert not dest.is_in_transaction()
             assert not await dest.fetch("SELECT * FROM m41050.current_claims_v4()")
             print("M41636_POST_REVOCATION_POOL_CLEAN=PASS_DISPOSABLE_ONLY")
+
+        # M42533 (reconstructed): explicit recovery fence in the existing
+        # quiesced disposable fixture, NOT a restore or a production command.
+        # CP26-0061/0062/0063/0066/0257; CTM 13.1/13.4; matrix unchanged.
+        # Preserve commitments, ticket context and reservations. Existing
+        # session triggers invalidate installed capabilities transactionally.
+        # This cannot detect restoration of the fence itself or concurrent
+        # creation of new sessions outside this fixture. External custody,
+        # stopping ingress, reconciliation and separate reopening remain NO-GO.
+        from m41620_identity_commitment_disposable import require_registry
+
+        def recovery_fence():
+            require_registry(owner)
+            result = owner.execute(
+                "UPDATE m40650.sessions "
+                "SET revoked_at=pg_catalog.clock_timestamp() "
+                "WHERE revoked_at IS NULL"
+            )
+            require_registry(owner)
+            return result.rowcount
+
+        async with pool.acquire() as dest:
+            async with dest.transaction(readonly=True):
+                identity = await gateway._read_transaction_identity(dest)
+                async def prior_b_commitment():
+                    nonce = uuid4()
+                    seed = hashlib.sha256(
+                        ("FRF-M41630-SEED|v1|" + str(nonce)).encode("ascii")
+                    ).hexdigest()
+                    challenge = await gateway._read_target_challenge(dest, seed, tenant_b)
+                    return commitment_for_target(
+                        identity, nonce, challenge, session_digest=admin_b_digest,
+                        session_id=admin_b_session_id, user_id=admin_b_id,
+                        tenant_id=tenant_b,
+                    )
+
+                def submit_b(prepared):
+                    return submit(*prepared, session_digest=admin_b_digest,
+                                  session_id=admin_b_session_id, user_id=admin_b_id)
+
+                pending_b = await prior_b_commitment()
+                reserved_b = await prior_b_commitment()
+                installed_b = await prior_b_commitment()
+                ticket_b = submit_b(reserved_b)
+                active_ticket_b = submit_b(installed_b)
+                assert ticket_b and active_ticket_b and ticket_b != active_ticket_b
+                reserved_challenge_b = await gateway._read_target_challenge(dest,ticket_b,tenant_b)
+                reserved_proof_b = new_signer.sign(
+                    ticket_b,tenant_b,*identity,challenge=reserved_challenge_b)
+                active_challenge_b = await gateway._read_target_challenge(dest,active_ticket_b,tenant_b)
+                active_proof_b = new_signer.sign(
+                    active_ticket_b,tenant_b,*identity,challenge=active_challenge_b)
+                active_cap_b = bind_read(
+                    active_ticket_b,tenant_b,*identity,challenge=active_challenge_b,proof=active_proof_b)
+                assert active_cap_b
+                await gateway.install_session_capability(dest,active_cap_b)
+                assert await dest.fetch("SELECT id FROM public.ledger_accounts")
+
+                def history():
+                    return (
+                        owner.execute(
+                            "SELECT nonce,commitment,expiry,consumed_at "
+                            "FROM m40700.identity_commitments ORDER BY nonce"
+                        ).fetchall(),
+                        owner.execute(
+                            "SELECT request_nonce FROM m40700.ticket_context ORDER BY request_nonce"
+                        ).fetchall(),
+                        owner.execute(
+                            "SELECT id FROM m40650.sessions ORDER BY id"
+                        ).fetchall(),
+                        owner.execute(
+                            "SELECT count(*) FROM m41050.read_target_reservations"
+                        ).fetchone(),
+                    )
+
+                before = history()
+                live_count = owner.execute(
+                    "SELECT count(*) FROM m40650.sessions WHERE revoked_at IS NULL"
+                ).fetchone()[0]
+                assert live_count >= 1
+                # Refuse caller-owned transactions; no fence or success marker
+                # may be reported from an uncommitted recovery transaction.
+                with owner.transaction():
+                    try:
+                        recovery_fence()
+                    except RuntimeError as exc:
+                        assert str(exc) == "M42532_REGISTRY_NOT_ATTESTED"
+                    else:
+                        raise AssertionError("M42533_FENCE_ACCEPTED_OPEN_TRANSACTION")
+                assert history() == before
+                assert owner.execute(
+                    "SELECT count(*) FROM m40650.sessions WHERE revoked_at IS NULL"
+                ).fetchone()[0] == live_count
+                assert recovery_fence() == live_count
+                assert recovery_fence() == 0
+                assert owner.execute(
+                    "SELECT count(*) FROM m40650.sessions WHERE revoked_at IS NULL"
+                ).fetchone() == (0,)
+                # Two independent auth connections must both reject the same
+                # formerly valid commitment after the fence commits.
+                attempts = await asyncio.gather(
+                    asyncio.to_thread(submit_b,pending_b),
+                    asyncio.to_thread(submit_b,pending_b))
+                assert attempts == [None,None]
+                assert_unissued(pending_b[0])
+                assert bind_read(
+                    ticket_b,tenant_b,*identity,challenge=reserved_challenge_b,
+                    proof=reserved_proof_b) is None
+                assert not await dest.fetch("SELECT * FROM m41050.current_claims_v4()")
+                assert not await dest.fetch("SELECT id FROM public.ledger_accounts")
+                assert owner.execute(
+                    "SELECT revoked_at IS NOT NULL FROM m41050.session_caps WHERE request_nonce=%s",
+                    (UUID(installed_b[0]["nonce"]),)).fetchone() == (True,)
+                assert history() == before
+                print("M42533_RECOVERY_FENCE_IDEMPOTENT_HISTORY_PRESERVED=PASS_DISPOSABLE_ONLY")
+                print("M42533_PENDING_RESERVED_ACTIVE_REPLAY_DENIED=PASS_DISPOSABLE_ONLY")
+            assert not dest.is_in_transaction()
+            assert not await dest.fetch("SELECT * FROM m41050.current_claims_v4()")
+        print("M42533_RESTORE_NOT_EXECUTED_EXTERNAL_CUSTODY_NOT_ATTESTED=NO_GO")
     finally:
         new_signer.close()
         owner.execute("DELETE FROM m41050.target_verifier_secret")
