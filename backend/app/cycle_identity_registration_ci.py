@@ -8,7 +8,7 @@ import re
 
 from .account_lifecycle import _ci_only, _email, LifecycleDenied, prepare_invitation_ci
 from .invite_registration_ci import register_new_invited_identity_ci
-from .security import hash_token
+from .security import hash_token, generate_session_token
 
 
 def _guard(conn):
@@ -146,14 +146,17 @@ def register_cycle_identity_ci(conn, *, invitation_token: str, verification_toke
         conn.execute("SET CONSTRAINTS fr_v23_identity_binding_acceptance DEFERRED")
         return person,member,consent
 
-def _final_admission_authority(conn, admin_token, tenant, actor, person, member, consent, registration):
+def _final_admission_authority(conn, admin_token, tenant, actor, person, member, consent, registration, *, approval=None):
     """Recheck time-sensitive evidence at the last application write boundary.
 
     Row locks serialize changes by other transactions; they cannot freeze time.
     Use the existing canonical actor/license predicates and DB clock, never GUC.
     The owner CI connection is not a production trust boundary.
     """
-    current=conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()[0]
+    if approval is None:
+        current=conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()[0]
+    else:
+        current=_approval_authority(conn,tenant,registration,approval,consumed=True)[1]
     if current!=actor:
         raise LifecycleDenied("Autorização final indisponível.")
     doc,digest,_,sha=_policy(conn,tenant,registration["cycle"],actor,
@@ -217,4 +220,92 @@ def register_and_admit_cycle_identity_ci(conn, *, admin_token: str, tenant: UUID
             "VALUES(%s,'TENANT_ADMIN',%s,'CI_ATOMIC_MEMBER_ADMITTED','MEMBERSHIP',%s,%s,%s)",
             (actor,tenant,str(member),"Admissão CI com aceite e capacidade transacional",str(consent)))
         _final_admission_authority(conn,admin_token,tenant,actor,person,member,consent,registration)
+        return person,member,consent,obligations
+
+
+def issue_identity_admission_approval_ci(conn, *, admin_token: str, tenant: UUID, invitation_id: UUID):
+    """Separate admin action; never store or return the administrative bearer."""
+    _guard(conn)
+    if type(tenant) is not UUID or type(invitation_id) is not UUID:
+        raise LifecycleDenied("Autorização indisponível.")
+    with conn.transaction():
+        conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s::text,41320))",(str(tenant),))
+        actor=conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()[0]
+        row=conn.execute(
+            "SELECT s.id,b.cycle_id,b.document_id,b.policy_hash,b.joined,b.quotas "
+            "FROM public.sessions s JOIN public.invitations i ON i.inviter_user_id=s.user_id "
+            "JOIN public.fr_v23_identity_invite_bindings b ON b.invitation_id=i.id "
+            "WHERE s.token_hash=%s AND s.active_tenant_id=%s AND s.active_role='TENANT_ADMIN' "
+            "AND s.user_id=%s AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp() "
+            "AND i.id=%s AND i.tenant_id=s.active_tenant_id AND b.tenant_id=i.tenant_id "
+            "AND i.target_role='TENANT_MEMBER' AND i.required_document_id=b.document_id "
+            "AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>clock_timestamp() "
+            "FOR SHARE OF s,i,b",(hash_token(admin_token),tenant,actor,invitation_id)).fetchone()
+        if not row:
+            raise LifecycleDenied("Autorização indisponível.")
+        sid,cycle,doc,digest,joined,quotas=row
+        p=_policy(conn,tenant,cycle,actor,joined,quotas)
+        if p[:2]!=(doc,digest):
+            raise LifecycleDenied("Autorização indisponível.")
+        raw,hashed=generate_session_token()
+        conn.execute(
+            "INSERT INTO public.fr_v23_identity_admission_approvals "
+            "(invitation_id,session_id,actor,token_hash,cycle_id,document_id,policy_hash,joined,quotas,document_hash,expires_at) "
+            "SELECT i.id,s.id,%s,%s,%s,%s,%s,%s,%s,%s,least(s.expires_at,i.expires_at,clock_timestamp()+interval '10 minutes') "
+            "FROM public.sessions s CROSS JOIN public.invitations i WHERE s.id=%s AND i.id=%s",
+            (actor,hashed,cycle,doc,digest,joined,quotas,p[3],sid,invitation_id))
+        return raw
+
+
+def _approval_authority(conn, tenant, registration, approval, *, consumed=False):
+    if (type(approval) is not str or re.fullmatch(r"[A-Za-z0-9_-]{43}",approval) is None
+            or type(registration.get("invitation_token")) is not str
+            or not 32<=len(registration["invitation_token"])<=512):
+        raise LifecycleDenied("Autorização indisponível.")
+    row=conn.execute(
+        "SELECT a.invitation_id,a.actor,a.cycle_id,a.document_id,a.policy_hash,a.joined,a.quotas,a.document_hash "
+        "FROM public.fr_v23_identity_admission_approvals a "
+        "JOIN public.sessions s ON s.id=a.session_id AND s.user_id=a.actor "
+        "JOIN public.invitations i ON i.id=a.invitation_id AND i.inviter_user_id=a.actor "
+        "JOIN public.fr_v23_identity_invite_bindings b ON b.invitation_id=i.id "
+        "WHERE a.token_hash=%s AND i.token_hash=%s AND i.tenant_id=%s AND b.tenant_id=i.tenant_id "
+        "AND s.active_tenant_id=i.tenant_id AND s.active_role='TENANT_ADMIN' "
+        "AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp() AND a.expires_at>clock_timestamp() "
+        "AND i.target_role='TENANT_MEMBER' AND i.required_document_id=b.document_id "
+        "AND i.revoked_at IS NULL AND i.expires_at>clock_timestamp() "
+        "AND (a.cycle_id,a.document_id,a.policy_hash,a.joined,a.quotas)=(b.cycle_id,b.document_id,b.policy_hash,b.joined,b.quotas) "
+        "AND (a.consumed_at IS NOT NULL)=%s AND (i.accepted_at IS NOT NULL)=%s "
+        "FOR UPDATE OF a FOR SHARE OF s,i,b",
+        (hash_token(approval),hash_token(registration["invitation_token"]),tenant,consumed,consumed)).fetchone()
+    if not row or tuple(row[2:])!=tuple(registration.get(k) for k in
+            ("cycle","document_id","policy_hash","joined","quotas","document_hash")):
+        raise LifecycleDenied("Autorização indisponível.")
+    p=_policy(conn,tenant,row[2],row[1],row[5],row[6])
+    if (p[0],p[1],p[3])!=(row[3],row[4],row[7]):
+        raise LifecycleDenied("Autorização indisponível.")
+    return row[0],row[1]
+
+
+def redeem_identity_admission_approval_ci(conn, *, tenant: UUID, approval: str, **registration):
+    """Member-side CI operation; no admin token accepted, no runtime route."""
+    _guard(conn)
+    if type(tenant) is not UUID or "admin_token" in registration:
+        raise LifecycleDenied("Autorização indisponível.")
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s::text,41320))",(str(tenant),))
+        inv,actor=_approval_authority(conn,tenant,registration,approval)
+        person,member,consent=register_cycle_identity_ci(conn,**registration)
+        obligations=conn.execute("SELECT public.fr_v23_admit_internal(%s,%s,%s,%s,%s,%s)",
+            (actor,tenant,registration["cycle"],member,registration["joined"],registration["quotas"])).fetchone()[0]
+        if type(obligations) is not int or obligations<=0:
+            raise LifecycleDenied("Admissão sem competências.")
+        if conn.execute("UPDATE public.fr_v23_identity_admission_approvals SET consumed_at=clock_timestamp() "
+                        "WHERE invitation_id=%s AND consumed_at IS NULL AND expires_at>clock_timestamp()", (inv,)).rowcount!=1:
+            raise LifecycleDenied("Autorização indisponível.")
+        conn.execute("INSERT INTO public.audit_events "
+            "(actor_id,actor_role,tenant_id,action,object_type,object_id,reason,evidence_ref) "
+            "VALUES(%s,'TENANT_ADMIN',%s,'CI_SCOPED_MEMBER_ADMITTED','MEMBERSHIP',%s,%s,%s)",
+            (actor,tenant,str(member),"Admissão CI por autorização específica do convite",str(inv)))
+        _final_admission_authority(conn,None,tenant,actor,person,member,consent,registration,approval=approval)
         return person,member,consent,obligations

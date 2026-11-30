@@ -280,6 +280,26 @@ CREATE TABLE public.fr_v23_identity_invite_bindings(
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  FOREIGN KEY(cycle_id,tenant_id) REFERENCES public.cycles(id,tenant_id)
 );
+-- M42528: private single-use approval snapshot, disposable CI only.
+CREATE TABLE public.fr_v23_identity_admission_approvals(
+ invitation_id uuid PRIMARY KEY REFERENCES public.fr_v23_identity_invite_bindings(invitation_id),
+ session_id uuid NOT NULL REFERENCES public.sessions(id),
+ actor uuid NOT NULL REFERENCES public.users(id),
+ token_hash text NOT NULL UNIQUE CHECK(token_hash ~ '^[0-9a-f]{64}$'),
+ cycle_id uuid NOT NULL, document_id uuid NOT NULL,
+ policy_hash text NOT NULL CHECK(policy_hash ~ '^[0-9a-f]{64}$'),
+ document_hash text NOT NULL CHECK(document_hash ~ '^[0-9a-f]{64}$'),
+ joined date NOT NULL, quotas int NOT NULL CHECK(quotas BETWEEN 1 AND 400),
+ created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ expires_at timestamptz NOT NULL,
+ consumed_at timestamptz,
+ CHECK(expires_at>created_at AND (consumed_at IS NULL OR consumed_at BETWEEN created_at AND expires_at))
+);
+ALTER TABLE public.fr_v23_identity_admission_approvals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.fr_v23_identity_admission_approvals FORCE ROW LEVEL SECURITY;
+REVOKE ALL ON public.fr_v23_identity_admission_approvals FROM PUBLIC,
+ frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
+ frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier;
 CREATE TABLE public.fr_v23_admin_invite_bindings(
  invitation_id uuid PRIMARY KEY REFERENCES public.invitations(id),
  master_id uuid NOT NULL REFERENCES public.users(id),
@@ -626,13 +646,17 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp A
  + (SELECT coalesce(sum(ad.quotas),0) FROM public.fr_v23_admission ad
  JOIN public.cycles c ON c.id=ad.cycle_id WHERE c.tenant_id=p_tenant AND c.status<>'LIQUIDADO');
 $$;
-CREATE FUNCTION public.fr_v23_admit(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_joined date,p_quotas int)
-RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
-DECLARE a uuid;p record;acc uuid;consent uuid;prior record;n int;lim record;used record;
+CREATE FUNCTION public.fr_v23_admit_internal(p_actor uuid,p_tenant uuid,p_cycle uuid,p_member uuid,p_joined date,p_quotas int)
+RETURNS int LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE a uuid:=p_actor;p record;acc uuid;consent uuid;prior record;n int;lim record;used record;
 BEGIN
- a:=public.fr_v23_actor(p_token,p_tenant,true);PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
- -- Recheck the authenticated actor after waiting for the serialization lock.
- a:=public.fr_v23_actor(p_token,p_tenant,true);
+ -- Shared owner-only algorithm; callers must authenticate the actor.
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
+ IF NOT EXISTS(SELECT 1 FROM public.tenants t JOIN public.users u ON u.id=t.admin_user_id
+ JOIN public.memberships m ON m.tenant_id=t.id AND m.user_id=u.id
+ WHERE t.id=p_tenant AND t.admin_user_id=a AND t.status='ATIVO' AND u.status='ACTIVE'
+ AND NOT u.is_master AND m.role='TENANT_ADMIN' AND m.status='ATIVA' FOR SHARE OF t,u,m)
+ THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
  SELECT pol.*,c.start_date INTO p FROM public.fr_v23_policy pol JOIN public.cycles c ON c.id=pol.cycle_id WHERE pol.tenant_id=p_tenant AND pol.cycle_id=p_cycle AND c.status='ABERTO';
  IF NOT FOUND THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
  IF p_joined IS NULL OR p_joined<p.start_date OR p_joined>p.last_due OR p_quotas IS NULL OR p_quotas NOT BETWEEN 1 AND 400 OR p.quota_cents*p_quotas>100000000
@@ -658,6 +682,15 @@ BEGIN
  SELECT p_tenant,p_cycle,p_member,to_char(d,'YYYY-MM'),d,p.quota_cents*p_quotas::numeric/100
  FROM (SELECT (p.first_due+make_interval(months=>i))::date d FROM generate_series(0,119) i) q WHERE d>=p_joined AND d<=p.last_due;
  GET DIAGNOSTICS n=ROW_COUNT; RETURN n;
+END $$;
+CREATE FUNCTION public.fr_v23_admit(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_joined date,p_quotas int)
+RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE a uuid;
+BEGIN
+ a:=public.fr_v23_actor(p_token,p_tenant,true);
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
+ a:=public.fr_v23_actor(p_token,p_tenant,true);
+ RETURN public.fr_v23_admit_internal(a,p_tenant,p_cycle,p_member,p_joined,p_quotas);
 END $$;
 CREATE FUNCTION public.fr_v23_state(p_id uuid) RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
  SELECT CASE WHEN EXISTS(SELECT 1 FROM public.fr_v23_events WHERE receipt_id=p_id AND action='REVERSE') THEN 'REVERSED'
@@ -1485,4 +1518,7 @@ GRANT EXECUTE ON FUNCTION public.fr_v23_cycle(text,uuid,uuid,date,date,date,date
  public.fr_v23_closing_basis(text,uuid,uuid,date),
  public.fr_v23_exit_request(text,uuid,uuid,uuid,uuid,text),public.fr_v23_exit_position(text,uuid,uuid,uuid),
  public.fr_v23_reconciliation_position(text,uuid,uuid,uuid) TO frcaixinha_pg18_app;
+REVOKE ALL ON FUNCTION public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,int)
+ FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
+ frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier;
 COMMIT;

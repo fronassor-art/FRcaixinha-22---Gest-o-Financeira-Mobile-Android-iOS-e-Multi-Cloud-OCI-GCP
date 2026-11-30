@@ -8,7 +8,8 @@ from app.security import hash_token
 from app.invite_registration_ci import prepare_invite_email_verification_ci, register_new_invited_identity_ci
 from app.cycle_identity_registration_ci import (
     stage_cycle_identity_invite_ci, register_cycle_identity_ci,
-    register_and_admit_cycle_identity_ci,
+    register_and_admit_cycle_identity_ci, issue_identity_admission_approval_ci,
+    redeem_identity_admission_approval_ci,
 )
 
 def connection():
@@ -177,3 +178,58 @@ def exercise_atomic(tenant,cycle,admin_token,member_token,doc,digest):
         reject(register_and_admit_cycle_identity_ci,conn,tenant=tenant,admin_token=admin_token,**args)
         assert conn.execute("SELECT count(*) FROM public.contributions WHERE cycle_id=%s AND membership_id=%s",(cycle,member)).fetchone()[0]==count
     print("M42526_ATOMIC_IDENTITY_ADMISSION_CAPACITY_ROLLBACK=PASS")
+    exercise_scoped(tenant,cycle,admin_token,member_token,doc,digest)
+
+
+def exercise_scoped(tenant,cycle,admin_token,member_token,doc,digest):
+    """Separate issuer/redeemer arguments; all synthetic records rolled back."""
+    email=f"m42528-{uuid4()}@example.invalid"
+    digits=[int(v) for v in str(uuid4().int)[:9]]
+    for n in (9,10):
+        rem=(sum(digits[i]*(n+1-i) for i in range(n))*10)%11
+        digits.append(0 if rem==10 else rem)
+    joined=date(2027,1,10)
+    with connection() as conn, conn.transaction(force_rollback=True):
+        original=conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()
+        for role in ("frcaixinha_pg18_app","frcaixinha_pg18_auth","frcaixinha_pg18_verifier"):
+            assert conn.execute("SELECT has_function_privilege(%s,'public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,int)','EXECUTE')",(role,)).fetchone()==(False,)
+            for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE"):
+                assert conn.execute("SELECT has_table_privilege(%s,'public.fr_v23_identity_admission_approvals',%s)",(role,privilege)).fetchone()==(False,)
+        inv,raw=stage_cycle_identity_invite_ci(conn,admin_token=admin_token,tenant=tenant,
+            cycle=cycle,email=email,joined=joined,quotas=2)
+        issuer=dict(admin_token=admin_token,tenant=tenant,invitation_id=inv)
+        reject(issue_identity_admission_approval_ci,conn,**{**issuer,"admin_token":member_token})
+        reject(issue_identity_admission_approval_ci,conn,**{**issuer,"tenant":uuid4()})
+        approval=issue_identity_admission_approval_ci(conn,**issuer)
+        reject(issue_identity_admission_approval_ci,conn,**issuer)
+        assert conn.execute("SELECT token_hash FROM public.fr_v23_identity_admission_approvals WHERE invitation_id=%s",(inv,)).fetchone()==(hash_token(approval),)
+        assert simulate_invitation_delivery_ci(conn,inv)
+        proof=prepare_invite_email_verification_ci(conn,invitation_id=inv)
+        args=dict(tenant=tenant,approval=approval,invitation_token=raw,verification_token=proof,
+            cycle=cycle,policy_hash=digest,document_id=doc,document_hash="a"*64,joined=joined,quotas=2,
+            accepted=True,name="Membro sintético M42528",cpf="".join(map(str,digits)),phone="11999990000",
+            password="CI-Only-M42528-Test-Password!")
+        for change in ({"approval":admin_token},{"approval":"x"*43},{"tenant":uuid4()},
+                       {"cycle":uuid4()},{"quotas":3},{"document_hash":"f"*64},
+                       {"verification_token":"x"*43},{"admin_token":admin_token}):
+            reject(redeem_identity_admission_approval_ci,conn,**{**args,**change})
+        for sql,params in (
+            ("UPDATE public.sessions SET revoked_at=clock_timestamp() WHERE token_hash=%s",(hash_token(admin_token),)),
+            ("UPDATE public.fr_v23_identity_admission_approvals SET expires_at=clock_timestamp() WHERE invitation_id=%s",(inv,)),
+            ("UPDATE public.fr_v23_identity_admission_approvals SET quotas=3 WHERE invitation_id=%s",(inv,)),
+        ):
+            with conn.transaction(force_rollback=True):
+                assert conn.execute(sql,params).rowcount==1
+                reject(redeem_identity_admission_approval_ci,conn,**args)
+        assert conn.execute("SELECT accepted_at IS NULL FROM public.invitations WHERE id=%s",(inv,)).fetchone()[0]
+        assert conn.execute("SELECT consumed_at IS NULL FROM public.fr_v23_identity_admission_approvals WHERE invitation_id=%s",(inv,)).fetchone()[0]
+        assert conn.execute("SELECT count(*) FROM public.users WHERE email=%s",(email,)).fetchone()==(0,)
+        person,member,consent,count=redeem_identity_admission_approval_ci(conn,**args)
+        assert count==11
+        assert conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()==(original[0]+1,original[1]+2)
+        assert conn.execute("SELECT consumed_at IS NOT NULL FROM public.fr_v23_identity_admission_approvals WHERE invitation_id=%s",(inv,)).fetchone()[0]
+        assert conn.execute("SELECT count(*) FROM public.contributions WHERE membership_id=%s AND amount_paid=0",(member,)).fetchone()==(count,)
+        assert conn.execute("SELECT count(*) FROM public.sessions WHERE user_id=%s",(person,)).fetchone()==(0,)
+        reject(redeem_identity_admission_approval_ci,conn,**args)
+        assert conn.execute("SELECT count(*) FROM public.audit_events WHERE action='CI_SCOPED_MEMBER_ADMITTED' AND object_id=%s AND evidence_ref=%s",(str(member),str(inv))).fetchone()==(1,)
+    print("M42528_SCOPED_ADMISSION_APPROVAL_NO_ADMIN_BEARER=PASS")
