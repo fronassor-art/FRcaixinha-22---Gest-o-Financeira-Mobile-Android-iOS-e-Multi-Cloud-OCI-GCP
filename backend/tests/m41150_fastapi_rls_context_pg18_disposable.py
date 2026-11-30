@@ -2034,6 +2034,65 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
         finally:
             setattr(app.state, gateway.PROVIDER_STATE_ATTRIBUTE, previous_provider)
 
+        # M42537: candidate independent verifier in actual FastAPI routes.
+        # Separate ephemeral key and state; the fixture still controls both.
+        from backend.app.m42537_recovery_read_gate import RecoveryReadVerifier
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        recovery_key = Ed25519PrivateKey.generate()
+        recovery_mode = ["valid"]
+        recovery_calls = []
+        async def evidence(payload):
+            recovery_calls.append(payload)
+            if recovery_mode[0] == "lost":
+                raise RuntimeError("fixture authority lost")
+            if recovery_mode[0] == "read_denied" and b"|READ|READ_ENTRIES|" in payload:
+                return bytes(64)
+            if recovery_mode[0] == "replay":
+                return recovery_key.sign(recovery_calls[0])
+            return recovery_key.sign(payload)
+
+        recovery_provider = TargetFirstFixtureProvider()
+        recovery_provider.capability_protocol = gateway.RECOVERY_PROTOCOL
+        verifier = RecoveryReadVerifier(
+            recovery_key.public_key(), uuid4(), 2, hashlib.sha256(b"fixture-tip").digest(),
+            hashlib.sha256(b"fixture-state").digest(), evidence,
+        )
+        setattr(app.state, gateway.PROVIDER_STATE_ATTRIBUTE, recovery_provider)
+        setattr(app.state, gateway.RECOVERY_STATE_ATTRIBUTE, verifier)
+        try:
+            a, b = await asyncio.gather(
+                client.get(read_paths[0], headers=second_headers),
+                client.get(tenant_b_paths[0], headers=admin_b_headers),
+            )
+            assert a.status_code == b.status_code == 200
+            assert sorted(item["account_code"] for item in a.json()["accounts"]) == ["A-CASH", "A-OFFSET"]
+            assert sorted(item["account_code"] for item in b.json()["accounts"]) == ["B-CASH", "B-OFFSET"]
+            assert len(recovery_calls) == 4 and len(set(recovery_calls)) == 4
+            assert len(recovery_provider.issued) == len(recovery_provider.bound) == 2
+            for mode in ("lost", "replay"):
+                recovery_mode[0] = mode
+                response = await client.get(read_paths[0], headers=second_headers)
+                assert response.status_code == 503
+                assert len(recovery_provider.issued) == len(recovery_provider.bound) == 2
+            recovery_mode[0] = "read_denied"
+            response = await client.get(read_paths[0], headers=second_headers)
+            assert response.status_code == 503
+            assert len(recovery_provider.issued) == len(recovery_provider.bound) == 3
+            recovery_provider.capability_protocol = gateway.TARGET_BOUND_PROTOCOL
+            assert (await client.get(read_paths[0], headers=second_headers)).status_code == 503
+            recovery_provider.capability_protocol = gateway.RECOVERY_PROTOCOL
+            delattr(app.state, gateway.RECOVERY_STATE_ATTRIBUTE)
+            assert (await client.get(read_paths[0], headers=second_headers)).status_code == 503
+            assert len(recovery_provider.issued) == len(recovery_provider.bound) == 3
+            async with pool.acquire() as probe:
+                assert not probe.is_in_transaction()
+                assert not await probe.fetch("SELECT * FROM m41050.current_claims_v4()")
+            print("M42537_RECOVERY_BOUND_FASTAPI_TWO_TENANTS_FAIL_CLOSED=PASS_DISPOSABLE_ONLY")
+        finally:
+            if hasattr(app.state, gateway.RECOVERY_STATE_ATTRIBUTE):
+                delattr(app.state, gateway.RECOVERY_STATE_ATTRIBUTE)
+            setattr(app.state, gateway.PROVIDER_STATE_ATTRIBUTE, previous_provider)
+
         def assert_unissued(request):
             request_nonce = UUID(request["nonce"])
             assert owner.execute("SELECT consumed_at FROM m40700.identity_commitments WHERE nonce=%s",

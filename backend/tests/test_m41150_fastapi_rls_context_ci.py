@@ -1368,3 +1368,48 @@ def test_m42532_registry_paths_are_disposable_and_no_unregistered_release_in_pro
     assert 'authority.request("release", request)' in provider  # replay rejection only
     assert "M42532_CONSUMED_NONCE_RESTART_DENIED=PASS_DISPOSABLE_ONLY" in runner
     assert "M42532_CONCURRENT_REGISTRATION_ABANDONED_NONCE_DENIED=PASS_DISPOSABLE_ONLY" in runner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["valid", "forged", "missing", "replay", "sync", "error", "timeout"])
+async def test_m42537_recovery_proof_challenge_and_failure(monkeypatch, mode):
+    import asyncio
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from backend.app import m42537_recovery_read_gate as recovery
+
+    key = Ed25519PrivateKey.generate()
+    seen = []
+    async def signer(payload):
+        seen.append(payload)
+        if mode == "forged":
+            return Ed25519PrivateKey.generate().sign(payload)
+        if mode == "missing":
+            return None
+        if mode == "error":
+            raise OSError("private fixture failure")
+        if mode == "timeout":
+            await asyncio.sleep(60)
+        return key.sign(seen[0] if mode == "replay" else payload)
+    if mode == "timeout":
+        original = asyncio.wait_for
+        async def short_wait(aw, timeout):
+            assert timeout == 4
+            return await original(aw, timeout=0.01)
+        monkeypatch.setattr(recovery.asyncio, "wait_for", short_wait)
+    callback = (lambda _: bytes(64)) if mode == "sync" else signer
+    gate = recovery.RecoveryReadVerifier(key.public_key(), uuid4(), 2,
+                                         b"a"*32, b"b"*32, callback)
+    args = dict(phase="ISSUE", nonce=uuid4(), user=uuid4(), session=uuid4(),
+                tenant=uuid4(), pid=42, vxid="1/2", started=datetime.now(timezone.utc),
+                target="c"*64, ticket_or_seed="d"*64)
+    if mode in ("valid", "replay"):
+        await gate.authorize(**args)
+        if mode == "valid":
+            await gate.authorize(**{**args, "phase":"READ"})
+            assert len(set(seen)) == 2
+            assert all(b"d"*64 not in x for x in seen)
+            return
+    with pytest.raises(recovery.RecoveryEvidenceDenied, match="M42537_EVIDENCE_DENIED"):
+        await gate.authorize(**args)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import datetime
+import asyncio
 import hashlib
 import inspect
 import os
@@ -33,6 +34,10 @@ from .m41050_session_context_seal_prototype import (
     InvalidSessionCapability,
     install_session_capability,
     validate_session_capability,
+)
+
+from .m42537_recovery_read_gate import (
+    RECOVERY_PROTOCOL, RECOVERY_STATE_ATTRIBUTE, RecoveryReadVerifier,
 )
 
 READ_SCOPE = "READ_ENTRIES"
@@ -97,17 +102,14 @@ def validate_signed_session_ticket(value: object) -> str:
 
 
 async def _provider_call(provider: object, method_name: str, *args, **kwargs):
-    method = getattr(provider, method_name, None)
-    if not callable(method):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Autorização financeira indisponível.",
-        )
     try:
+        method = getattr(provider, method_name, None)
+        if not callable(method):
+            raise TypeError("M41150_PROVIDER_METHOD_MISSING")
         result = method(*args, **kwargs)
         if not inspect.isawaitable(result):
             raise TypeError("M41150_PROVIDER_MUST_BE_ASYNC")
-        return await result
+        return await asyncio.wait_for(result, timeout=4)
     except Exception:
         # Do not disclose ticket, capability, key, DSN, or issuer errors.
         raise HTTPException(
@@ -272,7 +274,13 @@ async def _capability_db_connection(
     # new protocol is strict: unsupported version or missing methods fail closed.
     try:
         protocol = getattr(provider, "capability_protocol", None)
-        target_bound = protocol == TARGET_BOUND_PROTOCOL
+        recovery = getattr(request.app.state, RECOVERY_STATE_ATTRIBUTE, None)
+        recovery_bound = protocol == RECOVERY_PROTOCOL
+        target_bound = protocol in (TARGET_BOUND_PROTOCOL, RECOVERY_PROTOCOL)
+        if recovery_bound != (type(recovery) is RecoveryReadVerifier):
+            raise ValueError("M42537_RECOVERY_PROTOCOL_REQUIRED")
+        if recovery is not None and not recovery_bound:
+            raise ValueError("M42537_RECOVERY_DOWNGRADE_DENIED")
         if protocol is not None and not target_bound:
             raise ValueError("M41639_UNSUPPORTED_PROTOCOL")
         if target_bound and (not callable(getattr(provider, "issue_target_ticket", None))
@@ -283,6 +291,30 @@ async def _capability_db_connection(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Autorização financeira indisponível.",
         ) from None
+
+    async def require_recovery(phase, ticket_or_seed, target_challenge, identity):
+        if not recovery_bound:
+            return
+        try:
+            # Reject a changed/replaced verifier, including loss during await.
+            if getattr(request.app.state, RECOVERY_STATE_ATTRIBUTE, None) is not recovery:
+                raise ValueError("M42537_RECOVERY_CHANGED")
+            await recovery.authorize(
+                phase=phase, ticket_or_seed=ticket_or_seed, target=target_challenge,
+                nonce=request_nonce, user=expected_claims[0], tenant=tenant,
+                session=expected_claims[4], pid=identity[0], vxid=identity[1],
+                started=identity[2],
+            )
+            if getattr(request.app.state, RECOVERY_STATE_ATTRIBUTE, None) is not recovery:
+                raise ValueError("M42537_RECOVERY_CHANGED")
+            if getattr(request.app.state, PROVIDER_STATE_ATTRIBUTE, None) is not provider:
+                raise ValueError("M42537_PROVIDER_CHANGED")
+            require_nonproduction_financial_sql(os.environ)
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Autorização financeira indisponível.",
+            ) from None
 
     if not target_bound:
         ticket = _require_issued_ticket(await _provider_call(
@@ -311,6 +343,8 @@ async def _capability_db_connection(
                         ("FRF-M41630-SEED|v1|" + str(request_nonce)).encode("ascii")
                     ).hexdigest()
                     pre_ticket_challenge = await _read_target_challenge(connection, seed, tenant)
+                    await require_recovery("ISSUE", seed, pre_ticket_challenge,
+                                           (backend_pid, virtual_xid, transaction_started_at))
                     _recheck_session(session)
                     ticket = _require_issued_ticket(await _provider_call(
                         provider, "issue_target_ticket", session, scope=READ_SCOPE,
@@ -347,6 +381,11 @@ async def _capability_db_connection(
                         detail="Sessão financeira inválida.",
                     ) from None
                 await _require_bound_read_claims(connection, expected_claims)
+                if recovery_bound:
+                    await require_recovery("READ", ticket, target_challenge,
+                                           (backend_pid, virtual_xid, transaction_started_at))
+                    # SQL can revoke during the external round trip.
+                    await _require_bound_read_claims(connection, expected_claims)
                 try:
                     require_verified_rls_session(session)
                 except UnverifiedRLSSession:
