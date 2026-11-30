@@ -12,7 +12,7 @@ import socket
 import subprocess
 import sys
 from threading import Lock
-from time import time
+from time import monotonic, time
 from uuid import UUID, uuid4
 
 from m41240_target_signer_disposable import (
@@ -25,7 +25,39 @@ LIMIT=128
 FIELDS=("digest","session","tenant","nonce","expiry","scope","user","role","generation")
 
 
-def message(p):
+class AuthorityClock:
+    """Nondecreasing effective wall time that continues advancing after rollback."""
+    def __init__(self, wall=time, steady=monotonic):
+        self.wall, self.steady = wall, steady
+        self.last_wall, self.last_steady = wall(), steady()
+
+    def now(self):
+        current = self.steady()
+        if current < self.last_steady:
+            raise RuntimeError("M42531_MONOTONIC_CLOCK")
+        self.last_wall = max(self.wall(), self.last_wall + current - self.last_steady)
+        self.last_steady = current
+        return self.last_wall
+
+
+def strict_packet(raw):
+    """Reject duplicate keys at every level and non-finite JSON constants."""
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            if key in result:
+                raise ValueError("M42531_DUPLICATE_FIELD")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError("M42531_NONFINITE_JSON")
+
+    return json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
+
+
+def message(p, *, now=None):
+    now = int(time() if now is None else now)
     if type(p) is not dict or set(p)!=set(FIELDS):
         raise ValueError("M41620_FIELDS")
     for name in ("session","tenant","nonce","user"):
@@ -34,15 +66,15 @@ def message(p):
     if (type(p["digest"]) is not str or not HEX.fullmatch(p["digest"])
             or p["scope"]!="READ_ENTRIES" or p["role"]!="TENANT_ADMIN"
             or type(p["generation"]) is not int or not 0<=p["generation"]<2**63
-            or type(p["expiry"]) is not int or not int(time())<p["expiry"]<=int(time())+30):
+            or type(p["expiry"]) is not int or not now<p["expiry"]<=now+30):
         raise ValueError("M41620_SCOPE")
     return ("FRF-M41620|v1|"+"|".join(str(p[k]) for k in FIELDS)).encode("ascii")
 
 
-def commitment(p,token):
+def commitment(p,token,*,now=None):
     if type(token) is not str or not HEX.fullmatch(token):
         raise ValueError("M41620_TOKEN")
-    return sha256(message(p)+b"|"+token.encode("ascii")).hexdigest()
+    return sha256(message(p,now=now)+b"|"+token.encode("ascii")).hexdigest()
 
 
 def target_enrollment(session_digest, target, challenge, challenge_key):
@@ -56,7 +88,7 @@ def target_enrollment(session_digest, target, challenge, challenge_key):
                 challenge=challenge,key=challenge_key.hex())
 
 
-def verify_target(p,target):
+def verify_target(p,target,*,now=None):
     """Authenticate the actual pre-ticket SQL challenge inside the authority."""
     if type(target) is not dict or set(target)!={"session_digest","pid","vxid","micros","challenge","key"}:
         raise ValueError("M42530_TARGET")
@@ -67,7 +99,7 @@ def verify_target(p,target):
             or type(vxid) is not str or len(vxid)>32 or not VXID.fullmatch(vxid)
             or type(micros) is not int or not 0<micros<2**63):
         raise ValueError("M42530_TARGET")
-    now=int(time()*1000000)
+    now=int((time() if now is None else now)*1000000)
     if not now-30_000_000<=micros<=now:
         raise ValueError("M42530_TARGET_EXPIRED")
     seed=sha256(("FRF-M41630-SEED|v1|"+p["nonce"]).encode("ascii")).hexdigest()
@@ -91,7 +123,7 @@ def worker(parent_pid,fd):
         if cred!=expected:
             return 2
         try:
-            bootstrap=json.loads(raw)
+            bootstrap=strict_packet(raw)
             if type(bootstrap) is not dict or set(bootstrap)!={"identity","target"}:
                 return 2
             frozen=bootstrap["identity"]
@@ -102,6 +134,7 @@ def worker(parent_pid,fd):
             return 2
         pending={}
         seen=set()
+        clock=AuthorityClock()
         ch.sendall(b"READY")
         while os.getppid()==parent_pid:
             raw,cred=receive_frame(ch,MAX_FRAME)
@@ -110,23 +143,30 @@ def worker(parent_pid,fd):
             response=b"DENIED"
             if cred==expected and os.getppid()==parent_pid:
                 try:
-                    request=json.loads(raw)
-                    if type(request) is not dict or set(request)!={"op","request"}:
+                    now=clock.now()
+                    # Expired secrets are discarded; replay tombstones are never evicted.
+                    for nonce, (_, _, expiry) in tuple(pending.items()):
+                        if expiry<=int(now):
+                            del pending[nonce]
+                    request=strict_packet(raw)
+                    if (type(request) is not dict or set(request)!={"op","request"}
+                            or type(request["op"]) is not str
+                            or request["op"] not in ("prepare","release")):
                         raise ValueError("M41620_PACKET")
                     p=request["request"]
-                    canonical=message(p)
+                    canonical=message(p,now=now)
                     if target is not None:
-                        verify_target(p,target)
+                        verify_target(p,target,now=now)
                     if any(p[k]!=v for k,v in frozen.items()):
                         raise ValueError("M41620_IDENTITY")
                     nonce=p["nonce"]
                     if request["op"]=="prepare" and nonce not in seen and len(seen)<LIMIT:
                         token=secrets.token_hex(32)
-                        pending[nonce]=(canonical,token)
+                        response=commitment(p,token,now=now).encode("ascii")
+                        pending[nonce]=(canonical,token,p["expiry"])
                         seen.add(nonce)
-                        response=commitment(p,token).encode("ascii")
                     elif request["op"]=="release" and nonce in pending and pending[nonce][0]==canonical:
-                        _,token=pending.pop(nonce)
+                        _,token,_=pending.pop(nonce)
                         response=token.encode("ascii")
                 except (ValueError,TypeError,KeyError,OverflowError):
                     pass
@@ -152,7 +192,7 @@ class Authority:
                 pass_fds=(child.fileno(),),close_fds=True,
             )
             child.close()
-            if self.exchange({"identity":frozen,"target":target})!=b"READY":
+            if self.exchange({"identity":frozen,"target":target},bootstrap=True)!=b"READY":
                 raise RuntimeError("M41620_BOOTSTRAP_DENIED")
         except BaseException:
             self.close()
@@ -160,21 +200,21 @@ class Authority:
         finally:
             child.close()
 
-    def exchange(self,packet):
+    def exchange(self,packet,*,bootstrap=False):
         with self.lock:
             try:
                 if self.proc is None or self.proc.poll() is not None:
                     raise RuntimeError("M41620_UNAVAILABLE")
-                data=json.dumps(packet,separators=(",",":")).encode("ascii")
+                data=json.dumps(packet,separators=(",",":"),allow_nan=False).encode("ascii")
                 if len(data)>MAX_FRAME or self.channel.send(data)!=len(data):
                     raise RuntimeError("M41620_UNAVAILABLE")
                 reply,cred=receive_frame(self.channel,64)
-                if cred!=process_credentials(self.proc.pid) or not (
-                        reply in (b"READY",b"DENIED") or
-                        HEX.fullmatch(reply.decode("ascii"))):
+                valid = (reply==b"READY" if bootstrap else
+                         reply==b"DENIED" or HEX.fullmatch(reply.decode("ascii")))
+                if cred!=process_credentials(self.proc.pid) or not valid:
                     raise RuntimeError("M41620_UNAVAILABLE")
                 return reply
-            except (OSError,ValueError,RuntimeError):
+            except (OSError,ValueError,TypeError,RuntimeError):
                 # A timed-out response can arrive later. Never reuse this channel.
                 self._close()
                 raise RuntimeError("M41620_UNAVAILABLE") from None

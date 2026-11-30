@@ -1245,3 +1245,68 @@ def test_m42530_target_authority_independently_checks_challenge_and_poisoned_cha
     finally:
         poisoned.close()
     print("M42530_AUTHORITY_TRANSPORT_FAILURE_TERMINAL=PASS")
+
+
+def test_m42531_effective_clock_does_not_reopen_expired_authorization(monkeypatch):
+    from uuid import uuid4
+    monkeypatch.syspath_prepend(str(RUNNER.parent))
+    import m41620_identity_commitment_disposable as module
+    wall, steady = [1000.0], [10.0]
+    clock = module.AuthorityClock(lambda: wall[0], lambda: steady[0])
+    p = dict(digest="a"*64, session=str(uuid4()), tenant=str(uuid4()),
+             nonce=str(uuid4()), expiry=1005, scope="READ_ENTRIES",
+             user=str(uuid4()), role="TENANT_ADMIN", generation=0)
+    assert module.message(p, now=clock.now())
+    wall[0], steady[0] = 900.0, 16.0
+    assert clock.now() == 1006.0
+    with pytest.raises(ValueError, match="M41620_SCOPE"):
+        module.message(p, now=clock.now())
+    wall[0], steady[0] = 1200.0, 17.0
+    assert clock.now() == 1200.0
+    wall[0], steady[0] = 800.0, 20.0
+    assert clock.now() == 1203.0
+    steady[0] = 19.0
+    with pytest.raises(RuntimeError, match="M42531_MONOTONIC_CLOCK"):
+        clock.now()
+
+
+def test_m42531_strict_frame_and_concurrent_release(monkeypatch):
+    import json
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from time import time
+    from uuid import uuid4
+    if sys.platform != "linux":
+        pytest.skip("Linux CI process boundary")
+    monkeypatch.syspath_prepend(str(RUNNER.parent))
+    import m41620_identity_commitment_disposable as module
+    for k,v in module.GATE.items():
+        monkeypatch.setenv(k,v)
+    frozen = dict(digest="a"*64, session=str(uuid4()), tenant=str(uuid4()),
+                  scope="READ_ENTRIES", user=str(uuid4()), role="TENANT_ADMIN", generation=0)
+    p = dict(frozen, nonce=str(uuid4()), expiry=int(time())+25)
+    authority = module.Authority(frozen)
+    try:
+        data = json.dumps(p,separators=(",",":")).encode("ascii")
+        frames = (
+            b'{"op":"release","op":"prepare","request":'+data+b'}',
+            b'{"op":"prepare","request":'+data[:-1]+b',"expiry":'+str(p["expiry"]).encode()+b'}}',
+            b'{"op":"prepare","request":'+data[:-1]+b',"extra":NaN}}',
+            b'{"op":[],"request":'+data+b'}',
+        )
+        for frame in frames:
+            assert authority.channel.send(frame) == len(frame)
+            reply, cred = module.receive_frame(authority.channel,64)
+            assert cred == module.process_credentials(authority.proc.pid)
+            assert reply == b"DENIED"
+        assert authority.request("release",p) is None
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            proofs = list(pool.map(lambda _: authority.request("prepare",p), range(4)))
+            assert sum(value is not None for value in proofs) == 1
+            tokens = list(pool.map(lambda _: authority.request("release",p), range(4)))
+            assert sum(value is not None for value in tokens) == 1
+        assert module.commitment(p,next(v for v in tokens if v)) == next(v for v in proofs if v)
+        assert authority.request("prepare",p) is None
+        assert authority.request("release",p) is None
+    finally:
+        authority.close()

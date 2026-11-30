@@ -1210,6 +1210,9 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                     assert authority.request("prepare", {**p, "nonce": str(uuid4())}) is None
                     assert authority.request("prepare", {**p, "tenant": str(tenant_b)}) is None
                     print("M42530_AUTHORITY_AUTHENTICATES_PRETICKET_SQL_TARGET=PASS_DISPOSABLE_ONLY")
+                    assert authority.request("release", p) is None
+                    assert authority.request("prepare", {**p, "expiry": int(time.time())-1}) is None
+                    assert authority.request("invalid", p) is None
                     digest = authority.request("prepare", p)
                     assert digest
                     owner.execute("INSERT INTO m40700.identity_commitments(nonce,commitment,expiry) VALUES(%s,%s,%s)",
@@ -1217,6 +1220,8 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                     token = authority.request("release", p)
                     assert token and commitment(p, token) == digest
                     assert authority.request("release", p) is None
+                    assert authority.request("prepare", p) is None
+                    print("M42531_AUTHORITY_PHASE_EXPIRY_REPLAY=PASS_DISPOSABLE_ONLY")
                     # Captured token and valid alternate SQL challenge cannot redirect.
                     assert submit(p, token, wrong, wrong_challenge) is None
                     assert submit(p, token, wrong, challenge) is None
