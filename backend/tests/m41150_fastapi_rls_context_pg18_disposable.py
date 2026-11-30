@@ -65,6 +65,157 @@ def require_disposable() -> str:
     return dsn
 
 
+
+# M42534 — evidence algorithm for a quiesced disposable fixture only.
+# CP26-0061/0062/0063/0066/0257; CTM 13.1/13.4. Not a production
+# authority, durable checkpoint store, actual restore, or permission to reopen.
+def m42534_state_digest(owner):
+    from hashlib import sha256
+    from m41620_identity_commitment_disposable import require_registry
+
+    require_registry(owner)
+    digest = sha256(b"FRF-M42534-STATE|v1")
+    # One consistent snapshot; never serialize these rows to logs or artifacts.
+    # Fixed, fully qualified fixture tables only; include revoked_at/consumed_at
+    # and complete reservation/capability records, not just row counts.
+    with owner.transaction():
+        owner.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        for table in (
+            "m40650.sessions",
+            "m40700.identity_commitments",
+            "m40700.ticket_context",
+            "m41050.session_caps",
+            "m41050.read_target_reservations",
+        ):
+            data = owner.execute(
+                "SELECT COALESCE(pg_catalog.jsonb_agg(pg_catalog.to_jsonb(t) "
+                "ORDER BY pg_catalog.to_jsonb(t)::text)::text,'[]') FROM "
+                + table + " AS t"
+            ).fetchone()[0].encode("utf-8")
+            digest.update(table.encode("ascii") + b"\\x00")
+            digest.update(len(data).to_bytes(8, "big"))
+            digest.update(data)
+    require_registry(owner)
+    return digest.digest()
+
+
+def m42534_evidence_payload(instance, epoch, state, challenge):
+    if (type(instance) is not bytes or len(instance) != 16
+            or type(epoch) is not int or not 0 < epoch < 2**63
+            or type(state) is not bytes or len(state) != 32
+            or type(challenge) is not bytes or len(challenge) != 32):
+        raise ValueError("M42534_INVALID_EVIDENCE")
+    return (b"FRF-M42534-RECOVERY|v1|" + instance + epoch.to_bytes(8, "big")
+            + state + challenge)
+
+
+class M42534EvidenceCheck:
+    """Single-use evidence verifier for CI; never issues a session or capability.
+
+    External pin (epoch/state/key) must survive rollback independently. This
+    fixture only holds it in process memory; restart and custody are NO-GO.
+    """
+    def __init__(self, public_key, instance, epoch, state):
+        from secrets import token_bytes
+        from threading import Lock
+        self._challenge = token_bytes(32)
+        self._expected = m42534_evidence_payload(instance, epoch, state, self._challenge)
+        self._state = state
+        self._public_key = public_key
+        self._lock = Lock()
+        self._used = False
+
+    @property
+    def challenge(self):
+        return self._challenge
+
+    def check(self, observed_state, instance, epoch, claimed_state, challenge, signature):
+        from cryptography.exceptions import InvalidSignature
+        from hmac import compare_digest
+        with self._lock:
+            if self._used:
+                return False
+            # Consume even on denial. Timeout, malformed or missing proof
+            # requires a fresh challenge, not fallback to database state.
+            self._used = True
+            try:
+                if (type(observed_state) is not bytes or len(observed_state) != 32
+                        or type(signature) is not bytes or len(signature) != 64):
+                    return False
+                actual = m42534_evidence_payload(instance, epoch, claimed_state, challenge)
+                if not compare_digest(actual, self._expected):
+                    return False
+                if not compare_digest(observed_state, self._state):
+                    return False
+                self._public_key.verify(signature, actual)
+                return True
+            except (ValueError, TypeError, InvalidSignature):
+                return False
+
+
+def exercise_m42534_evidence(before, after):
+    from concurrent.futures import ThreadPoolExecutor
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from secrets import token_bytes
+
+    require_disposable()
+    assert before != after
+    instance = uuid4().bytes
+    signer = Ed25519PrivateKey.generate()  # ephemeral fixture only
+    current_epoch = 2
+    # Emulated external high-water pin, not derived from a restored candidate.
+    def gate():
+        return M42534EvidenceCheck(signer.public_key(), instance, current_epoch, after)
+
+    def proof(g, *, epoch=current_epoch, state=after, scope=instance, key=signer):
+        return key.sign(m42534_evidence_payload(scope, epoch, state, g.challenge))
+
+    g = gate()
+    valid = proof(g)
+    assert g.check(after, instance, current_epoch, after, g.challenge, valid)
+    assert not g.check(after, instance, current_epoch, after, g.challenge, valid)
+
+    # Even a correctly signed old epoch/state with a fresh challenge is denied.
+    g = gate()
+    assert not g.check(before, instance, 1, before, g.challenge,
+                       proof(g, epoch=1, state=before))
+    g = gate()
+    assert not g.check(before, instance, current_epoch, before, g.challenge,
+                       proof(g, state=before))
+    # Fresh externally signed evidence cannot attest an observed old snapshot.
+    g = gate()
+    assert not g.check(before, instance, current_epoch, after, g.challenge, proof(g))
+    # Cross-instance, future epoch, forged key, replay, missing or malformed proof.
+    other = uuid4().bytes
+    g = gate()
+    assert not g.check(after, other, current_epoch, after, g.challenge, proof(g, scope=other))
+    g = gate()
+    assert not g.check(after, instance, 3, after, g.challenge, proof(g, epoch=3))
+    g = gate()
+    assert not g.check(after, instance, current_epoch, after, g.challenge,
+                       proof(g, key=Ed25519PrivateKey.generate()))
+    old_gate, g = gate(), gate()
+    assert not g.check(after, instance, current_epoch, after, old_gate.challenge, proof(old_gate))
+    g = gate()
+    assert not g.check(after, instance, current_epoch, after, g.challenge, None)
+    assert not g.check(after, instance, current_epoch, after, g.challenge, proof(g))
+    g = gate()
+    assert not g.check(after, instance, True, after, g.challenge, proof(g))
+    g = gate()
+    signature = proof(g)
+    assert not g.check(after, instance, current_epoch, after, g.challenge,
+                       bytes([signature[0] ^ 1]) + signature[1:])
+    g = gate()
+    signature = proof(g)
+    def verify_once(_):
+        return g.check(after, instance, current_epoch, after, g.challenge, signature)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum(pool.map(verify_once, range(4))) == 1
+    print("M42534_EXTERNAL_PIN_STALE_EPOCH_STATE_DENIED=PASS_DISPOSABLE_ONLY")
+    print("M42534_SIGNATURE_SCOPE_CHALLENGE_SINGLE_USE=PASS_DISPOSABLE_ONLY")
+    print("M42534_EXTERNAL_DURABILITY_RESTORE_REOPENING=NOT_ATTESTED_NO_GO")
+
+
 async def exercise(dsn: str) -> None:
     import asyncpg
     import psycopg
@@ -1601,6 +1752,7 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                     )
 
                 before = history()
+                pre_fence_digest = m42534_state_digest(owner)
                 live_count = owner.execute(
                     "SELECT count(*) FROM m40650.sessions WHERE revoked_at IS NULL"
                 ).fetchone()[0]
@@ -1641,6 +1793,9 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                 assert history() == before
                 print("M42533_RECOVERY_FENCE_IDEMPOTENT_HISTORY_PRESERVED=PASS_DISPOSABLE_ONLY")
                 print("M42533_PENDING_RESERVED_ACTIVE_REPLAY_DENIED=PASS_DISPOSABLE_ONLY")
+                post_fence_digest = m42534_state_digest(owner)
+                assert post_fence_digest == m42534_state_digest(owner)
+                exercise_m42534_evidence(pre_fence_digest, post_fence_digest)
             assert not dest.is_in_transaction()
             assert not await dest.fetch("SELECT * FROM m41050.current_claims_v4()")
         print("M42533_RESTORE_NOT_EXECUTED_EXTERNAL_CUSTODY_NOT_ATTESTED=NO_GO")
