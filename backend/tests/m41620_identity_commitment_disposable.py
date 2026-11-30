@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from hashlib import sha256
+import hmac
 import json
 import os
 import secrets
@@ -15,7 +16,7 @@ from time import time
 from uuid import UUID, uuid4
 
 from m41240_target_signer_disposable import (
-    GATE, HEX, MAX_FRAME, TIMEOUT, allowed, process_credentials, receive_frame,
+    GATE, HEX, VXID, MAX_FRAME, TIMEOUT, allowed, process_credentials, receive_frame,
 )
 from m41610_identity_authorization_disposable import V2, V3
 
@@ -44,6 +45,39 @@ def commitment(p,token):
     return sha256(message(p)+b"|"+token.encode("ascii")).hexdigest()
 
 
+def target_enrollment(session_digest, target, challenge, challenge_key):
+    """CI bootstrap only. The authority never returns its challenge key."""
+    pid,vxid,started=target
+    if not isinstance(started,datetime) or started.utcoffset() is None:
+        raise ValueError("M42530_TARGET")
+    delta=started-datetime(1970,1,1,tzinfo=timezone.utc)
+    return dict(session_digest=session_digest,pid=pid,vxid=vxid,
+                micros=(delta.days*86400+delta.seconds)*1000000+delta.microseconds,
+                challenge=challenge,key=challenge_key.hex())
+
+
+def verify_target(p,target):
+    """Authenticate the actual pre-ticket SQL challenge inside the authority."""
+    if type(target) is not dict or set(target)!={"session_digest","pid","vxid","micros","challenge","key"}:
+        raise ValueError("M42530_TARGET")
+    digest,pid,vxid,micros,challenge,key=(target[k] for k in
+        ("session_digest","pid","vxid","micros","challenge","key"))
+    if (any(type(v) is not str or not HEX.fullmatch(v) for v in (digest,challenge,key))
+            or type(pid) is not int or not 0<pid<=2147483647
+            or type(vxid) is not str or len(vxid)>32 or not VXID.fullmatch(vxid)
+            or type(micros) is not int or not 0<micros<2**63):
+        raise ValueError("M42530_TARGET")
+    now=int(time()*1000000)
+    if not now-30_000_000<=micros<=now:
+        raise ValueError("M42530_TARGET_EXPIRED")
+    seed=sha256(("FRF-M41630-SEED|v1|"+p["nonce"]).encode("ascii")).hexdigest()
+    sql_message=f"FRF-M41260|v1|{sha256(seed.encode('ascii')).hexdigest()}|{p['tenant']}|{pid}|{vxid}|{micros}"
+    expected=hmac.new(bytes.fromhex(key),sql_message.encode("ascii"),sha256).hexdigest()
+    bound=sha256(f"FRF-M41630|v1|{digest}|{challenge}".encode("ascii")).hexdigest()
+    if not hmac.compare_digest(expected,challenge) or not hmac.compare_digest(bound,p["digest"]):
+        raise ValueError("M42530_TARGET_DENIED")
+
+
 def worker(parent_pid,fd):
     if (not allowed() or os.getppid()!=parent_pid or parent_pid<=1
             or set(os.environ)-(set(GATE)|{"PYTHONDONTWRITEBYTECODE","LC_CTYPE"})):
@@ -56,7 +90,14 @@ def worker(parent_pid,fd):
         raw,cred=receive_frame(ch,MAX_FRAME)
         if cred!=expected:
             return 2
-        frozen=json.loads(raw)
+        try:
+            bootstrap=json.loads(raw)
+            if type(bootstrap) is not dict or set(bootstrap)!={"identity","target"}:
+                return 2
+            frozen=bootstrap["identity"]
+            target=bootstrap["target"]
+        except (ValueError,TypeError):
+            return 2
         if type(frozen) is not dict or set(frozen)!=(set(FIELDS)-{"nonce","expiry"}):
             return 2
         pending={}
@@ -74,6 +115,8 @@ def worker(parent_pid,fd):
                         raise ValueError("M41620_PACKET")
                     p=request["request"]
                     canonical=message(p)
+                    if target is not None:
+                        verify_target(p,target)
                     if any(p[k]!=v for k,v in frozen.items()):
                         raise ValueError("M41620_IDENTITY")
                     nonce=p["nonce"]
@@ -92,7 +135,7 @@ def worker(parent_pid,fd):
 
 
 class Authority:
-    def __init__(self,frozen):
+    def __init__(self,frozen,*,target=None):
         if not allowed():
             raise RuntimeError("M41620_CI_ONLY")
         self.lock=Lock()
@@ -109,7 +152,7 @@ class Authority:
                 pass_fds=(child.fileno(),),close_fds=True,
             )
             child.close()
-            if self.exchange(frozen)!=b"READY":
+            if self.exchange({"identity":frozen,"target":target})!=b"READY":
                 raise RuntimeError("M41620_BOOTSTRAP_DENIED")
         except BaseException:
             self.close()
@@ -126,10 +169,14 @@ class Authority:
                 if len(data)>MAX_FRAME or self.channel.send(data)!=len(data):
                     raise RuntimeError("M41620_UNAVAILABLE")
                 reply,cred=receive_frame(self.channel,64)
-                if cred!=process_credentials(self.proc.pid):
+                if cred!=process_credentials(self.proc.pid) or not (
+                        reply in (b"READY",b"DENIED") or
+                        HEX.fullmatch(reply.decode("ascii"))):
                     raise RuntimeError("M41620_UNAVAILABLE")
                 return reply
             except (OSError,ValueError,RuntimeError):
+                # A timed-out response can arrive later. Never reuse this channel.
+                self._close()
                 raise RuntimeError("M41620_UNAVAILABLE") from None
 
     def request(self,op,p):
@@ -140,15 +187,18 @@ class Authority:
             raise RuntimeError("M41620_BAD_RESPONSE")
         return result
 
+    def _close(self):
+        self.channel.close()
+        if self.proc is not None:
+            try:
+                self.proc.wait(timeout=TIMEOUT)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=TIMEOUT)
+
     def close(self):
         with self.lock:
-            self.channel.close()
-            if self.proc is not None:
-                try:
-                    self.proc.wait(timeout=TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait(timeout=TIMEOUT)
+            self._close()
 
 
 def install(owner):

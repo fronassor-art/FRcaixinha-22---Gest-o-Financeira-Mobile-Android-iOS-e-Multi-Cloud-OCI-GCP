@@ -1065,7 +1065,7 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
     import time
     import psycopg
     from m41240_target_signer_disposable import allowed, TargetSigner
-    from m41620_identity_commitment_disposable import Authority, V4, commitment
+    from m41620_identity_commitment_disposable import Authority, V4, commitment, target_enrollment
     if (not allowed() or owner.info.dbname != DATABASE or owner.info.port != PORT
             or owner.info.host != "127.0.0.1"):
         raise RuntimeError("M41630_DISPOSABLE_ONLY")
@@ -1189,9 +1189,27 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                     ("FRF-M41630|v1|" + second_digest + "|" + challenge).encode("ascii")).hexdigest(),
                     session=str(second_session_id), tenant=str(tenant_a), scope="READ_ENTRIES",
                     user=str(admin_id), role="TENANT_ADMIN", generation=ctx[2])
-                authority = Authority(frozen)
+                enrollment = target_enrollment(second_digest, target, challenge, challenge_key)
+                p = dict(frozen, nonce=str(nonce), expiry=int(time.time())+25)
+                # A fresh, authentic challenge for the other transaction must not
+                # authorize this destination. Reject before any commitment exists.
+                for changes in (
+                    {"challenge": "0"*64}, {"challenge": wrong_challenge},
+                    {"pid": wrong[0], "vxid": wrong[1]},
+                    {"micros": enrollment["micros"]-31_000_000},
+                    {"session_digest": "f"*64}, {"key": "0"*64},
+                ):
+                    denied_authority = Authority(frozen, target={**enrollment, **changes})
+                    try:
+                        assert denied_authority.request("prepare", p) is None
+                        assert denied_authority.request("release", p) is None
+                    finally:
+                        denied_authority.close()
+                authority = Authority(frozen, target=enrollment)
                 try:
-                    p = dict(frozen, nonce=str(nonce), expiry=int(time.time())+25)
+                    assert authority.request("prepare", {**p, "nonce": str(uuid4())}) is None
+                    assert authority.request("prepare", {**p, "tenant": str(tenant_b)}) is None
+                    print("M42530_AUTHORITY_AUTHENTICATES_PRETICKET_SQL_TARGET=PASS_DISPOSABLE_ONLY")
                     digest = authority.request("prepare", p)
                     assert digest
                     owner.execute("INSERT INTO m40700.identity_commitments(nonce,commitment,expiry) VALUES(%s,%s,%s)",
@@ -1260,7 +1278,8 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                 ("FRF-M41630|v1|" + session_digest + "|" + target_challenge).encode("ascii")).hexdigest(),
                 session=str(session_id), tenant=str(tenant_id), scope="READ_ENTRIES",
                 user=str(user_id), role="TENANT_ADMIN", generation=generation)
-            authority = Authority(identity_claim)
+            authority = Authority(identity_claim, target=target_enrollment(
+                session_digest, identity, target_challenge, challenge_key))
             try:
                 request = dict(identity_claim, nonce=str(request_nonce), expiry=int(time.time())+25)
                 digest = authority.request("prepare", request)

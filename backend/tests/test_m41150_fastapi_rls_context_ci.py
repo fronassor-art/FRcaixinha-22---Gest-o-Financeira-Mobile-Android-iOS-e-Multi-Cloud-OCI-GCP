@@ -1185,3 +1185,63 @@ def test_m41648_target_first_concurrent_reads_cover_both_tenants_in_pg18_fixture
     assert "ORIGINAL_DATABASE=NOT_ACCESSED" in runner
     assert "MIGRATIONS=NONE" in runner
     assert "PRODUCTION=BLOCKED" in runner
+
+
+def test_m42530_target_authority_independently_checks_challenge_and_poisoned_channel(monkeypatch):
+    import sys
+    import hmac
+    import socket
+    from datetime import datetime, timezone, timedelta
+    from hashlib import sha256
+    from time import time
+    from uuid import uuid4
+    if sys.platform!="linux":
+        pytest.skip("Linux CI process boundary")
+    monkeypatch.syspath_prepend(str(RUNNER.parent))
+    import m41620_identity_commitment_disposable as module
+    for k,v in module.GATE.items():
+        monkeypatch.setenv(k,v)
+    key=b"q"*32
+    nonce,tenant=uuid4(),uuid4()
+    started=datetime.now(timezone.utc)-timedelta(milliseconds=50)
+    target=(123,"1/2",started)
+    micros=module.target_enrollment("a"*64,target,"0"*64,key)["micros"]
+    seed=sha256(("FRF-M41630-SEED|v1|"+str(nonce)).encode()).hexdigest()
+    raw=f"FRF-M41260|v1|{sha256(seed.encode()).hexdigest()}|{tenant}|123|1/2|{micros}"
+    challenge=hmac.new(key,raw.encode(),sha256).hexdigest()
+    frozen=dict(digest=sha256(("FRF-M41630|v1|"+"a"*64+"|"+challenge).encode()).hexdigest(),
+                session=str(uuid4()),tenant=str(tenant),scope="READ_ENTRIES",
+                user=str(uuid4()),role="TENANT_ADMIN",generation=0)
+    p=dict(frozen,nonce=str(nonce),expiry=int(time())+25)
+    enrollment=module.target_enrollment("a"*64,target,challenge,key)
+    for invalid in ({"challenge":"f"*64},{"pid":124},{"micros":micros-31_000_000},
+                    {"key":"0"*64},{"session_digest":"b"*64}):
+        authority=module.Authority(frozen,target={**enrollment,**invalid})
+        try:
+            assert authority.request("prepare",p) is None
+            assert authority.request("release",p) is None
+        finally:
+            authority.close()
+    authority=module.Authority(frozen,target=enrollment)
+    try:
+        assert authority.request("prepare",{**p,"nonce":str(uuid4())}) is None
+        proof=authority.request("prepare",p)
+        assert proof and authority.request("prepare",p) is None
+        token=authority.request("release",p)
+        assert token and module.commitment(p,token)==proof
+        assert authority.request("release",p) is None
+    finally:
+        authority.close()
+    poisoned=module.Authority(frozen,target=enrollment)
+    try:
+        def timeout(*args):
+            raise socket.timeout("synthetic lost response")
+        monkeypatch.setattr(module,"receive_frame",timeout)
+        with pytest.raises(RuntimeError,match="M41620_UNAVAILABLE"):
+            poisoned.request("prepare",p)
+        assert poisoned.channel.fileno()==-1 and poisoned.proc.poll() is not None
+        with pytest.raises(RuntimeError,match="M41620_UNAVAILABLE"):
+            poisoned.request("prepare",p)
+    finally:
+        poisoned.close()
+    print("M42530_AUTHORITY_TRANSPORT_FAILURE_TERMINAL=PASS")
