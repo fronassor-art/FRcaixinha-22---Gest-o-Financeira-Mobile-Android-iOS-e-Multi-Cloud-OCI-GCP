@@ -216,6 +216,213 @@ def exercise_m42534_evidence(before, after):
     print("M42534_EXTERNAL_DURABILITY_RESTORE_REOPENING=NOT_ATTESTED_NO_GO")
 
 
+
+# M42535: independently held monotonic witness model, CI only.
+# CTM 13.1/13.4; CP26-0061/0062/0063/0066/0257.
+# No bootstrap from a restored record, no recovery/unlock API and no operational
+# permission. The witness itself is volatile: durable independent custody,
+# real restore, crash consistency and ingress fencing remain unproved.
+def m42535_transition(instance, epoch, predecessor, state):
+    if (type(predecessor) is not bytes or len(predecessor) != 32):
+        raise ValueError("M42535_PREDECESSOR")
+    return (b"FRF-M42535-TRANSITION|v1|" +
+            m42534_evidence_payload(instance, epoch, state, predecessor))
+
+
+class M42535Witness:
+    def __init__(self, public_key, instance, initial_state, *, clock=None):
+        from hashlib import sha256
+        from threading import Lock
+        from time import monotonic
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        require_disposable()
+        if not isinstance(public_key, Ed25519PublicKey):
+            raise ValueError("M42535_KEY")
+        self._instance, self._key = instance, public_key
+        self._epoch, self._state = 1, initial_state
+        self._tip = sha256(b"FRF-M42535-ROOT|v1|" +
+                           m42534_evidence_payload(instance, 1, initial_state, bytes(32))).digest()
+        self._history = [(self._epoch, self._tip, self._state)]
+        self._lock = Lock()
+        self._live = True
+        self._pending = None
+        self._clock = monotonic if clock is None else clock
+        self._last = None
+
+    def _invalidate(self):
+        self._live = False
+        self._pending = None
+
+    def _now(self):
+        from math import isfinite
+        try:
+            now = self._clock()
+            if (type(now) not in (int, float) or not isfinite(now)
+                    or (self._last is not None and now < self._last)):
+                raise ValueError("M42535_CLOCK")
+            self._last = now
+            return now
+        except Exception:
+            self._invalidate()
+            return None
+
+    def lose(self):
+        # Loss is latched; restoring local memory or reconnecting a signer is
+        # not an authorization to reset the witness.
+        with self._lock:
+            self._invalidate()
+
+    def history(self):
+        with self._lock:
+            return tuple(self._history)
+
+    def pin(self):
+        with self._lock:
+            if not self._live or self._now() is None:
+                return None
+            return self._epoch, self._tip, self._state
+
+    def advance(self, epoch, predecessor, state, signature):
+        from cryptography.exceptions import InvalidSignature
+        from hashlib import sha256
+        from hmac import compare_digest
+        with self._lock:
+            if not self._live or self._now() is None:
+                return False
+            try:
+                payload = m42535_transition(self._instance, epoch, predecessor, state)
+                if (epoch != self._epoch + 1
+                        or not compare_digest(predecessor, self._tip)
+                        or compare_digest(state, self._state)
+                        or any(compare_digest(state, row[2]) for row in self._history)
+                        or type(signature) is not bytes or len(signature) != 64):
+                    return False
+                self._key.verify(signature, payload)
+            except (TypeError, ValueError, InvalidSignature):
+                return False
+            # Compare-and-advance under the same lock: one successor only.
+            self._tip = sha256(payload + signature).digest()
+            self._epoch, self._state = epoch, state
+            self._history.append((epoch, self._tip, state))
+            self._pending = None
+            return True
+
+    def begin(self, expected_tip):
+        from hmac import compare_digest
+        with self._lock:
+            if not self._live:
+                return None
+            now = self._now()
+            if (now is None or type(expected_tip) is not bytes
+                    or not compare_digest(expected_tip, self._tip)):
+                return None
+            if self._pending is not None and now < self._pending[1]:
+                return None
+            gate = M42534EvidenceCheck(self._key, self._instance, self._epoch, self._state)
+            self._pending = gate, now + 10
+            return gate.challenge
+
+    def check(self, observed_state, instance, epoch, claimed_state, challenge, signature):
+        with self._lock:
+            if not self._live:
+                return False
+            now = self._now()
+            pending, self._pending = self._pending, None
+            if now is None or pending is None or now >= pending[1]:
+                return False
+            return pending[0].check(observed_state, instance, epoch, claimed_state,
+                                    challenge, signature)
+
+
+def exercise_m42535_witness(before, after):
+    from concurrent.futures import ThreadPoolExecutor
+    from hashlib import sha256
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    require_disposable()
+    instance = uuid4().bytes
+    key = Ed25519PrivateKey.generate()
+    tick = [100.0]
+    witness = M42535Witness(key.public_key(), instance, before, clock=lambda: tick[0])
+    root = witness.pin()
+    assert root is not None and root[0] == 1 and root[2] == before
+    def sign_transition(epoch, predecessor, state, *, signer=key, scope=instance):
+        return signer.sign(m42535_transition(scope, epoch, predecessor, state))
+    def sign_check(epoch, state, challenge):
+        return key.sign(m42534_evidence_payload(instance, epoch, state, challenge))
+
+    first = witness.begin(root[1])
+    assert first is not None and witness.begin(root[1]) is None
+    first_sig = sign_check(1, before, first)
+    signed = sign_transition(2, root[1], after)
+    assert not witness.advance(3, root[1], after, sign_transition(3, root[1], after))
+    assert not witness.advance(2, root[1], after,
+                               sign_transition(2, root[1], after, scope=uuid4().bytes))
+    assert not witness.advance(2, root[1], after,
+                               sign_transition(2, root[1], after, signer=Ed25519PrivateKey.generate()))
+    assert witness.history() == (root,)
+    assert witness.advance(2, root[1], after, signed)
+    current = witness.pin()
+    assert current[0] == 2 and current[2] == after and current[1] != root[1]
+    assert not witness.check(before, instance, 1, before, first, first_sig)
+    assert witness.begin(root[1]) is None
+    assert not witness.advance(2, root[1], after, signed)
+    assert not witness.advance(3, current[1], before, sign_transition(3, current[1], before))
+    assert not witness.advance(3, current[1], after, sign_transition(3, current[1], after))
+    assert not witness.advance(3, root[1], sha256(b"new").digest(),
+                               sign_transition(3, root[1], sha256(b"new").digest()))
+    assert witness.history() == (root, current)
+
+    # Two correctly signed competing successors of the same checkpoint.
+    # These are synthetic commitments, not additional database snapshots.
+    states = [sha256(b"FRF-M42535-SYNTHETIC|" + bytes([i]) + after).digest() for i in range(2)]
+    signatures = [sign_transition(3, current[1], state) for state in states]
+    def attempt(i):
+        return witness.advance(3, current[1], states[i], signatures[i])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, range(2)))
+    assert sum(results) == 1
+    tip = witness.pin()
+    assert tip[0] == 3 and tip[2] == states[results.index(True)]
+    assert witness.history() == (root, current, tip)
+    assert witness.begin(current[1]) is None  # restarted client with stale pin
+
+    challenge = witness.begin(tip[1])
+    sig = sign_check(3, tip[2], challenge)
+    def verify(_):
+        return witness.check(tip[2], instance, 3, tip[2], challenge, sig)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum(pool.map(verify, range(4))) == 1
+
+    challenge = witness.begin(tip[1])
+    sig = sign_check(3, tip[2], challenge)
+    tick[0] += 10
+    assert not verify(0)  # expiry at the boundary, never extends on retry
+    challenge = witness.begin(tip[1])
+    sig = sign_check(3, tip[2], challenge)
+    witness.lose()
+    assert not verify(0)
+    assert witness.pin() is None and witness.begin(tip[1]) is None
+    newer = sha256(b"FRF-M42535-SYNTHETIC-NEW|" + after).digest()
+    assert not witness.advance(4, tip[1], newer, sign_transition(4, tip[1], newer))
+    assert witness.history() == (root, current, tip)
+
+    # Independent witness fixture: monotonic rollback is a latched failure.
+    clock_probe = M42535Witness(key.public_key(), instance, before, clock=lambda: tick[0])
+    anchor = clock_probe.pin()
+    challenge = clock_probe.begin(anchor[1])
+    assert challenge is not None
+    tick[0] -= 1
+    assert not clock_probe.check(before, instance, 1, before, challenge,
+                                 sign_check(1, before, challenge))
+    tick[0] += 100
+    assert clock_probe.pin() is None and clock_probe.begin(anchor[1]) is None
+    print("M42535_CHAIN_NO_ROLLBACK_NO_FORK_CONCURRENT_CAS=PASS_DISPOSABLE_ONLY")
+    print("M42535_WITNESS_LOSS_CLOCK_EXPIRY_DENIED_HISTORY_PRESERVED=PASS_DISPOSABLE_ONLY")
+    print("M42535_DURABLE_WITNESS_RESTART_AND_REOPENING=NOT_ATTESTED_NO_GO")
+
+
 async def exercise(dsn: str) -> None:
     import asyncpg
     import psycopg
@@ -1796,6 +2003,8 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                 post_fence_digest = m42534_state_digest(owner)
                 assert post_fence_digest == m42534_state_digest(owner)
                 exercise_m42534_evidence(pre_fence_digest, post_fence_digest)
+                exercise_m42535_witness(pre_fence_digest, post_fence_digest)
+                assert post_fence_digest == m42534_state_digest(owner)
             assert not dest.is_in_transaction()
             assert not await dest.fetch("SELECT * FROM m41050.current_claims_v4()")
         print("M42533_RESTORE_NOT_EXECUTED_EXTERNAL_CUSTODY_NOT_ATTESTED=NO_GO")
