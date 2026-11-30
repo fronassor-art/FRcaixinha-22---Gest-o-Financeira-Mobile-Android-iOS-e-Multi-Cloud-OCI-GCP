@@ -1,0 +1,122 @@
+"""M42539: shared Master administrative approval evidence core.
+
+Reuses the M42240 signed wire format and transaction invariants. No routes,
+credentials, SQL, grants or activation here. A trusted executor must supply
+the locked authoritative row and approved password verifier, charge the
+persistent attempt budget, enforce key ownership and commit CAS + audit
+atomically. Verification is not itself approval or MFA attestation.
+"""
+from dataclasses import dataclass
+from hashlib import sha256
+import hmac
+import json
+import re
+from uuid import UUID
+
+from argon2.exceptions import VerificationError, InvalidHashError
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from .admin_onboarding_workflow import EDGES
+
+
+class ApprovalDenied(ValueError):
+    pass
+
+
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Command:
+    request: UUID
+    session: UUID
+    master: UUID
+    reviewer: UUID
+    candidate: UUID
+    tenant: UUID
+    document: UUID
+    challenge: UUID
+    revision: int
+    expires: int
+    document_hash: str
+    recipient_digest: str
+    previous_hash: str
+
+
+def message(c, purpose):
+    if type(c) is not Command or purpose not in ("MASTER_POSSESSION","INDEPENDENT_REVIEW"):
+        raise ApprovalDenied("M42240_COMMAND")
+    ids=(c.request,c.session,c.master,c.reviewer,c.candidate,c.tenant,c.document,c.challenge)
+    if (any(type(v) is not UUID or v.int==0 for v in ids)
+            or len({c.master,c.reviewer,c.candidate})!=3
+            or any(type(v) is not int or not 0<=v<2**63-1 for v in (c.revision,c.expires))
+            or any(type(v) is not str or not HEX.fullmatch(v)
+                   for v in (c.document_hash,c.recipient_digest,c.previous_hash))):
+        raise ApprovalDenied("M42240_COMMAND")
+    return json.dumps({
+        "version":"FR_FINANCE_M42240_V1","purpose":purpose,
+        "operation":"ADMIN_ONBOARDING_APPROVAL",
+        "from":"MASTER_REVIEW","to":"APPROVED","target_role":"TENANT_ADMIN",
+        "request":str(c.request),"session":str(c.session),"master":str(c.master),
+        "reviewer":str(c.reviewer),"candidate":str(c.candidate),"tenant":str(c.tenant),
+        "document":str(c.document),"challenge":str(c.challenge),
+        "revision":c.revision,"expires":c.expires,
+        "document_hash":c.document_hash,"recipient_digest":c.recipient_digest,
+        "previous_hash":c.previous_hash,
+    },sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+
+
+def validate_proof_shape(c, bearer, password, possession, review):
+    master_message = message(c, "MASTER_POSSESSION")
+    review_message = message(c, "INDEPENDENT_REVIEW")
+    if ("APPROVED" not in EDGES["MASTER_REVIEW"]
+            or type(bearer) is not str or not HEX.fullmatch(bearer)
+            or type(password) is not str or not 1 <= len(password) <= 256
+            or any(type(x) is not bytes or len(x) != 64 for x in (possession, review))):
+        raise ApprovalDenied("M42240_PROOF")
+    try:
+        password.encode("utf-8")
+    except UnicodeError:
+        raise ApprovalDenied("M42240_PROOF") from None
+    return master_message, review_message
+
+
+def verify_locked_approval(c, row, *, now, bearer, password, possession, review,
+                           verify_password):
+    """Check a snapshot locked by the caller; never obtain or persist one."""
+    master_message, review_message = validate_proof_shape(
+        c, bearer, password, possession, review)
+    if (type(row) is not tuple or len(row) != 14
+            or row[:9] != (c.tenant, c.candidate, c.document, c.challenge, c.revision,
+                           c.expires, c.document_hash, c.recipient_digest, c.previous_hash)
+            or type(row[4]) is not int or type(row[5]) is not int):
+        raise ApprovalDenied("M42240_CONTEXT")
+    if (type(now) is not int or now < 0 or type(row[10]) is not int
+            or not now < c.expires <= now + 120 or row[10] <= now):
+        raise ApprovalDenied("M42240_EXPIRY")
+    if (type(row[9]) is not str or not HEX.fullmatch(row[9])
+            or not hmac.compare_digest(row[9], sha256(bearer.encode("ascii")).hexdigest())
+            or type(row[11]) is not str or not row[11].startswith("$argon2id$")
+            or any(type(k) is not bytes or len(k) != 32 for k in row[12:14])
+            or hmac.compare_digest(row[12], row[13])
+            or not callable(verify_password)):
+        raise ApprovalDenied("M42240_CREDENTIALS")
+    try:
+        if verify_password(row[11], password) is not True:
+            raise ApprovalDenied("M42240_CREDENTIALS")
+        Ed25519PublicKey.from_public_bytes(row[12]).verify(possession, master_message)
+        Ed25519PublicKey.from_public_bytes(row[13]).verify(review, review_message)
+    except (VerificationError, InvalidHashError, InvalidSignature, ValueError, TypeError):
+        raise ApprovalDenied("M42240_CREDENTIALS") from None
+    # Bind audit to the same canonical command. This is not a signed receipt
+    # or external anchor; persistence and revision CAS remain in the executor.
+    digest = sha256(master_message).hexdigest()
+    event_hash = sha256(("FR_FINANCE_M42240_AUDIT_V1|" + c.previous_hash + "|" + digest
+                         + "|" + str(c.revision + 1)).encode("ascii")).hexdigest()
+    return digest, event_hash
+
+
+def require_current_deadline(c, session_expiry, now):
+    if (type(now) is not int or now < 0 or type(session_expiry) is not int
+            or now >= min(c.expires, session_expiry)):
+        raise ApprovalDenied("M42240_EXPIRY")

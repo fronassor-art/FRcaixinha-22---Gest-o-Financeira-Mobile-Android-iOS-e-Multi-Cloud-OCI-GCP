@@ -28,8 +28,10 @@ from app.admin_onboarding_workflow import EDGES
 from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities
 
 
-class ApprovalDenied(ValueError):
-    pass
+from app.m42539_master_approval_core import (
+    ApprovalDenied, Command, message, validate_proof_shape,
+    verify_locked_approval, require_current_deadline,
+)
 
 
 # Low cost exclusively for synthetic CI. Never a production password policy.
@@ -100,56 +102,11 @@ def attest(conn):
     previous_attest(conn)
 
 
-@dataclass(frozen=True, slots=True, repr=False)
-class Command:
-    request: UUID
-    session: UUID
-    master: UUID
-    reviewer: UUID
-    candidate: UUID
-    tenant: UUID
-    document: UUID
-    challenge: UUID
-    revision: int
-    expires: int
-    document_hash: str
-    recipient_digest: str
-    previous_hash: str
-
-
-def message(c, purpose):
-    if type(c) is not Command or purpose not in ("MASTER_POSSESSION","INDEPENDENT_REVIEW"):
-        raise ApprovalDenied("M42240_COMMAND")
-    ids=(c.request,c.session,c.master,c.reviewer,c.candidate,c.tenant,c.document,c.challenge)
-    if (any(type(v) is not UUID or v.int==0 for v in ids)
-            or len({c.master,c.reviewer,c.candidate})!=3
-            or any(type(v) is not int or not 0<=v<2**63-1 for v in (c.revision,c.expires))
-            or any(type(v) is not str or not HEX.fullmatch(v)
-                   for v in (c.document_hash,c.recipient_digest,c.previous_hash))):
-        raise ApprovalDenied("M42240_COMMAND")
-    return json.dumps({
-        "version":"FR_FINANCE_M42240_V1","purpose":purpose,
-        "operation":"ADMIN_ONBOARDING_APPROVAL",
-        "from":"MASTER_REVIEW","to":"APPROVED","target_role":"TENANT_ADMIN",
-        "request":str(c.request),"session":str(c.session),"master":str(c.master),
-        "reviewer":str(c.reviewer),"candidate":str(c.candidate),"tenant":str(c.tenant),
-        "document":str(c.document),"challenge":str(c.challenge),
-        "revision":c.revision,"expires":c.expires,
-        "document_hash":c.document_hash,"recipient_digest":c.recipient_digest,
-        "previous_hash":c.previous_hash,
-    },sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
-
 
 def approve_candidate(conn, c, *, bearer, password, possession, review):
     """Trusted synthetic executor: atomic transition + audit, never activation."""
     attest(conn)
-    master_message=message(c,"MASTER_POSSESSION")
-    review_message=message(c,"INDEPENDENT_REVIEW")
-    if ("APPROVED" not in EDGES["MASTER_REVIEW"]
-            or type(bearer) is not str or not re.fullmatch(r"[0-9a-f]{64}",bearer)
-            or type(password) is not str or not 1<=len(password)<=256
-            or any(type(x) is not bytes or len(x)!=64 for x in (possession,review))):
-        raise ApprovalDenied("M42240_PROOF")
+    validate_proof_shape(c,bearer,password,possession,review)
     with conn.transaction():
         lock_identities(conn,c.master,c.reviewer,c.candidate)
         row=conn.execute("""
@@ -168,31 +125,11 @@ def approve_candidate(conn, c, *, bearer, password, possession, review):
           WHERE r.id=%s AND r.state='MASTER_REVIEW'
           FOR UPDATE OF r,s,m,v,u,t,d
         """,(c.session,c.master,c.reviewer,c.request)).fetchone()
-        if row is None or row[:9]!=(c.tenant,c.candidate,c.document,c.challenge,c.revision,
-                                    c.expires,c.document_hash,c.recipient_digest,c.previous_hash):
-            raise ApprovalDenied("M42240_CONTEXT")
-        now=db_now(conn)
-        if not now<c.expires<=now+120 or row[10]<=now:
-            raise ApprovalDenied("M42240_EXPIRY")
-        if (not hmac.compare_digest(row[9],sha256(bearer.encode("ascii")).hexdigest())
-                or type(row[11]) is not str or not row[11].startswith("$argon2id$")
-                or any(type(k) is not bytes or len(k)!=32 for k in row[12:14])
-                or hmac.compare_digest(row[12],row[13])):
-            raise ApprovalDenied("M42240_CREDENTIALS")
-        try:
-            if not HASHER.verify(row[11],password):
-                raise ApprovalDenied("M42240_CREDENTIALS")
-            Ed25519PublicKey.from_public_bytes(row[12]).verify(possession,master_message)
-            Ed25519PublicKey.from_public_bytes(row[13]).verify(review,review_message)
-        except (VerificationError,InvalidHashError,InvalidSignature,ValueError) as exc:
-            raise ApprovalDenied("M42240_CREDENTIALS") from None
-
+        digest,event_hash=verify_locked_approval(
+            c,row,now=db_now(conn),bearer=bearer,password=password,
+            possession=possession,review=review,verify_password=HASHER.verify)
         check_key_ownership(conn, ((row[12],c.master),(row[13],c.reviewer)), (), ApprovalDenied)
-        digest=sha256(master_message).hexdigest()
-        event_hash=sha256(("FR_FINANCE_M42240_AUDIT_V1|"+c.previous_hash+"|"+digest
-                          +"|"+str(c.revision+1)).encode("ascii")).hexdigest()
-        if db_now(conn)>=min(c.expires,row[10]):
-            raise ApprovalDenied("M42240_EXPIRY")
+        require_current_deadline(c,row[10],db_now(conn))
         if conn.execute("""
             UPDATE m42240.request SET state='APPROVED',revision=revision+1,previous_hash=%s
             WHERE id=%s AND revision=%s AND state='MASTER_REVIEW'
@@ -205,8 +142,7 @@ def approve_candidate(conn, c, *, bearer, password, possession, review):
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
         """,(c.request,c.revision+1,c.challenge,c.master,c.reviewer,
              digest,c.previous_hash,event_hash))
-        if db_now(conn)>=min(c.expires,row[10]):
-            raise ApprovalDenied("M42240_EXPIRY")
+        require_current_deadline(c,row[10],db_now(conn))
     return "APPROVED_SYNTHETIC_ONLY"
 
 
@@ -406,3 +342,45 @@ def test_gate_before_connect(monkeypatch):
     monkeypatch.setenv("CI_M42240_DISPOSABLE","0")
     with pytest.raises(RuntimeError,match="M42240_DISPOSABLE_ONLY"):
         connect()
+
+
+@pytest.mark.parametrize("mode",["bool_revision","bool_clock","bad_digest","same_key",
+                                "short_row","false_verifier","non_boolean_verifier"])
+def test_m42539_shared_core_rejects_malformed_locked_evidence(sample,mode):
+    c,a,b,bearer,password=sample
+    with connect() as conn:
+        now=db_now(conn)
+    p=proofs(sample)
+    row=(c.tenant,c.candidate,c.document,c.challenge,c.revision,c.expires,
+         c.document_hash,c.recipient_digest,c.previous_hash,sha256(bearer.encode("ascii")).hexdigest(),
+         now+180,HASHER.hash(password),public(a),public(b))
+    kwargs=dict(p,now=now,verify_password=HASHER.verify)
+    assert len(verify_locked_approval(c,row,**kwargs))==2
+    if mode=="bool_revision":
+        row=row[:4]+(False,)+row[5:]
+    elif mode=="bool_clock":
+        kwargs["now"]=True
+    elif mode=="bad_digest":
+        row=row[:9]+(None,)+row[10:]
+    elif mode=="same_key":
+        row=row[:13]+(row[12],)
+    elif mode=="short_row":
+        row=row[:-1]
+    elif mode=="false_verifier":
+        kwargs["verify_password"]=lambda *_:False
+    elif mode=="non_boolean_verifier":
+        kwargs["verify_password"]=lambda *_:1
+    with pytest.raises(ApprovalDenied):
+        verify_locked_approval(c,row,**kwargs)
+    unchanged(c)
+
+
+def test_m42539_deadline_exact_boundary_and_malformed_clock(sample):
+    c=sample[0]
+    require_current_deadline(c,c.expires+1,c.expires-1)
+    for now in (c.expires,c.expires+1,True,-1):
+        with pytest.raises(ApprovalDenied,match="M42240_EXPIRY"):
+            require_current_deadline(c,c.expires+1,now)
+    with pytest.raises(ApprovalDenied,match="M42240_EXPIRY"):
+        require_current_deadline(c,c.expires-1,c.expires-1)
+    unchanged(c)
