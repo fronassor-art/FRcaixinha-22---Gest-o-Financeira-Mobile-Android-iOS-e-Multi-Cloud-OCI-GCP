@@ -1065,7 +1065,9 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
     import time
     import psycopg
     from m41240_target_signer_disposable import allowed, TargetSigner
-    from m41620_identity_commitment_disposable import Authority, V4, commitment, target_enrollment
+    from m41620_identity_commitment_disposable import (
+        Authority, V4, commitment, target_enrollment, prepare_registered, release_registered,
+    )
     if (not allowed() or owner.info.dbname != DATABASE or owner.info.port != PORT
             or owner.info.host != "127.0.0.1"):
         raise RuntimeError("M41630_DISPOSABLE_ONLY")
@@ -1213,11 +1215,9 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                     assert authority.request("release", p) is None
                     assert authority.request("prepare", {**p, "expiry": int(time.time())-1}) is None
                     assert authority.request("invalid", p) is None
-                    digest = authority.request("prepare", p)
+                    digest = prepare_registered(owner, authority, p)
                     assert digest
-                    owner.execute("INSERT INTO m40700.identity_commitments(nonce,commitment,expiry) VALUES(%s,%s,%s)",
-                                  (nonce, digest, p["expiry"]))
-                    token = authority.request("release", p)
+                    token = release_registered(owner, authority, p, digest)
                     assert token and commitment(p, token) == digest
                     assert authority.request("release", p) is None
                     assert authority.request("prepare", p) is None
@@ -1242,6 +1242,19 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                     assert sum(t is not None for t in results) == 1
                     ticket = next(t for t in results if t is not None)
                     assert submit(p, token, target, challenge) is None
+                    # A fresh worker loses its in-memory seen set but cannot
+                    # register or release another token for the consumed nonce.
+                    restarted = Authority(frozen, target=enrollment)
+                    try:
+                        assert prepare_registered(owner, restarted, p) is None
+                        assert restarted.channel.fileno() == -1
+                        assert restarted.proc.poll() is not None
+                        assert owner.execute(
+                            "SELECT commitment,consumed_at IS NOT NULL FROM m40700.identity_commitments WHERE nonce=%s",
+                            (nonce,)).fetchone() == (digest, True)
+                    finally:
+                        restarted.close()
+                    print("M42532_CONSUMED_NONCE_RESTART_DENIED=PASS_DISPOSABLE_ONLY")
                     ticket_digest = hashlib.sha256(ticket.encode("ascii")).hexdigest()
                     assert owner.execute(
                         "SELECT backend_pid,virtual_xid,transaction_started_at FROM m41050.read_target_reservations WHERE ticket_digest=%s",
@@ -1266,6 +1279,42 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                     assert rows and all(row["tenant_id"] == tenant_a for row in rows)
                     assert not await dest.fetch("SELECT id FROM public.ledger_accounts WHERE tenant_id=$1",tenant_b)
                     print("M41630_TARGET_COMMITMENT_CAPTURE_ROLLBACK_RACE_RLS=PASS_DISPOSABLE_ONLY")
+                    # Two independent worker processes and two owner connections
+                    # compete for one new nonce in the existing disposable DB.
+                    race_nonce = uuid4()
+                    race_seed = hashlib.sha256(("FRF-M41630-SEED|v1|" + str(race_nonce)).encode("ascii")).hexdigest()
+                    race_challenge = await gateway._read_target_challenge(dest, race_seed, tenant_a)
+                    race_identity = {**frozen, "digest": hashlib.sha256(
+                        ("FRF-M41630|v1|" + second_digest + "|" + race_challenge).encode("ascii")).hexdigest()}
+                    race_enrollment = target_enrollment(second_digest,target,race_challenge,challenge_key)
+                    race_request = dict(race_identity,nonce=str(race_nonce),expiry=int(time.time())+20)
+                    workers = []
+                    try:
+                        workers.append(Authority(race_identity,target=race_enrollment))
+                        workers.append(Authority(race_identity,target=race_enrollment))
+                        with fixture.connect(require_disposable(),autocommit=True) as registry2:
+                            registries = (owner, registry2)
+                            proofs = await asyncio.gather(*(asyncio.to_thread(
+                                prepare_registered, conn, worker, race_request)
+                                for conn,worker in zip(registries,workers)))
+                            assert sum(proof is not None for proof in proofs)==1
+                            winner = next(i for i,proof in enumerate(proofs) if proof is not None)
+                            assert workers[1-winner].channel.fileno()==-1
+                            assert workers[1-winner].proc.poll() is not None
+                            race_proof = proofs[winner]
+                            # Simulate loss before release: no replacement worker may
+                            # adopt the existing committed row or resurrect its token.
+                            workers[winner].close()
+                            workers.append(Authority(race_identity,target=race_enrollment))
+                            assert prepare_registered(registry2,workers[-1],race_request) is None
+                            assert workers[-1].channel.fileno()==-1
+                            assert owner.execute(
+                                "SELECT commitment,consumed_at FROM m40700.identity_commitments WHERE nonce=%s",
+                                (race_nonce,)).fetchone()==(race_proof,None)
+                        print("M42532_CONCURRENT_REGISTRATION_ABANDONED_NONCE_DENIED=PASS_DISPOSABLE_ONLY")
+                    finally:
+                        for worker in workers:
+                            worker.close()
                 finally:
                     authority.close()
             async with dest.transaction(readonly=True):
@@ -1287,11 +1336,10 @@ async def exercise_m41630_target_commitment(*, owner, auth_dsn, pool, fixture, g
                 session_digest, identity, target_challenge, challenge_key))
             try:
                 request = dict(identity_claim, nonce=str(request_nonce), expiry=int(time.time())+25)
-                digest = authority.request("prepare", request)
-                assert digest
-                owner.execute("INSERT INTO m40700.identity_commitments(nonce,commitment,expiry) VALUES(%s,%s,%s)",
-                              (request_nonce, digest, request["expiry"]))
-                released = authority.request("release", request)
+                digest = prepare_registered(owner, authority, request)
+                if digest is None:
+                    raise RuntimeError("M42532_REGISTRATION_DENIED")
+                released = release_registered(owner, authority, request, digest)
                 assert released and commitment(request, released) == digest
                 assert authority.request("release", request) is None
                 return request, released, identity, target_challenge

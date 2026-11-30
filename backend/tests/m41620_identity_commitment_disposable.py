@@ -241,6 +241,67 @@ class Authority:
             self._close()
 
 
+def require_registry(owner):
+    """Use only the existing autocommit owner connection in disposable CI."""
+    if (not allowed() or owner.info.dbname!="fr_m40700_disposable_ci"
+            or owner.info.port!=55439 or owner.info.host!="127.0.0.1"
+            or owner.info.user!="postgres" or owner.autocommit is not True
+            or owner.info.transaction_status.name!="IDLE"):
+        raise RuntimeError("M42532_REGISTRY_NOT_ATTESTED")
+
+
+def prepare_registered(owner,authority,p):
+    """Commit nonce registration before permitting the orchestrator to release."""
+    try:
+        require_registry(owner)
+        digest=authority.request("prepare",p)
+        if digest is None:
+            return None
+        if type(digest) is not str or not HEX.fullmatch(digest):
+            raise RuntimeError("M42532_REGISTRY_BAD_COMMITMENT")
+        row=owner.execute(
+            "INSERT INTO m40700.identity_commitments(nonce,commitment,expiry) "
+            "SELECT %s,%s,%s WHERE %s>pg_catalog.floor(pg_catalog.date_part('epoch',pg_catalog.clock_timestamp()))::bigint "
+            "ON CONFLICT DO NOTHING RETURNING commitment",
+            (UUID(p["nonce"]),digest,p["expiry"],p["expiry"])).fetchone()
+        require_registry(owner)
+        if row!=(digest,):
+            # Never adopt, overwrite or recover a prior registration. A losing
+            # or ambiguous worker must not retain a usable release channel.
+            authority.close()
+            return None
+        return digest
+    except Exception:
+        authority.close()
+        raise RuntimeError("M42532_REGISTRY_UNAVAILABLE") from None
+
+
+def release_registered(owner,authority,p,digest):
+    """Require the exact live committed row; never release on registry outage."""
+    try:
+        require_registry(owner)
+        if type(digest) is not str or not HEX.fullmatch(digest):
+            raise RuntimeError("M42532_REGISTRY_BAD_COMMITMENT")
+        row=owner.execute(
+            "SELECT commitment FROM m40700.identity_commitments WHERE nonce=%s "
+            "AND commitment=%s AND expiry=%s AND consumed_at IS NULL "
+            "AND expiry>pg_catalog.floor(pg_catalog.date_part('epoch',pg_catalog.clock_timestamp()))::bigint",
+            (UUID(p["nonce"]),digest,p["expiry"])).fetchone()
+        require_registry(owner)
+        if row!=(digest,):
+            authority.close()
+            return None
+        token=authority.request("release",p)
+        if token is None:
+            return None
+        if not hmac.compare_digest(commitment(p,token),digest):
+            raise RuntimeError("M42532_REGISTRY_TOKEN_MISMATCH")
+        return token
+    except Exception:
+        authority.close()
+        raise RuntimeError("M42532_REGISTRY_UNAVAILABLE") from None
+
+
 def install(owner):
     if (not allowed() or owner.info.dbname!="fr_m40700_disposable_ci"
             or owner.info.port!=55439 or owner.info.host!="127.0.0.1"):
@@ -357,19 +418,16 @@ async def exercise_commitment(*,owner,auth_dsn,app_dsn,key,fixture,provider,clie
                      UUID(p["session"]),token)).fetchone()[0]
 
         def register(p):
-            digest=authority.request("prepare",p)
-            assert digest
-            owner.execute("INSERT INTO m40700.identity_commitments(nonce,commitment,expiry) VALUES(%s,%s,%s)",
-                          (UUID(p["nonce"]),digest,p["expiry"]))
-            return digest
+            return prepare_registered(owner,authority,p)
 
         p=packet()
         assert submit(p,"0"*64) is None
         digest=register(p)
+        assert digest
         assert authority.request("prepare",p) is None
         assert authority.request("release",{**p,"tenant":str(tenant_b)}) is None
         assert authority.request("prepare",{**packet(),"tenant":str(tenant_b)}) is None
-        token=authority.request("release",p)
+        token=release_registered(owner,authority,p,digest)
         assert token and commitment(p,token)==digest and token!=digest
         assert authority.request("release",p) is None
         assert submit(p,digest) is None
@@ -390,8 +448,10 @@ async def exercise_commitment(*,owner,auth_dsn,app_dsn,key,fixture,provider,clie
             if (digest,tenant,scope)!=(second_digest,tenant_a,"READ_ENTRIES"):
                 return None
             p=packet(nonce)
-            register(p)
-            token=authority.request("release",p)
+            registered=register(p)
+            if registered is None:
+                return None
+            token=release_registered(owner,authority,p,registered)
             if token is None:
                 return None
             return submit(p,token)
@@ -411,8 +471,10 @@ async def exercise_commitment(*,owner,auth_dsn,app_dsn,key,fixture,provider,clie
         assert (await client.get(path_a.replace(str(tenant_a),str(tenant_b),1),headers=second_headers)).status_code==403
         # An expired/revoked commitment cannot be consumed even with its token.
         p=packet()
-        register(p)
-        token=authority.request("release",p)
+        registered=register(p)
+        assert registered
+        token=release_registered(owner,authority,p,registered)
+        assert token
         owner.execute("UPDATE m40700.identity_commitments SET expiry=0 WHERE nonce=%s",(UUID(p["nonce"]),))
         assert submit(p,token) is None
         assert owner.execute("SELECT consumed_at FROM m40700.identity_commitments WHERE nonce=%s",(UUID(p["nonce"]),)).fetchone()[0] is None

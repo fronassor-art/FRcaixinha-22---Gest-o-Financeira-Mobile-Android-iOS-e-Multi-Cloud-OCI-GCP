@@ -1310,3 +1310,61 @@ def test_m42531_strict_frame_and_concurrent_release(monkeypatch):
         assert authority.request("release",p) is None
     finally:
         authority.close()
+
+
+@pytest.mark.parametrize("mode", ["transaction", "collision", "uncertain", "mismatch", "wrong_row"])
+def test_m42532_registry_failure_never_releases_token(monkeypatch, mode):
+    from types import SimpleNamespace
+    from time import time
+    from uuid import uuid4
+    monkeypatch.syspath_prepend(str(RUNNER.parent))
+    import m41620_identity_commitment_disposable as module
+    monkeypatch.setattr(module, "allowed", lambda: True)
+    p=dict(digest="a"*64, session=str(uuid4()), tenant=str(uuid4()),
+           nonce=str(uuid4()), expiry=int(time())+20, scope="READ_ENTRIES",
+           user=str(uuid4()), role="TENANT_ADMIN", generation=0)
+    token="b"*64
+    proof=module.commitment(p,token)
+    calls=[]
+    class Worker:
+        def request(self, op, request):
+            calls.append(op)
+            return proof if op=="prepare" else token
+        def close(self):
+            calls.append("close")
+    class Registry:
+        info=SimpleNamespace(dbname="fr_m40700_disposable_ci",port=55439,
+                             host="127.0.0.1",user="postgres",
+                             transaction_status=SimpleNamespace(name="IDLE"))
+        autocommit=mode!="transaction"
+        def execute(self,sql,params):
+            calls.append("sql")
+            assert params[0].hex==p["nonce"].replace("-","")
+            if mode=="uncertain":
+                raise OSError("synthetic lost registration acknowledgement")
+            row=None if mode=="collision" else (("f"*64,) if mode=="wrong_row" else (proof,))
+            return SimpleNamespace(fetchone=lambda:row)
+    if mode=="mismatch":
+        assert module.release_registered(Registry(),Worker(),p,"f"*64) is None
+        assert calls==["sql","close"]
+    elif mode in ("transaction","uncertain"):
+        with pytest.raises(RuntimeError,match="M42532_REGISTRY_UNAVAILABLE"):
+            module.prepare_registered(Registry(),Worker(),p)
+        assert calls==(["close"] if mode=="transaction" else ["prepare","sql","close"])
+    else:
+        assert module.prepare_registered(Registry(),Worker(),p) is None
+        assert calls==["prepare","sql","close"]
+    assert "release" not in calls
+
+
+def test_m42532_registry_paths_are_disposable_and_no_unregistered_release_in_provider():
+    source=(RUNNER.parent/"m41620_identity_commitment_disposable.py").read_text(encoding="utf-8")
+    compile(source,"m41620_identity_commitment_disposable.py","exec")
+    assert "ON CONFLICT DO NOTHING RETURNING commitment" in source
+    assert 'owner.info.transaction_status.name!="IDLE"' in source
+    runner=RUNNER.read_text(encoding="utf-8")
+    provider=runner.split("def commitment_for_target(",1)[1].split("async def fresh_commitment(",1)[0]
+    assert provider.index("prepare_registered(")<provider.index("release_registered(")
+    assert 'authority.request("release", request)' in provider  # replay rejection only
+    assert "M42532_CONSUMED_NONCE_RESTART_DENIED=PASS_DISPOSABLE_ONLY" in runner
+    assert "M42532_CONCURRENT_REGISTRATION_ABANDONED_NONCE_DENIED=PASS_DISPOSABLE_ONLY" in runner
