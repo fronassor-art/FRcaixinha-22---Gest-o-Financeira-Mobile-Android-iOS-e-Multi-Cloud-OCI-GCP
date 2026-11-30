@@ -978,7 +978,8 @@ async def test_m41644_m40840_blocks_injected_target_provider_before_database_poo
 
 
 @pytest.mark.asyncio
-async def test_m41646_target_bound_success_uses_the_same_sql_destination_end_to_end(monkeypatch):
+@pytest.mark.parametrize("recovery_mode", ["legacy", "valid", "lost_issue", "replaced_read", "downgrade_read", "flags_read", "revoked_read", "changed_after_claims"])
+async def test_m41646_target_bound_success_uses_the_same_sql_destination_end_to_end(monkeypatch, recovery_mode):
     """CP26-0061/0062/0257, TEC-09/12: fixture the exact target-first call order."""
     from contextlib import asynccontextmanager
     from datetime import datetime, timedelta, timezone
@@ -1097,6 +1098,11 @@ async def test_m41646_target_bound_success_uses_the_same_sql_destination_end_to_
     async def record_claims(_connection, expected):
         events.append("verify_sql_claims")
         claims["expected"] = expected
+        if recovery_mode == "changed_after_claims" and events.count("verify_sql_claims") == 2:
+            delattr(state, gateway.RECOVERY_STATE_ATTRIBUTE)
+        if recovery_mode == "revoked_read" and events.count("verify_sql_claims") == 2:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=401, detail="Sessão financeira inválida.")
 
     async def install_capability(_connection, capability):
         events.append("install_capability")
@@ -1109,11 +1115,54 @@ async def test_m41646_target_bound_success_uses_the_same_sql_destination_end_to_
     monkeypatch.setattr(gateway, "_require_bound_read_claims", record_claims)
     monkeypatch.setattr(gateway, "install_session_capability", install_capability)
 
+    # Supply actual server-state shape to the internal dependency. Do not
+    # relax the request contract or bypass the recovery verifier in the test.
+    provider = TargetProvider()
+    state = SimpleNamespace(frfinance_session_capability_provider=provider)
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    if recovery_mode != "legacy":
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from backend.app.m42537_recovery_read_gate import RecoveryReadVerifier
+        key = Ed25519PrivateKey.generate()
+        provider.capability_protocol = gateway.RECOVERY_PROTOCOL
+        async def evidence(payload):
+            phase = "read" if b"|READ|READ_ENTRIES|" in payload else "issue"
+            events.append("recovery_" + phase)
+            if recovery_mode == "lost_issue" and phase == "issue":
+                raise OSError("private authority failure")
+            if phase == "read":
+                if recovery_mode == "replaced_read":
+                    setattr(state, gateway.PROVIDER_STATE_ATTRIBUTE, TargetProvider())
+                if recovery_mode == "downgrade_read":
+                    provider.capability_protocol = gateway.TARGET_BOUND_PROTOCOL
+                if recovery_mode == "flags_read":
+                    monkeypatch.setenv("PIX_REAL", "ON")
+            return key.sign(payload)
+        setattr(state, gateway.RECOVERY_STATE_ATTRIBUTE, RecoveryReadVerifier(
+            key.public_key(), uuid4(), 2, b"a"*32, b"b"*32, evidence))
+    if recovery_mode not in ("legacy", "valid"):
+        from fastapi import HTTPException
+        with pytest.raises(HTTPException) as exc:
+            async with gateway._capability_db_connection(request, session, provider, tenant):
+                pytest.fail("M42538_UNAUTHORIZED_CONNECTION_YIELDED")
+        assert exc.value.status_code == (401 if recovery_mode == "revoked_read" else 503)
+        assert "private authority failure" not in str(exc.value.detail)
+        assert "transaction_rollback" in events and connection.reset_count == 1
+        assert "legacy_issue_ticket" not in events
+        if recovery_mode == "lost_issue":
+            assert "issue_target_ticket" not in events and "bind_ticket" not in events
+        else:
+            assert "recovery_read" in events
+        return
     async with gateway._capability_db_connection(
-        SimpleNamespace(), session, TargetProvider(), tenant
+        request, session, provider, tenant
     ) as yielded:
         events.append("yield_connection")
         assert yielded is connection
+    if recovery_mode == "valid":
+        assert events.index("recovery_issue") < events.index("issue_target_ticket")
+        assert events.index("recovery_read") < events.index("yield_connection")
+        assert events.count("verify_sql_claims") == 2
 
     issued = provider_calls["issue"]
     bound = provider_calls["bind"]
@@ -1402,7 +1451,7 @@ async def test_m42537_recovery_proof_challenge_and_failure(monkeypatch, mode):
     gate = recovery.RecoveryReadVerifier(key.public_key(), uuid4(), 2,
                                          b"a"*32, b"b"*32, callback)
     args = dict(phase="ISSUE", nonce=uuid4(), user=uuid4(), session=uuid4(),
-                tenant=uuid4(), pid=42, vxid="1/2", started=datetime.now(timezone.utc),
+                tenant=uuid4(), role="TENANT_ADMIN", pid=42, vxid="1/2", started=datetime.now(timezone.utc),
                 target="c"*64, ticket_or_seed="d"*64)
     if mode in ("valid", "replay"):
         await gate.authorize(**args)
@@ -1410,6 +1459,9 @@ async def test_m42537_recovery_proof_challenge_and_failure(monkeypatch, mode):
             await gate.authorize(**{**args, "phase":"READ"})
             assert len(set(seen)) == 2
             assert all(b"d"*64 not in x for x in seen)
+            with pytest.raises(recovery.RecoveryEvidenceDenied):
+                await gate.authorize(**{**args, "role":"TENANT_MEMBER"})
+            assert len(seen) == 2
             return
     with pytest.raises(recovery.RecoveryEvidenceDenied, match="M42537_EVIDENCE_DENIED"):
         await gate.authorize(**args)

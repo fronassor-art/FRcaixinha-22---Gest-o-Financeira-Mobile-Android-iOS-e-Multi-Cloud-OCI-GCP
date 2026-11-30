@@ -11,14 +11,12 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
-from hmac import compare_digest
 import inspect
 import re
 from secrets import token_bytes
 from typing import Callable
 from uuid import UUID
 
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 RECOVERY_PROTOCOL = "FRF-M42537-v2"
@@ -49,9 +47,9 @@ class RecoveryReadVerifier:
                 or not callable(self.request_signature)):
             raise RecoveryEvidenceDenied("M42537_EVIDENCE_DENIED")
 
-    def payload(self, *, phase, nonce, user, session, tenant, pid, vxid, started,
+    def payload(self, *, phase, nonce, user, session, tenant, role, pid, vxid, started,
                 target, challenge, ticket_hash):
-        if (phase not in ("ISSUE", "READ")
+        if (phase not in ("ISSUE", "READ") or role != "TENANT_ADMIN"
                 or any(type(v) is not UUID or v.int == 0 for v in (nonce,user,session,tenant))
                 or type(pid) is not int or not 0 < pid <= 2147483647
                 or type(vxid) is not str or len(vxid) > 32 or not _VXID.fullmatch(vxid)
@@ -63,7 +61,7 @@ class RecoveryReadVerifier:
         micros = started.astimezone(timezone.utc).isoformat(timespec="microseconds")
         fields = ("FRF-M42537-READ|v1", str(self.instance), str(self.epoch),
                   self.witness_tip.hex(), self.state_digest.hex(), phase,
-                  "READ_ENTRIES", "TENANT_ADMIN_OR_MEMBER", str(nonce), str(user),
+                  "READ_ENTRIES", role, str(nonce), str(user),
                   str(session), str(tenant), str(pid), vxid, micros, target,
                   ticket_hash.hex(), challenge.hex())
         return "|".join(fields).encode("ascii")
@@ -84,5 +82,5 @@ class RecoveryReadVerifier:
             if type(signature) is not bytes or len(signature) != 64:
                 raise RecoveryEvidenceDenied("M42537_EVIDENCE_DENIED")
             self.public_key.verify(signature, payload)
-        except (Exception, InvalidSignature):
+        except Exception:
             raise RecoveryEvidenceDenied("M42537_EVIDENCE_DENIED") from None

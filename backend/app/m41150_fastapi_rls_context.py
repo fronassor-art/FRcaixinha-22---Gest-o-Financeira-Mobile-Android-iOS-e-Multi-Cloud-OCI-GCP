@@ -292,24 +292,37 @@ async def _capability_db_connection(
             detail="Autorização financeira indisponível.",
         ) from None
 
-    async def require_recovery(phase, ticket_or_seed, target_challenge, identity):
+    def require_recovery_configuration():
         if not recovery_bound:
             return
         try:
-            # Reject a changed/replaced verifier, including loss during await.
-            if getattr(request.app.state, RECOVERY_STATE_ATTRIBUTE, None) is not recovery:
-                raise ValueError("M42537_RECOVERY_CHANGED")
+            if (getattr(request.app.state, RECOVERY_STATE_ATTRIBUTE, None) is not recovery
+                    or getattr(request.app.state, PROVIDER_STATE_ATTRIBUTE, None) is not provider
+                    or getattr(provider, "capability_protocol", None) != RECOVERY_PROTOCOL):
+                raise ValueError("M42538_RECOVERY_CONFIGURATION_CHANGED")
+            if (session.role != "TENANT_ADMIN"
+                    or (session.user_id, session.verified_session_id, session.tenant_id)
+                    != (str(expected_claims[0]), str(expected_claims[4]), str(tenant))):
+                raise ValueError("M42538_SESSION_SCOPE_CHANGED")
+            require_nonproduction_financial_sql(os.environ)
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Autorização financeira indisponível.",
+            ) from None
+
+    async def require_recovery(phase, ticket_or_seed, target_challenge, identity):
+        if not recovery_bound:
+            return
+        require_recovery_configuration()
+        try:
             await recovery.authorize(
                 phase=phase, ticket_or_seed=ticket_or_seed, target=target_challenge,
                 nonce=request_nonce, user=expected_claims[0], tenant=tenant,
-                session=expected_claims[4], pid=identity[0], vxid=identity[1],
+                role=expected_claims[1], session=expected_claims[4], pid=identity[0], vxid=identity[1],
                 started=identity[2],
             )
-            if getattr(request.app.state, RECOVERY_STATE_ATTRIBUTE, None) is not recovery:
-                raise ValueError("M42537_RECOVERY_CHANGED")
-            if getattr(request.app.state, PROVIDER_STATE_ATTRIBUTE, None) is not provider:
-                raise ValueError("M42537_PROVIDER_CHANGED")
-            require_nonproduction_financial_sql(os.environ)
+            require_recovery_configuration()
         except Exception:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -354,13 +367,16 @@ async def _capability_db_connection(
                         target_challenge=pre_ticket_challenge,
                     ))
                     _recheck_session(session)
+                    require_recovery_configuration()
                 target_challenge = await _read_target_challenge(connection, ticket, tenant)
+                require_recovery_configuration()
                 capability_value = await _provider_call(
                     provider, "bind_ticket", ticket, tenant_id=tenant,
                     backend_pid=backend_pid, virtual_xid=virtual_xid,
                     transaction_started_at=transaction_started_at,
                     target_challenge=target_challenge,
                 )
+                require_recovery_configuration()
                 if capability_value is None:
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -386,6 +402,7 @@ async def _capability_db_connection(
                                            (backend_pid, virtual_xid, transaction_started_at))
                     # SQL can revoke during the external round trip.
                     await _require_bound_read_claims(connection, expected_claims)
+                    require_recovery_configuration()
                 try:
                     require_verified_rls_session(session)
                 except UnverifiedRLSSession:
