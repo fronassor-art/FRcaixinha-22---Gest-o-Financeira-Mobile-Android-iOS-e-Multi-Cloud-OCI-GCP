@@ -280,6 +280,46 @@ CREATE TABLE public.fr_v23_identity_invite_bindings(
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  FOREIGN KEY(cycle_id,tenant_id) REFERENCES public.cycles(id,tenant_id)
 );
+-- M42529: fresh version on every source-row write; no cross-row update in the
+-- trigger, no clock-derived revision, and no restoration of an old version.
+CREATE FUNCTION public.fr_v23_approval_source_version() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+BEGIN
+ NEW.fr_v23_approval_version:=gen_random_uuid();
+ RETURN NEW;
+END $$;
+DO $$ DECLARE t regclass; BEGIN
+ FOREACH t IN ARRAY ARRAY['public.sessions'::regclass,'public.users'::regclass,
+ 'public.tenants'::regclass,'public.memberships'::regclass,
+ 'public.saas_license_entitlements'::regclass,'public.saas_subscription_preparations'::regclass,
+ 'public.saas_payment_intents'::regclass] LOOP
+ EXECUTE format('ALTER TABLE %s ADD COLUMN fr_v23_approval_version uuid NOT NULL DEFAULT gen_random_uuid()',t);
+ EXECUTE format('CREATE TRIGGER fr_v23_approval_source_version BEFORE INSERT OR UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION public.fr_v23_approval_source_version()',t);
+ END LOOP;
+END $$;
+-- Private snapshot of the actual current source rows; current license validity
+-- is checked separately by the existing canonical license algorithm.
+CREATE FUNCTION public.fr_v23_approval_authority_hash(p_session uuid,p_tenant uuid,p_actor uuid)
+RETURNS text LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+ SELECT CASE WHEN count(*)=1 THEN min(h) END FROM (
+ SELECT encode(public.digest(jsonb_build_array('FR_FINANCE_M42529_V1',
+ s.id,s.fr_v23_approval_version,u.id,u.fr_v23_approval_version,
+ t.id,t.fr_v23_approval_version,m.id,m.fr_v23_approval_version,
+ e.id,e.fr_v23_approval_version,sp.id,sp.fr_v23_approval_version,
+ pi.id,pi.fr_v23_approval_version)::text,'sha256'),'hex') h
+ FROM public.sessions s JOIN public.users u ON u.id=s.user_id
+ JOIN public.tenants t ON t.id=s.active_tenant_id AND t.admin_user_id=u.id
+ JOIN public.memberships m ON m.tenant_id=t.id AND m.user_id=u.id
+ JOIN public.saas_license_entitlements e ON e.tenant_id=t.id
+ JOIN public.saas_subscription_preparations sp ON sp.id=e.preparation_id AND sp.tenant_id=t.id AND sp.admin_user_id=u.id
+ JOIN public.saas_payment_intents pi ON pi.id=e.payment_intent_id AND pi.preparation_id=sp.id AND pi.tenant_id=t.id AND pi.admin_user_id=u.id
+ WHERE s.id=p_session AND t.id=p_tenant AND u.id=p_actor AND s.active_role='TENANT_ADMIN'
+ AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp() AND u.status='ACTIVE' AND NOT u.is_master
+ AND t.status='ATIVO' AND m.role='TENANT_ADMIN' AND m.status='ATIVA'
+ AND e.status='ACTIVE' AND e.valid_from<=clock_timestamp() AND e.valid_until>clock_timestamp()
+ FOR SHARE OF s,u,t,m,e,sp,pi
+ ) q;
+$$;
 -- M42528: private single-use approval snapshot, disposable CI only.
 CREATE TABLE public.fr_v23_identity_admission_approvals(
  invitation_id uuid PRIMARY KEY REFERENCES public.fr_v23_identity_invite_bindings(invitation_id),
@@ -289,6 +329,7 @@ CREATE TABLE public.fr_v23_identity_admission_approvals(
  cycle_id uuid NOT NULL, document_id uuid NOT NULL,
  policy_hash text NOT NULL CHECK(policy_hash ~ '^[0-9a-f]{64}$'),
  document_hash text NOT NULL CHECK(document_hash ~ '^[0-9a-f]{64}$'),
+ authority_hash text NOT NULL CHECK(authority_hash ~ '^[0-9a-f]{64}$'),
  joined date NOT NULL, quotas int NOT NULL CHECK(quotas BETWEEN 1 AND 400),
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  expires_at timestamptz NOT NULL,
@@ -1519,6 +1560,9 @@ GRANT EXECUTE ON FUNCTION public.fr_v23_cycle(text,uuid,uuid,date,date,date,date
  public.fr_v23_exit_request(text,uuid,uuid,uuid,uuid,text),public.fr_v23_exit_position(text,uuid,uuid,uuid),
  public.fr_v23_reconciliation_position(text,uuid,uuid,uuid) TO frcaixinha_pg18_app;
 REVOKE ALL ON FUNCTION public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,int)
+ FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
+ frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier;
+REVOKE ALL ON FUNCTION public.fr_v23_approval_authority_hash(uuid,uuid,uuid),public.fr_v23_approval_source_version()
  FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
  frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier;
 COMMIT;

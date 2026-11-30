@@ -762,6 +762,23 @@ async def main():
                 await asyncio.to_thread(exercise_renewal,UUID(str(new_tenant)),UUID(str(new_admin)),admin_raw,
                                         UUID(str(other)),ho["Authorization"].split()[1],UUID(str(price)),
                                         UUID(str(doc_a)),a_hash,bool(index))
+            # Independent synthetic tenant, same disposable database, so committed
+            # concurrent admission cannot alter the original capacity race.
+            race_admin=await user()
+            race_tenant=await tenant(race_admin)
+            race_headers=await token(race_tenant,race_admin,"TENANT_ADMIN")
+            await seed_license(race_tenant,race_admin,"MONTHLY",8990)
+            await owner.execute("INSERT INTO public.contract_acceptances(document_id,document_kind,user_id,tenant_id,evidence_hash,evidence_method) VALUES($1,'TENANT_MEMBERSHIP',$2,$3,$4,'CI_VERIFIED_IDENTITY')",doc,race_admin,race_tenant,"b"*64)
+            race_prefix=f"/tenants/{race_tenant}/v23"
+            race_form={**cycle,"request_id":str(uuid4())}
+            race_preview=await client.post(race_prefix+"/policies/preview",json=race_form,headers=race_headers)
+            assert race_preview.status_code==200,race_preview.text
+            race_digest=race_preview.json()["policy_hash"]
+            race_open=await client.post(race_prefix+"/cycles",json={**race_form,"policy_hash":race_digest,"accepted":True},headers=race_headers)
+            assert race_open.status_code==200,race_open.text
+            from m41400_cycle_identity_ci import exercise_scoped_race
+            await asyncio.to_thread(exercise_scoped_race,UUID(str(race_tenant)),UUID(race_open.json()["cycle_id"]),
+                                    race_headers["Authorization"].split()[1],UUID(str(doc)),race_digest)
             await owner.execute("UPDATE public.sessions SET revoked_at=now() WHERE token_hash=encode(public.digest($1,'sha256'),'hex')",h["Authorization"].split()[1])
             await post("/manual-receipts",selected,h,403)
             await get("/form-options",h,403)

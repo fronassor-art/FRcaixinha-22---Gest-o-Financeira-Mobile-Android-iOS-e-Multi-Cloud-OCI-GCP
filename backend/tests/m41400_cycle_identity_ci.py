@@ -1,5 +1,6 @@
 """Executed by the existing M41320 disposable PG18 integration after its regression assertions."""
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from datetime import date
 from uuid import uuid4
 import psycopg
@@ -224,6 +225,32 @@ def exercise_scoped(tenant,cycle,admin_token,member_token,doc,digest):
         assert conn.execute("SELECT accepted_at IS NULL FROM public.invitations WHERE id=%s",(inv,)).fetchone()[0]
         assert conn.execute("SELECT consumed_at IS NULL FROM public.fr_v23_identity_admission_approvals WHERE invitation_id=%s",(inv,)).fetchone()[0]
         assert conn.execute("SELECT count(*) FROM public.users WHERE email=%s",(email,)).fetchone()==(0,)
+        # Restore visible state, never its source version. Each case rolls back.
+        actor=conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()[0]
+        transitions=(
+            ("UPDATE public.sessions SET active_role=%s WHERE token_hash=%s","TENANT_MEMBER","TENANT_ADMIN",hash_token(admin_token)),
+            ("UPDATE public.memberships SET status=%s WHERE user_id=(SELECT admin_user_id FROM public.tenants WHERE id=%s) AND tenant_id=%s AND role='TENANT_ADMIN'","SUSPENSA","ATIVA",tenant),
+            ("UPDATE public.users SET status=%s WHERE id=%s","SUSPENDED","ACTIVE",actor),
+            ("UPDATE public.tenants SET status=%s WHERE id=%s","SUSPENSO","ATIVO",tenant),
+            ("UPDATE public.saas_license_entitlements SET status=%s WHERE tenant_id=%s","SUSPENDED","ACTIVE",tenant),
+        )
+        for sql,disabled,restored,key in transitions:
+            keys=(key,key) if "memberships" in sql else (key,)
+            with conn.transaction(force_rollback=True):
+                assert conn.execute(sql,(disabled,*keys)).rowcount==1
+                reject(redeem_identity_admission_approval_ci,conn,**args)
+                assert conn.execute(sql,(restored,*keys)).rowcount==1
+                assert conn.execute("SELECT public.fr_v23_actor(%s,%s,true)",(admin_token,tenant)).fetchone()[0]==actor
+                assert conn.execute("SELECT members_limit FROM public.fr_v23_license(%s,%s)",(tenant,actor)).fetchone()[0]>0
+                reject(redeem_identity_admission_approval_ci,conn,**args)
+                assert conn.execute("SELECT consumed_at IS NULL FROM public.fr_v23_identity_admission_approvals WHERE invitation_id=%s",(inv,)).fetchone()[0]
+                assert conn.execute("SELECT count(*) FROM public.users WHERE email=%s",(email,)).fetchone()==(0,)
+        with conn.transaction(force_rollback=True):
+            version=conn.execute("SELECT fr_v23_approval_version FROM public.sessions WHERE token_hash=%s",(hash_token(admin_token),)).fetchone()[0]
+            conn.execute("UPDATE public.sessions SET fr_v23_approval_version=%s WHERE token_hash=%s",(version,hash_token(admin_token)))
+            assert conn.execute("SELECT fr_v23_approval_version FROM public.sessions WHERE token_hash=%s",(hash_token(admin_token),)).fetchone()[0]!=version
+            reject(redeem_identity_admission_approval_ci,conn,**args)
+        print("M42529_AUTHORITY_RESTORED_STATE_OLD_APPROVAL_DENIED=PASS")
         person,member,consent,count=redeem_identity_admission_approval_ci(conn,**args)
         assert count==11
         assert conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()==(original[0]+1,original[1]+2)
@@ -233,3 +260,49 @@ def exercise_scoped(tenant,cycle,admin_token,member_token,doc,digest):
         reject(redeem_identity_admission_approval_ci,conn,**args)
         assert conn.execute("SELECT count(*) FROM public.audit_events WHERE action='CI_SCOPED_MEMBER_ADMITTED' AND object_id=%s AND evidence_ref=%s",(str(member),str(inv))).fetchone()==(1,)
     print("M42528_SCOPED_ADMISSION_APPROVAL_NO_ADMIN_BEARER=PASS")
+
+
+def exercise_scoped_race(tenant,cycle,admin_token,doc,digest):
+    """Real committed races in a dedicated synthetic tenant of the existing CI DB."""
+    email=f"m42529-{uuid4()}@example.invalid"
+    digits=[int(v) for v in str(uuid4().int)[:9]]
+    for n in (9,10):
+        rem=(sum(digits[i]*(n+1-i) for i in range(n))*10)%11
+        digits.append(0 if rem==10 else rem)
+    joined=date(2027,1,10)
+    with connection() as conn:
+        assert conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()==(0,0)
+        inv,raw=stage_cycle_identity_invite_ci(conn,admin_token=admin_token,tenant=tenant,
+            cycle=cycle,email=email,joined=joined,quotas=2)
+        assert simulate_invitation_delivery_ci(conn,inv)
+        proof=prepare_invite_email_verification_ci(conn,invitation_id=inv)
+        def race(fn,kwargs):
+            barrier=Barrier(2)
+            def attempt(_):
+                with connection() as db:
+                    db.execute("SET statement_timeout='30s'")
+                    barrier.wait(timeout=15)
+                    try:
+                        return fn(db,**kwargs)
+                    except (LifecycleDenied,psycopg.errors.InsufficientPrivilege,psycopg.errors.UniqueViolation):
+                        return None
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results=list(executor.map(attempt,range(2)))
+            assert sum(x is not None for x in results)==1
+            return next(x for x in results if x is not None)
+        approval=race(issue_identity_admission_approval_ci,dict(admin_token=admin_token,tenant=tenant,invitation_id=inv))
+        args=dict(tenant=tenant,approval=approval,invitation_token=raw,verification_token=proof,
+            cycle=cycle,policy_hash=digest,document_id=doc,document_hash="a"*64,joined=joined,quotas=2,
+            accepted=True,name="Membro sintético M42529",cpf="".join(map(str,digits)),phone="11999990000",
+            password="CI-Only-M42529-Test-Password!")
+        person,member,consent,count=race(redeem_identity_admission_approval_ci,args)
+        assert count==11
+        assert conn.execute("SELECT count(*) FROM public.users WHERE email=%s",(email,)).fetchone()==(1,)
+        assert conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()==(1,2)
+        assert conn.execute("SELECT count(*) FROM public.fr_v23_identity_admission_approvals WHERE invitation_id=%s AND consumed_at IS NOT NULL",(inv,)).fetchone()==(1,)
+        assert conn.execute("SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=%s AND membership_id=%s AND consent_id=%s",(cycle,member,consent)).fetchone()==(1,)
+        assert conn.execute("SELECT count(*) FROM public.contributions WHERE membership_id=%s AND amount_paid=0",(member,)).fetchone()==(count,)
+        assert conn.execute("SELECT count(*) FROM public.sessions WHERE user_id=%s",(person,)).fetchone()==(0,)
+        assert conn.execute("SELECT count(*) FROM public.audit_events WHERE tenant_id=%s AND action='CI_SCOPED_MEMBER_ADMITTED' AND object_id=%s AND evidence_ref=%s",(tenant,str(member),str(inv))).fetchone()==(1,)
+        reject(redeem_identity_admission_approval_ci,conn,**args)
+    print("M42529_SCOPED_APPROVAL_CONCURRENT_ISSUE_REDEEM_COMMITTED_ONCE=PASS")

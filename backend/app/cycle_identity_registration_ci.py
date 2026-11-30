@@ -248,13 +248,17 @@ def issue_identity_admission_approval_ci(conn, *, admin_token: str, tenant: UUID
         p=_policy(conn,tenant,cycle,actor,joined,quotas)
         if p[:2]!=(doc,digest):
             raise LifecycleDenied("Autorização indisponível.")
+        authority=conn.execute("SELECT public.fr_v23_approval_authority_hash(%s,%s,%s)",
+                               (sid,tenant,actor)).fetchone()[0]
+        if not authority:
+            raise LifecycleDenied("Autorização indisponível.")
         raw,hashed=generate_session_token()
         conn.execute(
             "INSERT INTO public.fr_v23_identity_admission_approvals "
-            "(invitation_id,session_id,actor,token_hash,cycle_id,document_id,policy_hash,joined,quotas,document_hash,expires_at) "
-            "SELECT i.id,s.id,%s,%s,%s,%s,%s,%s,%s,%s,least(s.expires_at,i.expires_at,clock_timestamp()+interval '10 minutes') "
+            "(invitation_id,session_id,actor,token_hash,cycle_id,document_id,policy_hash,joined,quotas,document_hash,authority_hash,expires_at) "
+            "SELECT i.id,s.id,%s,%s,%s,%s,%s,%s,%s,%s,%s,least(s.expires_at,i.expires_at,clock_timestamp()+interval '10 minutes') "
             "FROM public.sessions s CROSS JOIN public.invitations i WHERE s.id=%s AND i.id=%s",
-            (actor,hashed,cycle,doc,digest,joined,quotas,p[3],sid,invitation_id))
+            (actor,hashed,cycle,doc,digest,joined,quotas,p[3],authority,sid,invitation_id))
         return raw
 
 
@@ -264,7 +268,7 @@ def _approval_authority(conn, tenant, registration, approval, *, consumed=False)
             or not 32<=len(registration["invitation_token"])<=512):
         raise LifecycleDenied("Autorização indisponível.")
     row=conn.execute(
-        "SELECT a.invitation_id,a.actor,a.cycle_id,a.document_id,a.policy_hash,a.joined,a.quotas,a.document_hash "
+        "SELECT a.invitation_id,a.actor,a.cycle_id,a.document_id,a.policy_hash,a.joined,a.quotas,a.document_hash,a.session_id,a.authority_hash "
         "FROM public.fr_v23_identity_admission_approvals a "
         "JOIN public.sessions s ON s.id=a.session_id AND s.user_id=a.actor "
         "JOIN public.invitations i ON i.id=a.invitation_id AND i.inviter_user_id=a.actor "
@@ -278,11 +282,15 @@ def _approval_authority(conn, tenant, registration, approval, *, consumed=False)
         "AND (a.consumed_at IS NOT NULL)=%s AND (i.accepted_at IS NOT NULL)=%s "
         "FOR UPDATE OF a FOR SHARE OF s,i,b",
         (hash_token(approval),hash_token(registration["invitation_token"]),tenant,consumed,consumed)).fetchone()
-    if not row or tuple(row[2:])!=tuple(registration.get(k) for k in
+    if not row or tuple(row[2:8])!=tuple(registration.get(k) for k in
             ("cycle","document_id","policy_hash","joined","quotas","document_hash")):
         raise LifecycleDenied("Autorização indisponível.")
     p=_policy(conn,tenant,row[2],row[1],row[5],row[6])
     if (p[0],p[1],p[3])!=(row[3],row[4],row[7]):
+        raise LifecycleDenied("Autorização indisponível.")
+    authority=conn.execute("SELECT public.fr_v23_approval_authority_hash(%s,%s,%s)",
+                           (row[8],tenant,row[1])).fetchone()[0]
+    if not authority or authority!=row[9]:
         raise LifecycleDenied("Autorização indisponível.")
     return row[0],row[1]
 
