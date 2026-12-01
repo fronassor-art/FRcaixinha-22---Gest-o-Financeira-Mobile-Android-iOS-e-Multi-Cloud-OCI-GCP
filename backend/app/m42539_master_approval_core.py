@@ -116,7 +116,35 @@ def verify_locked_approval(c, row, *, now, bearer, password, possession, review,
     return digest, event_hash
 
 
-def require_current_deadline(c, session_expiry, now):
+def require_current_deadline(c, session_expiry, now, *, not_before=0):
     if (type(now) is not int or now < 0 or type(session_expiry) is not int
-            or now >= min(c.expires, session_expiry)):
+            or type(not_before) is not int or not_before < 0
+            or now < not_before or now >= min(c.expires, session_expiry)):
         raise ApprovalDenied("M42240_EXPIRY")
+
+
+def next_attempt_budget(used, *, now, limit, window):
+    """Calculate the next locked budget row without storage or clock I/O.
+
+    Only the trusted executor may load and persist this tuple. A malformed
+    persisted window never becomes a fresh allowance. No production policy
+    is implied by the caller's synthetic limit or window.
+    """
+    if (type(now) is not int or not 0 <= now < 2**63
+            or type(limit) is not int or not 0 < limit < 2**31
+            or type(window) is not int or not 0 < window < 2**63):
+        raise ApprovalDenied("M42250_BUDGET_STATE")
+    if used is None:
+        return now, 1, now
+    if type(used) is not tuple or len(used) != 3 or any(type(x) is not int for x in used):
+        raise ApprovalDenied("M42250_BUDGET_STATE")
+    start, attempts, last = used
+    if now < last:
+        raise ApprovalDenied("M42250_CLOCK")
+    if not (0 <= start <= last < start + window and 1 <= attempts <= limit):
+        raise ApprovalDenied("M42250_BUDGET_STATE")
+    if now >= start + window:
+        return now, 1, now
+    if attempts >= limit:
+        raise ApprovalDenied("M42250_RATE_LIMIT")
+    return start, attempts + 1, now

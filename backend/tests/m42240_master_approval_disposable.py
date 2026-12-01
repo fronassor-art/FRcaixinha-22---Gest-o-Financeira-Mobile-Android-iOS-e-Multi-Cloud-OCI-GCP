@@ -116,7 +116,7 @@ def approve_candidate(conn, c, *, bearer, password, possession, review):
           FROM m42240.request r
           JOIN m42240.session s ON s.id=%s AND s.actor=%s
              AND s.role='MASTER' AND NOT s.revoked
-          JOIN m42240.identity m ON m.id=s.actor AND m.active AND m.master
+          JOIN m42240.identity m ON m.id=s.actor AND m.active AND m.master AND m.email_verified
           JOIN m42240.identity v ON v.id=%s AND v.active AND v.reviewer_eligible AND v.email_verified
           JOIN m42240.identity u ON u.id=r.candidate AND u.active AND u.email_verified
              AND NOT u.master
@@ -125,11 +125,13 @@ def approve_candidate(conn, c, *, bearer, password, possession, review):
           WHERE r.id=%s AND r.state='MASTER_REVIEW'
           FOR UPDATE OF r,s,m,v,u,t,d
         """,(c.session,c.master,c.reviewer,c.request)).fetchone()
+        verified_at=db_now(conn)
         digest,event_hash=verify_locked_approval(
-            c,row,now=db_now(conn),bearer=bearer,password=password,
+            c,row,now=verified_at,bearer=bearer,password=password,
             possession=possession,review=review,verify_password=HASHER.verify)
         check_key_ownership(conn, ((row[12],c.master),(row[13],c.reviewer)), (), ApprovalDenied)
-        require_current_deadline(c,row[10],db_now(conn))
+        before_cas=db_now(conn)
+        require_current_deadline(c,row[10],before_cas,not_before=verified_at)
         if conn.execute("""
             UPDATE m42240.request SET state='APPROVED',revision=revision+1,previous_hash=%s
             WHERE id=%s AND revision=%s AND state='MASTER_REVIEW'
@@ -142,7 +144,7 @@ def approve_candidate(conn, c, *, bearer, password, possession, review):
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
         """,(c.request,c.revision+1,c.challenge,c.master,c.reviewer,
              digest,c.previous_hash,event_hash))
-        require_current_deadline(c,row[10],db_now(conn))
+        require_current_deadline(c,row[10],db_now(conn),not_before=before_cas)
     return "APPROVED_SYNTHETIC_ONLY"
 
 
@@ -264,6 +266,7 @@ def test_self_approval_rejected(sample,field,source):
 @pytest.mark.parametrize("sql,field",[
     ("UPDATE m42240.identity SET master=false WHERE id=%s","master"),
     ("UPDATE m42240.identity SET active=false WHERE id=%s","master"),
+    ("UPDATE m42240.identity SET email_verified=false WHERE id=%s","master"),
     ("UPDATE m42240.identity SET reviewer_eligible=false WHERE id=%s","reviewer"),
     ("UPDATE m42240.identity SET active=false WHERE id=%s","reviewer"),
     ("UPDATE m42240.identity SET email_verified=false WHERE id=%s","candidate"),
@@ -384,3 +387,22 @@ def test_m42539_deadline_exact_boundary_and_malformed_clock(sample):
     with pytest.raises(ApprovalDenied,match="M42240_EXPIRY"):
         require_current_deadline(c,c.expires-1,c.expires-1)
     unchanged(c)
+
+
+@pytest.mark.parametrize("offsets,allowed", [
+    ((0,0,0),True), ((0,1,2),True), ((0,-1,0),False),
+    ((0,2,1),False), ((0,1,90),False), ((0,90,90),False),
+])
+def test_m42570_clock_regression_and_expiry_rollback(sample,monkeypatch,offsets,allowed):
+    c=sample[0]
+    p=proofs(sample)
+    times=iter(c.expires-90+offset for offset in offsets)
+    monkeypatch.setitem(globals(),"db_now",lambda _:next(times))
+    if allowed:
+        assert submit(sample,overrides=p)=="APPROVED_SYNTHETIC_ONLY"
+        row,events=state(c)
+        assert row[:2]==("APPROVED",1) and len(events)==1
+    else:
+        with pytest.raises(ApprovalDenied,match="M42240_EXPIRY"):
+            submit(sample,overrides=p)
+        unchanged(c)

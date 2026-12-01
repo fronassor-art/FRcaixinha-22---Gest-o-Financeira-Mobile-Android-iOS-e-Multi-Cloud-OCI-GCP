@@ -3,6 +3,9 @@ Reuses M42240 tables and existing M40700 CI roles. No production wiring.
 """
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from dataclasses import replace
+from uuid import uuid4
+from app.m42539_master_approval_core import next_attempt_budget
 import hmac
 import os
 import re
@@ -77,7 +80,7 @@ def reserve_attempt(c, bearer):
                 SELECT s.bearer_digest,s.expiry
                 FROM m42240.session s JOIN m42240.identity i ON i.id=s.actor
                 WHERE s.id=%s AND s.actor=%s AND s.role='MASTER'
-                  AND NOT s.revoked AND i.active AND i.master
+                  AND NOT s.revoked AND i.active AND i.master AND i.email_verified
                 FOR UPDATE OF s,i
             """,(c.session,c.master)).fetchone()
             now=db_now(conn)
@@ -89,19 +92,21 @@ def reserve_attempt(c, bearer):
                 SELECT window_start,attempts,last_seen
                 FROM m42240.attempt_budget WHERE actor=%s FOR UPDATE
             """,(c.master,)).fetchone()
+            next_row=next_attempt_budget(used,now=now,limit=LIMIT,window=WINDOW)
             if used is None:
-                conn.execute("INSERT INTO m42240.attempt_budget VALUES(%s,%s,1,%s)",
-                             (c.master,now,now))
-            elif now<used[2]:
-                raise ApprovalDenied("M42250_CLOCK")
-            elif now>=used[0]+WINDOW:
-                conn.execute("UPDATE m42240.attempt_budget SET window_start=%s,attempts=1,last_seen=%s WHERE actor=%s",
-                             (now,now,c.master))
-            elif used[1]>=LIMIT:
-                raise ApprovalDenied("M42250_RATE_LIMIT")
+                saved=conn.execute("""
+                    INSERT INTO m42240.attempt_budget VALUES(%s,%s,%s,%s)
+                    RETURNING window_start,attempts,last_seen
+                """,(c.master,*next_row)).fetchone()
             else:
-                conn.execute("UPDATE m42240.attempt_budget SET attempts=attempts+1,last_seen=%s WHERE actor=%s",
-                             (now,c.master))
+                saved=conn.execute("""
+                    UPDATE m42240.attempt_budget
+                    SET window_start=%s,attempts=%s,last_seen=%s
+                    WHERE actor=%s AND window_start=%s AND attempts=%s AND last_seen=%s
+                    RETURNING window_start,attempts,last_seen
+                """,(*next_row,c.master,*used)).fetchone()
+            if saved!=next_row:
+                raise ApprovalDenied("M42250_BUDGET_STATE")
 
 
 def submit_limited(sample,c=None,overrides=None,conn=None):
@@ -273,3 +278,72 @@ def test_gate_before_connection(monkeypatch):
     monkeypatch.setenv("CI_M42250_DISPOSABLE","0")
     with pytest.raises(RuntimeError,match="M42250_DISPOSABLE_ONLY"):
         connect()
+
+
+def test_m42570_unverified_master_cannot_charge_or_approve(sample):
+    c=sample[0]
+    with connect() as conn:
+        conn.execute("UPDATE m42240.identity SET email_verified=false WHERE id=%s",(c.master,))
+    with pytest.raises(ApprovalDenied,match="M42250_SESSION"):
+        submit_limited(sample)
+    assert count(c)==0
+    unchanged(c)
+
+
+def test_m42570_revocation_between_budget_and_approval(sample):
+    c=sample[0]
+    reserve_attempt(c,sample[3])
+    with connect() as conn:
+        conn.execute("UPDATE m42240.identity SET email_verified=false WHERE id=%s",(c.master,))
+        with pytest.raises(ApprovalDenied,match="M42240_CONTEXT"):
+            approve_candidate(conn,c,**proofs(sample))
+    assert count(c)==1
+    unchanged(c)
+
+
+@pytest.mark.parametrize("mode",["inverted","over_limit","expired_last"])
+def test_m42570_corrupt_budget_never_resets(sample,mode):
+    c=sample[0]
+    reserve_attempt(c,sample[3])
+    with connect() as conn:
+        now=db_now(conn)
+        bad={"inverted":(now-10,1,now-20),
+             "over_limit":(now-120,LIMIT+1,now-120),
+             "expired_last":(now-120,1,now-60)}[mode]
+        conn.execute("UPDATE m42240.attempt_budget SET window_start=%s,attempts=%s,last_seen=%s WHERE actor=%s",(*bad,c.master))
+    with pytest.raises(ApprovalDenied,match="M42250_BUDGET_STATE"):
+        reserve_attempt(c,sample[3])
+    with connect() as conn:
+        assert conn.execute("SELECT window_start,attempts,last_seen FROM m42240.attempt_budget WHERE actor=%s",(c.master,)).fetchone()==bad
+    unchanged(c)
+
+
+def test_m42570_budget_shared_between_master_sessions(sample):
+    c=sample[0]
+    other=replace(c,session=uuid4())
+    bearer="a"*64
+    with connect() as conn:
+        conn.execute("INSERT INTO m42240.session VALUES(%s,%s,%s,'MASTER',%s,false)",
+                     (other.session,c.master,sha256(bearer.encode("ascii")).hexdigest(),db_now(conn)+180))
+    reserve_attempt(c,sample[3])
+    for _ in range(LIMIT-1):
+        reserve_attempt(other,bearer)
+    with pytest.raises(ApprovalDenied,match="M42250_RATE_LIMIT"):
+        reserve_attempt(c,sample[3])
+    assert count(c)==LIMIT
+    unchanged(c)
+
+
+@pytest.mark.parametrize("used,now",[
+    ((0,True,1),2), ((0,0,1),2), ((0,1,60),61),
+    ((2,1,1),3), ((0,4,1),61), (None,True),
+])
+def test_m42570_budget_strict_types_and_state(used,now):
+    with pytest.raises(ApprovalDenied,match="M42250_BUDGET_STATE"):
+        next_attempt_budget(used,now=now,limit=LIMIT,window=WINDOW)
+
+
+def test_m42570_budget_exact_boundary():
+    assert next_attempt_budget((100,LIMIT,159),now=160,limit=LIMIT,window=WINDOW)==(160,1,160)
+    with pytest.raises(ApprovalDenied,match="M42250_RATE_LIMIT"):
+        next_attempt_budget((100,LIMIT,159),now=159,limit=LIMIT,window=WINDOW)
