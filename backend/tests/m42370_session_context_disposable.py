@@ -19,7 +19,7 @@ import pytest
 from app.m42370_session_context_candidate import SessionIntent,canonical,challenge_request_message
 from app.m42270_password_recovery_candidate import RecoveryDenied
 from m42350_initial_credential_disposable import connect as prior_connect,prepare,call,digest
-from m42240_master_approval_disposable import HASHER,sample,public
+from m42240_master_approval_disposable import HASHER,sample,public,read_context_epochs
 from m42290_admin_recovery_disposable import admin,command
 from m42320_admin_security_integration_disposable import reset_call,replace_call
 from m42310_admin_replacement_disposable import request
@@ -53,33 +53,6 @@ CREATE TRIGGER m42370_binding_truncate BEFORE TRUNCATE ON m42240.scoped_session_
 
 # M42410: transactionally monotonic context history; disposable fixture ONLY.
 DDL += """
-CREATE TABLE m42240.context_epoch(
- kind text NOT NULL CHECK(kind IN ('identity','authenticator_state','tenant',
-     'admin_role_grant','request','document','initial_credential_challenge')),
- object_id uuid NOT NULL, epoch bigint NOT NULL CHECK(epoch>0),
- PRIMARY KEY(kind,object_id)
-);
-REVOKE ALL ON m42240.context_epoch
- FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
-CREATE FUNCTION m42240.bump_context_epoch() RETURNS trigger
- LANGUAGE plpgsql SET search_path=pg_catalog AS $m42410$
-DECLARE k uuid;
-BEGIN
- IF TG_OP='UPDATE' THEN
-   IF to_jsonb(OLD)->>TG_ARGV[0] IS DISTINCT FROM to_jsonb(NEW)->>TG_ARGV[0] THEN
-     RAISE EXCEPTION 'M42410_CONTEXT_ID_IMMUTABLE';
-   END IF;
-   IF to_jsonb(OLD)=to_jsonb(NEW) THEN RETURN NEW; END IF;
- END IF;
- IF TG_OP='DELETE' THEN k=(to_jsonb(OLD)->>TG_ARGV[0])::uuid;
- ELSE k=(to_jsonb(NEW)->>TG_ARGV[0])::uuid; END IF;
- INSERT INTO m42240.context_epoch(kind,object_id,epoch) VALUES(TG_TABLE_NAME,k,1)
- ON CONFLICT(kind,object_id) DO UPDATE SET epoch=context_epoch.epoch+1;
- IF TG_OP='DELETE' THEN RETURN OLD; END IF;
- RETURN NEW;
-END $m42410$;
-REVOKE ALL ON FUNCTION m42240.bump_context_epoch() FROM PUBLIC,
- m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
 CREATE FUNCTION m42240.guard_session_monotonic() RETURNS trigger
  LANGUAGE plpgsql SET search_path=pg_catalog AS $m42410$
 BEGIN
@@ -96,9 +69,7 @@ CREATE TRIGGER m42410_session_monotonic BEFORE UPDATE ON m42240.session
  FOR EACH ROW EXECUTE FUNCTION m42240.guard_session_monotonic();
 """
 for _table,_key in (
-    ("identity","id"),("authenticator_state","actor"),("tenant","id"),
-    ("admin_role_grant","id"),("request","id"),("document","id"),
-    ("initial_credential_challenge","id"),
+    ("admin_role_grant","id"),("initial_credential_challenge","id"),
 ):
     DDL += f"""
 CREATE TRIGGER m42410_context_epoch AFTER INSERT OR UPDATE OR DELETE
@@ -107,36 +78,12 @@ CREATE TRIGGER m42410_context_epoch AFTER INSERT OR UPDATE OR DELETE
 
 # M42420: history and monotonic heads; no production migration.
 DDL += """
-CREATE TABLE m42240.context_epoch_event(
- kind text NOT NULL, object_id uuid NOT NULL, epoch bigint NOT NULL CHECK(epoch>0),
- recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- PRIMARY KEY(kind,object_id,epoch),
- FOREIGN KEY(kind,object_id) REFERENCES m42240.context_epoch(kind,object_id)
-);
 CREATE TABLE m42240.session_revocation_event(
  session_id uuid PRIMARY KEY REFERENCES m42240.session,
  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
-REVOKE ALL ON m42240.context_epoch_event,m42240.session_revocation_event
+REVOKE ALL ON m42240.session_revocation_event
  FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
-CREATE FUNCTION m42240.guard_epoch_head() RETURNS trigger
- LANGUAGE plpgsql SET search_path=pg_catalog AS $m42420$
-BEGIN
- IF TG_OP='INSERT' THEN
-   IF NEW.epoch<>1 THEN RAISE EXCEPTION 'M42420_EPOCH_SEQUENCE'; END IF;
- ELSIF (OLD.kind,OLD.object_id) IS DISTINCT FROM (NEW.kind,NEW.object_id)
-      OR NEW.epoch<>OLD.epoch+1 THEN
-   RAISE EXCEPTION 'M42420_EPOCH_SEQUENCE';
- END IF;
- RETURN NEW;
-END $m42420$;
-CREATE FUNCTION m42240.record_epoch_event() RETURNS trigger
- LANGUAGE plpgsql SET search_path=pg_catalog AS $m42420$
-BEGIN
- INSERT INTO m42240.context_epoch_event(kind,object_id,epoch)
- VALUES(NEW.kind,NEW.object_id,NEW.epoch);
- RETURN NEW;
-END $m42420$;
 CREATE FUNCTION m42240.record_session_revocation() RETURNS trigger
  LANGUAGE plpgsql SET search_path=pg_catalog AS $m42420$
 BEGIN
@@ -149,26 +96,17 @@ BEGIN
  END IF;
  RETURN NEW;
 END $m42420$;
-REVOKE ALL ON FUNCTION m42240.guard_epoch_head(),m42240.record_epoch_event(),
- m42240.record_session_revocation() FROM PUBLIC,m40680_auth,m40650_app,
+REVOKE ALL ON FUNCTION m42240.record_session_revocation() FROM PUBLIC,m40680_auth,m40650_app,
  m40680_auth_login,m40650_ci_login;
-CREATE TRIGGER m42420_head_guard BEFORE INSERT OR UPDATE ON m42240.context_epoch
- FOR EACH ROW EXECUTE FUNCTION m42240.guard_epoch_head();
-CREATE TRIGGER m42420_head_event AFTER INSERT OR UPDATE ON m42240.context_epoch
- FOR EACH ROW EXECUTE FUNCTION m42240.record_epoch_event();
-CREATE TRIGGER m42420_head_delete BEFORE DELETE ON m42240.context_epoch
- FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
 CREATE TRIGGER m42420_revocation AFTER INSERT OR UPDATE ON m42240.session
  FOR EACH ROW EXECUTE FUNCTION m42240.record_session_revocation();
 """
-for _table in ("context_epoch_event","session_revocation_event"):
+for _table in ("session_revocation_event",):
     DDL += f"""
 CREATE TRIGGER m42420_event_rows BEFORE UPDATE OR DELETE ON m42240.{_table}
  FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
 """
-for _table in ("context_epoch","context_epoch_event","session_revocation_event",
-               "identity","authenticator_state","tenant","admin_role_grant",
-               "request","document","initial_credential_challenge","session"):
+for _table in ("session_revocation_event","admin_role_grant","initial_credential_challenge"):
     DDL += f"""
 CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.{_table}
  FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
@@ -176,20 +114,7 @@ CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.{_table}
 
 
 def context_epochs(conn,keys):
-    # Each underlying row is already locked by context(); writers advance
-    # the epoch in that same transaction. Missing history now fails closed.
-    epochs=[]
-    for kind,object_id in keys:
-        row=conn.execute("""SELECT h.epoch,(SELECT count(*) FROM m42240.context_epoch_event e
-              WHERE e.kind=h.kind AND e.object_id=h.object_id),
-              (SELECT max(e.epoch) FROM m42240.context_epoch_event e
-               WHERE e.kind=h.kind AND e.object_id=h.object_id)
-              FROM m42240.context_epoch h WHERE h.kind=%s AND h.object_id=%s""",
-                         (kind,object_id)).fetchone()
-        if row is None or row[0]!=row[1] or row[0]!=row[2]:
-            raise RecoveryDenied("M42420_EPOCH_HISTORY")
-        epochs.append(str(row[0]))
-    return ":".join(epochs)
+    return ":".join(map(str,read_context_epochs(conn,keys,RecoveryDenied)))
 
 
 def gate():

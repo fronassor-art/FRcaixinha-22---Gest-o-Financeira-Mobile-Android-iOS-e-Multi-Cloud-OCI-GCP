@@ -34,12 +34,6 @@ CREATE TABLE m42240.attempt_budget(
  last_seen bigint NOT NULL
 );
 REVOKE ALL ON m42240.attempt_budget FROM PUBLIC;
-CREATE FUNCTION m42240.reject_audit_mutation() RETURNS trigger
-LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
-BEGIN
- RAISE EXCEPTION 'M42250_AUDIT_APPEND_ONLY' USING ERRCODE='42501';
-END $$;
-REVOKE ALL ON FUNCTION m42240.reject_audit_mutation() FROM PUBLIC;
 CREATE TRIGGER m42250_audit_rows BEFORE UPDATE OR DELETE ON m42240.audit
 FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
 CREATE TRIGGER m42250_audit_truncate BEFORE TRUNCATE ON m42240.audit
@@ -347,3 +341,14 @@ def test_m42570_budget_exact_boundary():
     assert next_attempt_budget((100,LIMIT,159),now=160,limit=LIMIT,window=WINDOW)==(160,1,160)
     with pytest.raises(ApprovalDenied,match="M42250_RATE_LIMIT"):
         next_attempt_budget((100,LIMIT,159),now=159,limit=LIMIT,window=WINDOW)
+
+
+def test_m42580_stale_proof_after_reactivation_consumes_budget(sample):
+    c=sample[0]
+    with connect() as conn:
+        conn.execute("UPDATE m42240.identity SET active=false WHERE id=%s",(c.master,))
+        conn.execute("UPDATE m42240.identity SET active=true WHERE id=%s",(c.master,))
+    with pytest.raises(ApprovalDenied,match="M42580_CONTEXT_EPOCH"):
+        submit_limited(sample)
+    assert count(c)==1
+    unchanged(c)

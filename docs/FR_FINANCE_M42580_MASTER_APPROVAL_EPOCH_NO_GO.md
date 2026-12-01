@@ -1,0 +1,8 @@
+# FR Finance M42580 — geração de aprovação Master (NO-GO)
+Base 6d89f944eb56be00a2c04b9edbc3e1b56a610f2a, M42570 sincronizado. CTM 13.1, issue #5, CP26-0020/0061/0063/0072/0255/0256; matriz 330/2310 sem promoção.
+
+M42539 assina domínio V2 com vetor de sete epochs positivos (Master, revisor, candidato, sessão, tenant, documento, pedido), verificado sob os locks M42240. V1 não é aceito pelo verificador V2; novas provas de ambas as partes são indispensáveis. O digest de auditoria continua encadeado e inclui a mensagem V2. M42250 mantém cobrança persistente por identidade antes da aprovação.
+
+Reuso do journal M42410/M42420: antecipado no MESMO PG18 descartável, sem tabela paralela; triggers de entidades existentes e sessão a partir do primeiro fixture M42240. M42370 mantém triggers das tabelas posteriores e guardas de sessão/outbox existentes. A história de epochs é transacional e somente append; não constitui âncora externa nem protege contra proprietário privilegiado ou restore integral. Sessão revogada restaurada artificialmente no fixture inicial não recupera prova antiga; não se afirma que o bearer legado esteja inutilizado por esta intervenção. Geração separada de autenticador sem alteração de credencial/sessão, emissão real do desafio, integração HTTP e revogação global ainda exigem prova. Nenhum SQL operacional ou migration nova.
+
+Testes adicionais: reversão de contexto em 11 variantes, assinaturas antigas sob novo vetor, novas assinaturas, tipos/limites, rollback, história inconsistente, concorrência e orçamento persistente. CI a confirmar no SHA publicado; sem DB original, restart, reload, produção ou alteração de contrato. M40840/M40930 preservados; PIX/PAGAMENTOS/ATIVACAO reais OFF; PRODUCTION=BLOCKED.

@@ -87,6 +87,87 @@ CREATE TABLE m42240.authenticator_history(
 REVOKE ALL ON ALL TABLES IN SCHEMA m42240 FROM PUBLIC;
 REVOKE ALL ON m42240.authenticator_state,m42240.authenticator_history
  FROM m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE FUNCTION m42240.reject_audit_mutation() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $
+BEGIN
+ RAISE EXCEPTION 'M42250_AUDIT_APPEND_ONLY' USING ERRCODE='42501';
+END $;
+REVOKE ALL ON FUNCTION m42240.reject_audit_mutation() FROM PUBLIC;
+CREATE TABLE m42240.context_epoch(
+ kind text NOT NULL CHECK(kind IN ('identity','authenticator_state','tenant',
+     'admin_role_grant','request','document','initial_credential_challenge','session')),
+ object_id uuid NOT NULL, epoch bigint NOT NULL CHECK(epoch>0),
+ PRIMARY KEY(kind,object_id)
+);
+REVOKE ALL ON m42240.context_epoch
+ FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE FUNCTION m42240.bump_context_epoch() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog AS $m42410$
+DECLARE k uuid;
+BEGIN
+ IF TG_OP='UPDATE' THEN
+   IF to_jsonb(OLD)->>TG_ARGV[0] IS DISTINCT FROM to_jsonb(NEW)->>TG_ARGV[0] THEN
+     RAISE EXCEPTION 'M42410_CONTEXT_ID_IMMUTABLE';
+   END IF;
+   IF to_jsonb(OLD)=to_jsonb(NEW) THEN RETURN NEW; END IF;
+ END IF;
+ IF TG_OP='DELETE' THEN k=(to_jsonb(OLD)->>TG_ARGV[0])::uuid;
+ ELSE k=(to_jsonb(NEW)->>TG_ARGV[0])::uuid; END IF;
+ INSERT INTO m42240.context_epoch(kind,object_id,epoch) VALUES(TG_TABLE_NAME,k,1)
+ ON CONFLICT(kind,object_id) DO UPDATE SET epoch=context_epoch.epoch+1;
+ IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+ RETURN NEW;
+END $m42410$;
+REVOKE ALL ON FUNCTION m42240.bump_context_epoch() FROM PUBLIC,
+ m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TABLE m42240.context_epoch_event(
+ kind text NOT NULL, object_id uuid NOT NULL, epoch bigint NOT NULL CHECK(epoch>0),
+ recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(kind,object_id,epoch),
+ FOREIGN KEY(kind,object_id) REFERENCES m42240.context_epoch(kind,object_id)
+);
+REVOKE ALL ON m42240.context_epoch_event FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE FUNCTION m42240.guard_epoch_head() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog AS $m42420$
+BEGIN
+ IF TG_OP='INSERT' THEN
+   IF NEW.epoch<>1 THEN RAISE EXCEPTION 'M42420_EPOCH_SEQUENCE'; END IF;
+ ELSIF (OLD.kind,OLD.object_id) IS DISTINCT FROM (NEW.kind,NEW.object_id)
+      OR NEW.epoch<>OLD.epoch+1 THEN
+   RAISE EXCEPTION 'M42420_EPOCH_SEQUENCE';
+ END IF;
+ RETURN NEW;
+END $m42420$;
+CREATE FUNCTION m42240.record_epoch_event() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog AS $m42420$
+BEGIN
+ INSERT INTO m42240.context_epoch_event(kind,object_id,epoch)
+ VALUES(NEW.kind,NEW.object_id,NEW.epoch);
+ RETURN NEW;
+END $m42420$;
+REVOKE ALL ON FUNCTION m42240.guard_epoch_head(),m42240.record_epoch_event() FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42420_head_guard BEFORE INSERT OR UPDATE ON m42240.context_epoch
+ FOR EACH ROW EXECUTE FUNCTION m42240.guard_epoch_head();
+CREATE TRIGGER m42420_head_event AFTER INSERT OR UPDATE ON m42240.context_epoch
+ FOR EACH ROW EXECUTE FUNCTION m42240.record_epoch_event();
+CREATE TRIGGER m42420_head_delete BEFORE DELETE ON m42240.context_epoch
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42420_event_rows BEFORE UPDATE OR DELETE ON m42240.context_epoch_event
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42410_context_epoch AFTER INSERT OR UPDATE OR DELETE ON m42240.identity FOR EACH ROW EXECUTE FUNCTION m42240.bump_context_epoch('id');
+CREATE TRIGGER m42410_context_epoch AFTER INSERT OR UPDATE OR DELETE ON m42240.authenticator_state FOR EACH ROW EXECUTE FUNCTION m42240.bump_context_epoch('actor');
+CREATE TRIGGER m42410_context_epoch AFTER INSERT OR UPDATE OR DELETE ON m42240.tenant FOR EACH ROW EXECUTE FUNCTION m42240.bump_context_epoch('id');
+CREATE TRIGGER m42410_context_epoch AFTER INSERT OR UPDATE OR DELETE ON m42240.request FOR EACH ROW EXECUTE FUNCTION m42240.bump_context_epoch('id');
+CREATE TRIGGER m42410_context_epoch AFTER INSERT OR UPDATE OR DELETE ON m42240.document FOR EACH ROW EXECUTE FUNCTION m42240.bump_context_epoch('id');
+CREATE TRIGGER m42410_context_epoch AFTER INSERT OR UPDATE OR DELETE ON m42240.session FOR EACH ROW EXECUTE FUNCTION m42240.bump_context_epoch('id');
+CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.context_epoch FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.context_epoch_event FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.identity FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.authenticator_state FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.tenant FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.request FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.document FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.session FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
 """
 
 
@@ -101,6 +182,29 @@ def attest(conn):
         raise RuntimeError("M42240_DISPOSABLE_ONLY")
     previous_attest(conn)
 
+
+
+def read_context_epochs(conn,keys,denied=ApprovalDenied):
+    # Each underlying row is already locked by context(); writers advance
+    # the epoch in that same transaction. Missing history now fails closed.
+    epochs=[]
+    for kind,object_id in keys:
+        row=conn.execute("""SELECT h.epoch,(SELECT count(*) FROM m42240.context_epoch_event e
+              WHERE e.kind=h.kind AND e.object_id=h.object_id),
+              (SELECT max(e.epoch) FROM m42240.context_epoch_event e
+               WHERE e.kind=h.kind AND e.object_id=h.object_id)
+              FROM m42240.context_epoch h WHERE h.kind=%s AND h.object_id=%s""",
+                         (kind,object_id)).fetchone()
+        if row is None or row[0]!=row[1] or row[0]!=row[2]:
+            raise denied("M42420_EPOCH_HISTORY")
+        epochs.append(row[0])
+    return tuple(epochs)
+
+
+def approval_epochs(conn,c):
+    return read_context_epochs(conn, (("identity",c.master),("identity",c.reviewer),
+        ("identity",c.candidate),("session",c.session),("tenant",c.tenant),
+        ("document",c.document),("request",c.request)))
 
 
 def approve_candidate(conn, c, *, bearer, password, possession, review):
@@ -125,6 +229,9 @@ def approve_candidate(conn, c, *, bearer, password, possession, review):
           WHERE r.id=%s AND r.state='MASTER_REVIEW'
           FOR UPDATE OF r,s,m,v,u,t,d
         """,(c.session,c.master,c.reviewer,c.request)).fetchone()
+        if row is None:
+            raise ApprovalDenied("M42240_CONTEXT")
+        row=(*row,approval_epochs(conn,c))
         verified_at=db_now(conn)
         digest,event_hash=verify_locked_approval(
             c,row,now=verified_at,bearer=bearer,password=password,
@@ -162,7 +269,7 @@ def sample():
     password=secrets.token_urlsafe(24)
     with connect() as conn:
         now=db_now(conn)
-        c=Command(*(uuid4() for _ in range(8)),0,now+90,"a"*64,"b"*64,ZERO)
+        c=Command(*(uuid4() for _ in range(8)),0,now+90,"a"*64,"b"*64,ZERO,(1,)*7)
         with conn.transaction():
             conn.execute("INSERT INTO m42240.identity VALUES(%s,true,true,false,true,%s,%s)",
                          (c.master,HASHER.hash(password),public(a)))
@@ -356,7 +463,7 @@ def test_m42539_shared_core_rejects_malformed_locked_evidence(sample,mode):
     p=proofs(sample)
     row=(c.tenant,c.candidate,c.document,c.challenge,c.revision,c.expires,
          c.document_hash,c.recipient_digest,c.previous_hash,sha256(bearer.encode("ascii")).hexdigest(),
-         now+180,HASHER.hash(password),public(a),public(b))
+         now+180,HASHER.hash(password),public(a),public(b),c.epochs)
     kwargs=dict(p,now=now,verify_password=HASHER.verify)
     assert len(verify_locked_approval(c,row,**kwargs))==2
     if mode=="bool_revision":
@@ -366,7 +473,7 @@ def test_m42539_shared_core_rejects_malformed_locked_evidence(sample,mode):
     elif mode=="bad_digest":
         row=row[:9]+(None,)+row[10:]
     elif mode=="same_key":
-        row=row[:13]+(row[12],)
+        row=row[:13]+(row[12],)+row[14:]
     elif mode=="short_row":
         row=row[:-1]
     elif mode=="false_verifier":
@@ -406,3 +513,85 @@ def test_m42570_clock_regression_and_expiry_rollback(sample,monkeypatch,offsets,
         with pytest.raises(ApprovalDenied,match="M42240_EXPIRY"):
             submit(sample,overrides=p)
         unchanged(c)
+
+
+# M42580: old signatures never regain validity after committed context changes.
+@pytest.mark.parametrize("field,table,column,off,on,index",[
+    ("master","identity","active",False,True,0),
+    ("master","identity","master",False,True,0),
+    ("master","identity","email_verified",False,True,0),
+    ("reviewer","identity","reviewer_eligible",False,True,1),
+    ("reviewer","identity","email_verified",False,True,1),
+    ("candidate","identity","active",False,True,2),
+    ("candidate","identity","email_verified",False,True,2),
+    ("session","session","revoked",True,False,3),
+    ("tenant","tenant","active",False,True,4),
+    ("document","document","published",False,True,5),
+    ("request","request","state","SUSPENDED","MASTER_REVIEW",6),
+])
+def test_m42580_restored_context_does_not_restore_proof(sample,field,table,column,off,on,index):
+    c=sample[0]
+    signed=proofs(sample)
+    with connect() as conn:
+        for value in (off,on):
+            conn.execute(f"UPDATE m42240.{table} SET {column}=%s WHERE id=%s",
+                         (value,getattr(c,field)))
+        epochs=approval_epochs(conn,c)
+    assert epochs[index]==c.epochs[index]+2
+    with pytest.raises(ApprovalDenied,match="M42580_CONTEXT_EPOCH"):
+        submit(sample,overrides=signed)
+    unchanged(c)
+    fresh=replace(c,epochs=epochs)
+    with pytest.raises(ApprovalDenied,match="M42240_CREDENTIALS"):
+        submit(sample,fresh,overrides=signed)
+    unchanged(c)
+    assert submit(sample,fresh)=="APPROVED_SYNTHETIC_ONLY"
+    assert len(state(c)[1])==1
+
+
+@pytest.mark.parametrize("epochs", [(),(1,)*6,(1,)*8,(True,)*7,(0,)*7,(-1,)*7,
+                                      (2**63,)*7,[1]*7])
+def test_m42580_malformed_epochs(sample,epochs):
+    with pytest.raises(ApprovalDenied,match="M42240_COMMAND"):
+        message(replace(sample[0],epochs=epochs),"MASTER_POSSESSION")
+    unchanged(sample[0])
+
+
+def test_m42580_context_rollback_does_not_invalidate(sample):
+    c=sample[0]
+    with connect() as conn:
+        with pytest.raises(RuntimeError,match="synthetic_rollback"):
+            with conn.transaction():
+                conn.execute("UPDATE m42240.tenant SET active=false WHERE id=%s",(c.tenant,))
+                raise RuntimeError("synthetic_rollback")
+        assert approval_epochs(conn,c)==c.epochs
+    assert submit(sample)=="APPROVED_SYNTHETIC_ONLY"
+
+
+def test_m42580_corrupt_epoch_history_denies(sample):
+    c=sample[0]
+    with connect() as conn:
+        conn.execute("INSERT INTO m42240.context_epoch_event(kind,object_id,epoch) VALUES('tenant',%s,100)",
+                     (c.tenant,))
+    with pytest.raises(ApprovalDenied,match="M42420_EPOCH_HISTORY"):
+        submit(sample)
+    unchanged(c)
+
+
+def test_m42580_concurrent_restore_commits_before_approval(sample):
+    from threading import Event
+    c=sample[0]
+    started=Event()
+    def attempt():
+        started.set()
+        return submit(sample)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with connect() as conn:
+            with conn.transaction():
+                conn.execute("UPDATE m42240.identity SET active=false WHERE id=%s",(c.master,))
+                conn.execute("UPDATE m42240.identity SET active=true WHERE id=%s",(c.master,))
+                future=pool.submit(attempt)
+                assert started.wait(5)
+        with pytest.raises(ApprovalDenied,match="M42580_CONTEXT_EPOCH"):
+            future.result(timeout=10)
+    unchanged(c)
