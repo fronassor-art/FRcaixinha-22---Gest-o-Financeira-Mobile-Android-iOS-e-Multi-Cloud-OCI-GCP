@@ -185,3 +185,23 @@ export function parseCreditPricePreview(
     simulation:{principal:p/100,monthly_rate:rate,term_months:months,
       uniform_payment:u/100,last_payment:last/100,total_interest:interest/100,total_payable:total/100}};
 }
+
+/** M42550 — a batch must match the complete selection, not a filtered subset.
+ * This is a UI boundary only; server-side tenant/cycle/expiry checks remain mandatory.
+ */
+export function creditMemberSelectionCanSubmit(
+  ids:readonly string[], members:readonly {id:string}[],
+):boolean{
+  return ids.length>=1&&ids.length<=50&&new Set(ids).size===ids.length&&
+    ids.every(id=>uuid(id)&&members.filter(m=>m.id===id).length===1);
+}
+export function creditCampaignSelectionCanSubmit(
+  cycleReady:boolean,cycleId:string,cycles:readonly CreditCycleOption[],
+  ids:readonly string[],grants:readonly {id:string;member_id:string;status:string;cycle_id?:string}[],
+):boolean{
+  if(cycleReady!==true||!uuid(cycleId)||!cycles.some(c=>c.cycle_id===cycleId)||
+     !creditMemberSelectionCanSubmit(ids,grants))return false;
+  const selected=grants.filter(g=>ids.includes(g.id));
+  return selected.every(g=>g.status==='ACTIVE'&&g.cycle_id===cycleId&&uuid(g.member_id))&&
+    new Set(selected.map(g=>g.member_id)).size===ids.length;
+}

@@ -43,6 +43,9 @@ on:
       - 'backend/app/m40800_financial_dsn_guard.py'
       - 'backend/scripts/frfinance_m40800_migration_delta_readonly.py'
       - 'backend/scripts/frfinance_m42540_release_schema_plan.py'
+      - 'src/components/SpecialCreditView.tsx'
+      - 'src/services/specialCreditPresentation.ts'
+      - 'src/tests/m39083_cycle_readiness_ui_ci.test.ts'
       - 'backend/tests/test_m40800_security_migration_offline.py'
       - '.github/workflows/frfinance-m40800-security-migration-preflight-ci.yml'
       - 'backend/app/dependencies.py'
@@ -369,6 +372,7 @@ jobs:
           npx tsx src/tests/m39090_exclusive_cashboxes_ci.test.ts
           npx tsx src/tests/m39091_special_credit_route_404_ci.test.ts
           npx tsx src/tests/m39076_tenant_campaigns_navigation_ci.test.ts
+          npx tsx src/tests/m39083_cycle_readiness_ui_ci.test.ts
           npx tsx src/tests/m39048_credit_auth_boundary_ci.test.ts
       - name: M40390 — 44 cenarios negativos de sessao e credito Android
         run: npx tsx src/tests/m40390_mobile_negative_ci.test.ts

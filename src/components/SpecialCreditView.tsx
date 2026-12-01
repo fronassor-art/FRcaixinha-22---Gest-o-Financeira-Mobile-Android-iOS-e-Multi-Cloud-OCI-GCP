@@ -2,7 +2,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import type {AppState} from '../services/store';
 import {authService} from '../services/authService';
 import {diagnoseAndroidPush} from '../services/specialCreditPushNative';
-import {creditReplyLabel,creditOpportunityCanReply,creditOpportunityCanSimulate,creditSessionContextKey,creditSessionCanRender,creditMessageForContext} from '../services/specialCreditPresentation';
+import {creditReplyLabel,creditOpportunityCanReply,creditOpportunityCanSimulate,creditSessionContextKey,creditSessionCanRender,creditMessageForContext,creditMemberSelectionCanSubmit,creditCampaignSelectionCanSubmit} from '../services/specialCreditPresentation';
 import {
   specialCreditApi, type CreditCampaign, type CreditGrant,
   type CreditOpportunity, type EligibleMember, type MarketingChannel, type CreditCycleOption,
@@ -177,6 +177,8 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
 
   const canShow=creditSessionCanRender(loadedContext,key,enabled,loading,!!activeSession.token);
   const currentMessage=creditMessageForContext(message,messageContext.current,key);
+  const memberSelectionValid=creditMemberSelectionCanSubmit(selectedMembers,members);
+  const campaignSelectionValid=creditCampaignSelectionCanSubmit(cycleReady,selectedCycle,cycleOptions,selectedGrants,grants);
   if(role==='MASTER') return null;
   return <section aria-labelledby="special-credit-title"
     className="space-y-4 rounded-2xl border border-emerald-200 bg-white p-4 sm:p-5">
@@ -242,7 +244,7 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
             placeholder="Registrar análise financeira, exposição, disponibilidade e justificativa..."
             className="rounded-lg border p-2"/>
         </label>
-        <button disabled={busy||!cycleReady||!cycleOptions.some(c=>c.cycle_id===selectedCycle)||selectedMembers.length===0||justification.trim().length<20}
+        <button disabled={busy||!cycleReady||!cycleOptions.some(c=>c.cycle_id===selectedCycle)||selectedMembers.length===0||!memberSelectionValid||justification.trim().length<20}
           type="button" onClick={()=>void run(
             ()=>specialCreditApi.grant(tenant,selectedMembers,limit,toUtc(validity),justification,selectedCycle),
             'Autorizações de solicitação extraordinária registradas.')}
@@ -253,7 +255,7 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
       <div className="space-y-3 rounded-xl border p-3">
         <h4 className="font-semibold">2. Criar campanha para as autorizações</h4>
         <p className="text-xs text-slate-600">
-          Selecione as autorizações individuais ativas. A campanha será salva em rascunho.
+          Selecione de 1 a 50 autorizações individuais ativas do mesmo ciclo, uma por membro. A campanha será salva em rascunho.
         </p>
         <div className="max-h-52 space-y-2 overflow-y-auto">
           {grants.filter(g=>g.status==='ACTIVE').map(g=><label key={g.id}
@@ -277,10 +279,10 @@ export const SpecialCreditView:React.FC<Props>=({state})=>{
           <textarea rows={3} maxLength={500} value={body}
             onChange={e=>setBody(e.target.value)} className="rounded-lg border p-2"/>
         </label>
-        <button disabled={busy||!cycleReady||!selectedCycle||!grants.some(g=>selectedGrants.includes(g.id)&&g.status==='ACTIVE'&&g.cycle_id===selectedCycle)}
+        <button disabled={busy||!cycleReady||!selectedCycle||!grants.some(g=>selectedGrants.includes(g.id)&&g.status==='ACTIVE'&&g.cycle_id===selectedCycle)||!campaignSelectionValid}
           type="button" onClick={()=>void run(
             ()=>specialCreditApi.createCampaign(tenant,
-                grants.filter(g=>selectedGrants.includes(g.id)&&g.status==='ACTIVE'&&g.cycle_id===selectedCycle).map(g=>g.id),
+                selectedGrants,
                 title,body,toUtc(validity),selectedCycle),
             'Rascunho criado. Revise antes de publicar.')}
           className="rounded-lg bg-emerald-800 px-4 py-2 font-semibold text-white disabled:opacity-40">
