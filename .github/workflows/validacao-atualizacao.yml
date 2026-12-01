@@ -47,6 +47,7 @@ on:
       - 'src/services/specialCreditPresentation.ts'
       - 'src/tests/m39083_cycle_readiness_ui_ci.test.ts'
       - 'backend/tests/test_m39081_credit_cycle_validity_ci.py'
+      - '.github/workflows/frfinance-m39083-cycle-readiness-ci.yml'
       - 'backend/tests/test_m40800_security_migration_offline.py'
       - '.github/workflows/frfinance-m40800-security-migration-preflight-ci.yml'
       - 'backend/app/dependencies.py'
@@ -645,7 +646,7 @@ jobs:
           python -m pytest -q --asyncio-mode=auto backend/tests/test_security_guards.py backend/tests/test_mercado_pago_safety.py backend/tests/test_mercado_pago_adapter.py backend/tests/test_price_contract.py backend/tests/test_annual_consent.py
           python -m pytest -q backend/tests/test_cashbox_segregation_and_profit_ci.py
           python -m pytest -q backend/tests/test_m39090_exclusive_cashboxes_ci.py backend/tests/test_m39091_local_api_route_probe_ci.py
-          python -m pytest -q backend/tests/test_m39081_credit_cycle_validity_ci.py backend/tests/test_m39082_special_credit_cycle_actions_ci.py backend/tests/test_m39083_credit_cycle_readiness_ci.py
+          python -m pytest -q backend/tests/test_m39081_credit_cycle_validity_ci.py backend/tests/test_m39082_special_credit_cycle_actions_ci.py backend/tests/test_m39083_credit_cycle_readiness_ci.py backend/tests/test_m39033_special_credit_route_flow_ci.py backend/tests/test_m39020_special_credit_api_ci.py backend/tests/test_m39080_credit_campaign_cycle_readonly_ci.py
           python -m pytest -q backend/tests/test_member_cycle_contract_ci.py backend/tests/test_annual_closing_contract_ci.py backend/tests/test_loan_arrears_contract_ci.py backend/tests/test_tenant_exit_contract_ci.py
           python -m pytest -q --asyncio-mode=auto backend/tests/test_member_cycle_risk_api_ci.py
           python -m pytest -q backend/tests/test_member_obligations_oracle_ci.py

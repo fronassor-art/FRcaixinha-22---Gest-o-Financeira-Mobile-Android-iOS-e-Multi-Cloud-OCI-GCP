@@ -8,3 +8,6 @@ Sem SQL, migrações, acesso ao PG original, alteração de flags, restart ou au
 
 ## M42551 — complemento de regressão backend
 Run 46571898798 de M42550: frontend aprovado; 57 testes Python aprovados e cinco falhas por chamada legada de `_cycle` sem terceiro argumento. Atualizar o cursor sintético para os dois parâmetros SQL, preservar a rejeição de ciclo futuro/vencido/fechado/ausente, cobrir seleção explícita, ambiguidade legada, outro tenant e ciclo errado. CI principal passa a executar M39081/82/83 Python. Nenhuma alteração na função de autorização, no SQL ou no runtime. Prova PG real e homologação independente continuam pendentes.
+
+## M42552 — gatilho e cobertura integral do SHA
+O workflow M39083 passa a disparar para todos os seis testes Python que executa e para alterações da apresentação e fronteira de transporte. A CI principal também executa os seis testes, além do M39083 frontend já incluído. Não reduzir gates nem reutilizar resultado de outro SHA como aprovação final.

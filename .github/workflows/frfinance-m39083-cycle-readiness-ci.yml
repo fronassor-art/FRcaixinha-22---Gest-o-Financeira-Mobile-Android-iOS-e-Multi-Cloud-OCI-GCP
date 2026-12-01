@@ -6,8 +6,15 @@ on:
     paths:
       - 'backend/app/routers/special_credit.py'
       - 'backend/tests/test_m39083_credit_cycle_readiness_ci.py'
+      - 'backend/tests/test_m39082_special_credit_cycle_actions_ci.py'
+      - 'backend/tests/test_m39081_credit_cycle_validity_ci.py'
+      - 'backend/tests/test_m39033_special_credit_route_flow_ci.py'
+      - 'backend/tests/test_m39020_special_credit_api_ci.py'
+      - 'backend/tests/test_m39080_credit_campaign_cycle_readonly_ci.py'
       - 'src/components/SpecialCreditView.tsx'
       - 'src/services/specialCreditApi.ts'
+      - 'src/services/specialCreditPresentation.ts'
+      - 'src/services/specialCreditRequestBoundary.ts'
       - 'src/tests/m39083_cycle_readiness_ui_ci.test.ts'
       - '.github/workflows/frfinance-m39083-cycle-readiness-ci.yml'
   workflow_dispatch:
