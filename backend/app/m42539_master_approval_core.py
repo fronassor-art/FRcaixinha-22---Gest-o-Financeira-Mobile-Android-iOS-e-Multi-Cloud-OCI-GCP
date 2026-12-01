@@ -174,3 +174,62 @@ def next_attempt_budget(used, *, now, limit, window):
     if attempts >= limit:
         raise ApprovalDenied("M42250_RATE_LIMIT")
     return start, attempts + 1, now
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class IssueIntent:
+    request: UUID
+    session: UUID
+    master: UUID
+    reviewer: UUID
+    candidate: UUID
+    nonce: UUID
+    expires: int
+    epochs: tuple[int, ...]
+    authenticator_context: tuple[int, ...]
+
+
+def issuance_message(intent, bearer):
+    if (type(intent) is not IssueIntent or type(bearer) is not str or not HEX.fullmatch(bearer)
+            or any(type(v) is not UUID or not v.int for v in
+                   (intent.request,intent.session,intent.master,intent.reviewer,intent.candidate,intent.nonce))
+            or len({intent.master,intent.reviewer,intent.candidate})!=3
+            or type(intent.expires) is not int or not 0<intent.expires<2**63-1
+            or not valid_epochs(intent.epochs)
+            or not valid_authenticator_context(intent.authenticator_context)
+            or not intent.authenticator_context[0] or not intent.authenticator_context[2]):
+        raise ApprovalDenied("M42600_ISSUE_INTENT")
+    return json.dumps({
+        "version":"FR_FINANCE_M42600_ISSUE_V1","operation":"ISSUE_MASTER_APPROVAL_CHALLENGE",
+        "request":str(intent.request),"session":str(intent.session),"master":str(intent.master),
+        "reviewer":str(intent.reviewer),"candidate":str(intent.candidate),"nonce":str(intent.nonce),
+        "expires":intent.expires,"epochs":intent.epochs,"authenticator_context":intent.authenticator_context,
+        "bearer_digest":sha256(bearer.encode("ascii")).hexdigest()
+    },sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+
+
+def verify_issuance(intent, row, *, now, bearer, password, signature, verify_password):
+    payload=issuance_message(intent,bearer)
+    if (type(row) is not tuple or len(row)!=16 or row[1]!=intent.candidate
+            or row[14]!=intent.epochs or row[15]!=intent.authenticator_context
+            or not valid_epochs(row[14]) or not valid_authenticator_context(row[15])):
+        raise ApprovalDenied("M42600_CONTEXT")
+    if (type(now) is not int or now<0 or type(row[5]) is not int or type(row[10]) is not int
+            or not now<intent.expires<=now+120 or now>=min(row[5],row[10])):
+        raise ApprovalDenied("M42600_EXPIRY")
+    if (type(password) is not str or not 1<=len(password)<=256
+            or type(signature) is not bytes or len(signature)!=64
+            or type(row[9]) is not str or not HEX.fullmatch(row[9])
+            or not hmac.compare_digest(row[9],sha256(bearer.encode("ascii")).hexdigest())
+            or type(row[11]) is not str or not row[11].startswith("$argon2id$")
+            or any(type(k) is not bytes or len(k)!=32 for k in row[12:14])
+            or hmac.compare_digest(row[12],row[13]) or not callable(verify_password)):
+        raise ApprovalDenied("M42600_CREDENTIALS")
+    try:
+        password.encode("utf-8")
+        if verify_password(row[11],password) is not True:
+            raise ApprovalDenied("M42600_CREDENTIALS")
+        Ed25519PublicKey.from_public_bytes(row[12]).verify(signature,payload)
+    except (VerificationError,InvalidHashError,InvalidSignature,ValueError,TypeError):
+        raise ApprovalDenied("M42600_CREDENTIALS") from None
+    return sha256(payload).hexdigest()

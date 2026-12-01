@@ -5,7 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from dataclasses import replace
 from uuid import uuid4
-from app.m42539_master_approval_core import next_attempt_budget
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from app.m42539_master_approval_core import (next_attempt_budget, IssueIntent, Command,
+    issuance_message, verify_issuance)
 import hmac
 import os
 import re
@@ -16,7 +18,8 @@ import pytest
 
 from m42240_master_approval_disposable import (
     ApprovalDenied, connect as prior_connect, attest as prior_attest,
-    approve_candidate, message, sample, proofs, state, unchanged,
+    approve_candidate, message, sample, proofs, state, unchanged, HASHER, public,
+    locked_approval_row, approval_epochs, approval_authenticators,
 )
 from m42230_invitation_transaction_disposable import db_now
 from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities
@@ -64,9 +67,13 @@ def reserve_attempt(c, bearer):
     Only an actual active Master session may consume its actor's budget.
     Fixed window is a CI parameter; no production abuse policy is inferred.
     """
+    message(c,"MASTER_POSSESSION")
+    reserve_identity_attempt(c,bearer)
+
+
+def reserve_identity_attempt(c,bearer):
     if type(bearer) is not str or not re.fullmatch(r"[0-9a-f]{64}",bearer):
         raise ApprovalDenied("M42250_SESSION")
-    message(c,"MASTER_POSSESSION")
     with connect() as conn:
         with conn.transaction():
             lock_identities(conn,c.master)
@@ -254,7 +261,7 @@ def test_existing_real_ci_login_cannot_read_or_modify_master_records(login,passw
             "fr_m40700_disposable_ci",login,login)
         conn.execute("SET ROLE "+role)
         assert conn.execute("SELECT rolsuper,rolbypassrls,rolcreaterole FROM pg_roles WHERE rolname=current_user").fetchone()==(False,False,False)
-        for table in ("identity","session","tenant","document","request","audit","attempt_budget"):
+        for table in ("identity","session","tenant","document","request","audit","attempt_budget","approval_issuance"):
             for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE"):
                 assert conn.execute("SELECT has_table_privilege(current_user,%s,%s)",
                                     ("m42240."+table,privilege)).fetchone()==(False,)
@@ -352,3 +359,191 @@ def test_m42580_stale_proof_after_reactivation_consumes_budget(sample):
         submit_limited(sample)
     assert count(c)==1
     unchanged(c)
+
+
+def issue_approval(intent, *, bearer, password, signature):
+    """Server-derived challenge, same persistent Master attempt budget.
+    Only the CI fixture; one issuance per request, no expiry renewal.
+    """
+    issuance_message(intent,bearer)
+    reserve_identity_attempt(intent,bearer)
+    with connect() as conn:
+        with conn.transaction():
+            row=locked_approval_row(conn,intent)
+            now=db_now(conn)
+            intent_digest=verify_issuance(intent,row,now=now,bearer=bearer,password=password,
+                                          signature=signature,verify_password=HASHER.verify)
+            check_key_ownership(conn,((row[12],intent.master),(row[13],intent.reviewer)),(),ApprovalDenied)
+            if conn.execute("SELECT 1 FROM m42240.approval_issuance WHERE request_id=%s",
+                            (intent.request,)).fetchone():
+                raise ApprovalDenied("M42600_ALREADY_ISSUED")
+            issued=db_now(conn)
+            expires=min(issued+90,row[5],row[10],intent.expires)
+            if issued<now or issued>=expires:
+                raise ApprovalDenied("M42600_EXPIRY")
+            challenge=uuid4()
+            if conn.execute("""UPDATE m42240.request SET challenge=%s,expires=%s
+                WHERE id=%s AND revision=%s AND state='MASTER_REVIEW' AND challenge=%s
+                RETURNING challenge""",(challenge,expires,intent.request,row[4],row[3])).fetchone()!=(challenge,):
+                raise ApprovalDenied("M42600_CAS")
+            c=Command(intent.request,intent.session,intent.master,intent.reviewer,intent.candidate,
+                      row[0],row[2],challenge,row[4],expires,row[6],row[7],row[8],
+                      (1,)*7,row[15])
+            c=replace(c,epochs=approval_epochs(conn,c))
+            digest=sha256(message(c,"MASTER_POSSESSION")).hexdigest()
+            if conn.execute("""INSERT INTO m42240.approval_issuance
+                (request_id,challenge,master,nonce,command_digest,intent_digest,issued_at,expires)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING challenge""",
+                (c.request,c.challenge,c.master,intent.nonce,digest,intent_digest,issued,expires)).fetchone()!=(challenge,):
+                raise ApprovalDenied("M42600_REPLAY")
+            after=db_now(conn)
+            if not issued<=after<expires:
+                raise ApprovalDenied("M42600_EXPIRY")
+    return c
+
+
+def redeem_approval(c, *, bearer, password, possession, review):
+    reserve_attempt(c,bearer)
+    with connect() as conn:
+        return approve_candidate(conn,c,bearer=bearer,password=password,possession=possession,
+                                 review=review,require_issued=True)
+
+
+@pytest.fixture
+def issuance_sample(sample):
+    c=sample[0]
+    with connect() as conn:
+        for actor in (c.master,c.reviewer):
+            conn.execute("INSERT INTO m42240.authenticator_state VALUES(%s,0,%s)",
+                         (actor,public(Ed25519PrivateKey.generate())))
+        context=approval_authenticators(conn,c)
+    intent=IssueIntent(c.request,c.session,c.master,c.reviewer,c.candidate,uuid4(),
+                      c.expires,c.epochs,context)
+    return sample,intent
+
+
+def issue_args(data,intent=None):
+    sample,original=data
+    intent=original if intent is None else intent
+    return dict(bearer=sample[3],password=sample[4],
+                signature=sample[1].sign(issuance_message(intent,sample[3])))
+
+
+def issuance_row(c):
+    with connect() as conn:
+        return conn.execute("SELECT challenge,command_digest FROM m42240.approval_issuance WHERE request_id=%s",
+                            (c.request,)).fetchone()
+
+
+def test_m42600_issue_redeem_atomic_and_replay(issuance_sample):
+    sample,intent=issuance_sample
+    c=issue_approval(intent,**issue_args(issuance_sample))
+    assert c.challenge!=sample[0].challenge and c.epochs[-1]==intent.epochs[-1]+1
+    assert issuance_row(c)==(c.challenge,sha256(message(c,"MASTER_POSSESSION")).hexdigest())
+    unchanged(c)
+    assert redeem_approval(c,**proofs(sample,c))=="APPROVED_SYNTHETIC_ONLY"
+    row,events=state(c)
+    assert check_receipt(c,row,events)
+    with pytest.raises(ApprovalDenied):
+        redeem_approval(c,**proofs(sample,c))
+    assert state(c)==(row,events) and count(c)==3
+
+
+@pytest.mark.parametrize("factor",["bearer","password","signature"])
+def test_m42600_issue_authentication(issuance_sample,factor):
+    sample,intent=issuance_sample
+    args=issue_args(issuance_sample)
+    args[factor]={"bearer":"0"*64,"password":"incorrect","signature":b"\0"*64}[factor]
+    with pytest.raises(ApprovalDenied):
+        issue_approval(intent,**args)
+    assert issuance_row(sample[0]) is None
+    assert count(sample[0])==(0 if factor=="bearer" else 1)
+    unchanged(sample[0])
+
+
+@pytest.mark.parametrize("field",["request","session","candidate","reviewer","nonce","epochs","authenticator_context"])
+def test_m42600_signed_intent_tamper(issuance_sample,field):
+    sample,intent=issuance_sample
+    value=uuid4() if field not in ("epochs","authenticator_context") else (
+        (2,)*7 if field=="epochs" else (2,0,2,0))
+    with pytest.raises(ApprovalDenied):
+        issue_approval(replace(intent,**{field:value}),**issue_args(issuance_sample))
+    assert issuance_row(sample[0]) is None
+    unchanged(sample[0])
+
+
+def test_m42600_no_issuance_no_redemption(issuance_sample):
+    sample,intent=issuance_sample
+    c=replace(sample[0],authenticator_context=intent.authenticator_context)
+    with pytest.raises(ApprovalDenied,match="M42600_ISSUANCE_REQUIRED"):
+        redeem_approval(c,**proofs(sample,c))
+    unchanged(c)
+    assert count(c)==1
+
+
+def test_m42600_issue_replay_cannot_replace(issuance_sample):
+    sample,intent=issuance_sample
+    c=issue_approval(intent,**issue_args(issuance_sample))
+    before=issuance_row(c)
+    with pytest.raises(ApprovalDenied):
+        issue_approval(intent,**issue_args(issuance_sample))
+    fresh=replace(intent,nonce=uuid4(),epochs=c.epochs)
+    with pytest.raises(ApprovalDenied,match="M42600_ALREADY_ISSUED"):
+        issue_approval(fresh,**issue_args(issuance_sample,fresh))
+    assert issuance_row(c)==before and count(c)==3
+    unchanged(c)
+
+
+@pytest.mark.parametrize("phase",["issue","redeem"])
+def test_m42600_generation_restore_denied(issuance_sample,phase):
+    sample,intent=issuance_sample
+    if phase=="redeem":
+        c=issue_approval(intent,**issue_args(issuance_sample))
+    with connect() as conn:
+        conn.execute("UPDATE m42240.authenticator_state SET generation=1 WHERE actor=%s",(intent.reviewer,))
+        conn.execute("UPDATE m42240.authenticator_state SET generation=0 WHERE actor=%s",(intent.reviewer,))
+    with pytest.raises(ApprovalDenied):
+        if phase=="issue": issue_approval(intent,**issue_args(issuance_sample))
+        else: redeem_approval(c,**proofs(sample,c))
+    unchanged(sample[0])
+
+
+def test_m42600_concurrent_issue_one_winner(issuance_sample):
+    sample,intent=issuance_sample
+    def work(_):
+        try: return issue_approval(intent,**issue_args(issuance_sample))
+        except ApprovalDenied: return None
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results=list(pool.map(work,range(3)))
+    winners=[c for c in results if c is not None]
+    assert len(winners)==1 and count(sample[0])==3
+    assert issuance_row(winners[0])[0]==winners[0].challenge
+    unchanged(sample[0])
+
+
+def test_m42600_issue_expiry_rolls_back(issuance_sample,monkeypatch):
+    sample,intent=issuance_sample
+    times=iter((intent.expires-90,intent.expires-89,intent.expires-88,intent.expires))
+    monkeypatch.setitem(globals(),"db_now",lambda _:next(times))
+    with pytest.raises(ApprovalDenied,match="M42600_EXPIRY"):
+        issue_approval(intent,**issue_args(issuance_sample))
+    assert issuance_row(sample[0]) is None and count(sample[0])==1
+    with connect() as conn:
+        assert conn.execute("SELECT challenge,expires FROM m42240.request WHERE id=%s",
+                            (intent.request,)).fetchone()==(sample[0].challenge,sample[0].expires)
+    unchanged(sample[0])
+
+
+@pytest.mark.parametrize("mutation",["UPDATE","DELETE","TRUNCATE"])
+def test_m42600_issuance_append_only(issuance_sample,mutation):
+    sample,intent=issuance_sample
+    c=issue_approval(intent,**issue_args(issuance_sample))
+    before=issuance_row(c)
+    sql={"UPDATE":"UPDATE m42240.approval_issuance SET command_digest=repeat('f',64)",
+         "DELETE":"DELETE FROM m42240.approval_issuance",
+         "TRUNCATE":"TRUNCATE m42240.approval_issuance"}[mutation]
+    with connect() as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege,match="M42250_AUDIT_APPEND_ONLY"):
+            with conn.transaction(): conn.execute(sql)
+    assert issuance_row(c)==before
+    assert redeem_approval(c,**proofs(sample,c))=="APPROVED_SYNTHETIC_ONLY"

@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 from uuid import UUID, uuid4
+from types import SimpleNamespace
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import VerificationError, InvalidHashError
@@ -184,6 +185,19 @@ CREATE TRIGGER m42410_session_monotonic BEFORE UPDATE ON m42240.session
  FOR EACH ROW EXECUTE FUNCTION m42240.guard_session_monotonic();
 CREATE TRIGGER m42590_session_no_delete BEFORE DELETE ON m42240.session
  FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TABLE m42240.approval_issuance(
+ request_id uuid PRIMARY KEY REFERENCES m42240.request,
+ challenge uuid UNIQUE NOT NULL, master uuid NOT NULL REFERENCES m42240.identity,
+ nonce uuid NOT NULL, command_digest text NOT NULL CHECK(command_digest ~ '^[0-9a-f]{64}$'),
+ intent_digest text NOT NULL CHECK(intent_digest ~ '^[0-9a-f]{64}$'),
+ issued_at bigint NOT NULL, expires bigint NOT NULL CHECK(expires>issued_at),
+ UNIQUE(master,nonce)
+);
+REVOKE ALL ON m42240.approval_issuance FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42600_issuance_rows BEFORE UPDATE OR DELETE ON m42240.approval_issuance
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42600_issuance_truncate BEFORE TRUNCATE ON m42240.approval_issuance
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
 """
 
 
@@ -243,35 +257,55 @@ def approval_authenticators(conn,c):
     return (*by_actor[c.master],*by_actor[c.reviewer])
 
 
-def approve_candidate(conn, c, *, bearer, password, possession, review):
+def locked_approval_row(conn,c):
+    attest(conn)
+    lock_identities(conn,c.master,c.reviewer,c.candidate)
+    row=conn.execute("""
+      SELECT r.tenant,r.candidate,r.document,r.challenge,r.revision,r.expires,
+             d.digest,r.recipient_digest,r.previous_hash,s.bearer_digest,
+             s.expiry,m.password_hash,m.public_key,v.public_key
+      FROM m42240.request r
+      JOIN m42240.session s ON s.id=%s AND s.actor=%s
+         AND s.role='MASTER' AND NOT s.revoked
+      JOIN m42240.identity m ON m.id=s.actor AND m.active AND m.master AND m.email_verified
+      JOIN m42240.identity v ON v.id=%s AND v.active AND v.reviewer_eligible AND v.email_verified
+      JOIN m42240.identity u ON u.id=r.candidate AND u.active AND u.email_verified
+         AND NOT u.master
+      JOIN m42240.tenant t ON t.id=r.tenant AND t.active
+      JOIN m42240.document d ON d.id=r.document AND d.published
+      WHERE r.id=%s AND r.state='MASTER_REVIEW'
+      FOR UPDATE OF r,s,m,v,u,t,d
+    """,(c.session,c.master,c.reviewer,c.request)).fetchone()
+    if row is None:
+        raise ApprovalDenied("M42240_CONTEXT")
+    if row[1]!=c.candidate:
+        raise ApprovalDenied("M42240_CONTEXT")
+    return (*row,approval_epochs(conn,SimpleNamespace(master=c.master,reviewer=c.reviewer,candidate=c.candidate,session=c.session,tenant=row[0],document=row[2],request=c.request)),approval_authenticators(conn,c))
+
+
+def require_issued_challenge(conn,c,now,*,required):
+    row=conn.execute("""SELECT challenge,master,command_digest,issued_at,expires
+        FROM m42240.approval_issuance WHERE request_id=%s FOR UPDATE""",(c.request,)).fetchone()
+    if row is None:
+        if required:
+            raise ApprovalDenied("M42600_ISSUANCE_REQUIRED")
+        return
+    if (row[:3]!=(c.challenge,c.master,sha256(message(c,"MASTER_POSSESSION")).hexdigest())
+            or type(now) is not int or not row[3]<=now<row[4] or row[4]!=c.expires):
+        raise ApprovalDenied("M42600_ISSUANCE")
+
+
+def approve_candidate(conn, c, *, bearer, password, possession, review, require_issued=False):
     """Trusted synthetic executor: atomic transition + audit, never activation."""
     attest(conn)
     validate_proof_shape(c,bearer,password,possession,review)
     with conn.transaction():
-        lock_identities(conn,c.master,c.reviewer,c.candidate)
-        row=conn.execute("""
-          SELECT r.tenant,r.candidate,r.document,r.challenge,r.revision,r.expires,
-                 d.digest,r.recipient_digest,r.previous_hash,s.bearer_digest,
-                 s.expiry,m.password_hash,m.public_key,v.public_key
-          FROM m42240.request r
-          JOIN m42240.session s ON s.id=%s AND s.actor=%s
-             AND s.role='MASTER' AND NOT s.revoked
-          JOIN m42240.identity m ON m.id=s.actor AND m.active AND m.master AND m.email_verified
-          JOIN m42240.identity v ON v.id=%s AND v.active AND v.reviewer_eligible AND v.email_verified
-          JOIN m42240.identity u ON u.id=r.candidate AND u.active AND u.email_verified
-             AND NOT u.master
-          JOIN m42240.tenant t ON t.id=r.tenant AND t.active
-          JOIN m42240.document d ON d.id=r.document AND d.published
-          WHERE r.id=%s AND r.state='MASTER_REVIEW'
-          FOR UPDATE OF r,s,m,v,u,t,d
-        """,(c.session,c.master,c.reviewer,c.request)).fetchone()
-        if row is None:
-            raise ApprovalDenied("M42240_CONTEXT")
-        row=(*row,approval_epochs(conn,c),approval_authenticators(conn,c))
+        row=locked_approval_row(conn,c)
         verified_at=db_now(conn)
         digest,event_hash=verify_locked_approval(
             c,row,now=verified_at,bearer=bearer,password=password,
             possession=possession,review=review,verify_password=HASHER.verify)
+        require_issued_challenge(conn,c,verified_at,required=require_issued)
         check_key_ownership(conn, ((row[12],c.master),(row[13],c.reviewer)), (), ApprovalDenied)
         before_cas=db_now(conn)
         require_current_deadline(c,row[10],before_cas,not_before=verified_at)
