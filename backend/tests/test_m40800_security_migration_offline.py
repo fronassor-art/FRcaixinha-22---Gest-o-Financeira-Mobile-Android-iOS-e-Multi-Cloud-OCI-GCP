@@ -126,3 +126,68 @@ def test_ci_and_docs_preserve_all_no_go_boundaries():
     for s in ("M40570", "M40730", "GUC", "NO-GO", "PRODUCTION=BLOCKED",
               "MIGRATIONS=NONE"):
         assert s in doc
+
+
+def test_m42540_release_plan_exact_source_and_no_execution(capsys):
+    import hashlib
+    import json
+    import subprocess
+    from backend.scripts import frfinance_m42540_release_schema_plan as plan
+    head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    dossier = plan.build_plan(head)
+    again = plan.build_plan(head)
+    assert dossier == again
+    assert dossier["source_sha"] == head
+    assert dossier["production"] == "BLOCKED"
+    assert dossier["database_accessed"] is dossier["migrations_authorized"] is False
+    rows = {r["id"]: r for r in dossier["sql"]}
+    catalog = json.loads((ROOT / plan.CATALOG).read_text())
+    assert len(rows) == len(catalog["entries"])
+    assert all(r["local_application_verified_now"] is False and r["apply_authorized"] is False for r in rows.values())
+    for item in catalog["entries"]:
+        row = rows[item["id"]]
+        assert row["git_blob"] == item["source_blob_sha"]
+        assert row["sha256"] == hashlib.sha256((ROOT / row["path"]).read_bytes()).hexdigest()
+        if item["do_not_apply_source_to_termux"]:
+            assert row["disposition"] == "NEVER_APPLY_LOCAL_SOURCE"
+    for i in ("031", "110", "111"):
+        assert rows["migrations:"+i]["disposition"] == "HISTORICAL_NO_REAPPLY_REATTEST"
+    for i in ("112", "113"):
+        assert rows["migrations:"+i]["disposition"] == "PAIR_REVIEW_ONLY_SQL113_GUC_NO_GO"
+    digest = dossier.pop("plan_sha256")
+    assert digest == hashlib.sha256(json.dumps(dossier, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+    assert "M19200_REGISTRY_HASHES=PASS" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["path", "classification", "hash", "unknown"])
+def test_m42540_fail_closed_classification(mode):
+    import json
+    from backend.scripts import frfinance_m42540_release_schema_plan as plan
+    entries = json.loads((ROOT / plan.CATALOG).read_text())["entries"]
+    e = dict(next(x for x in entries if x["id"] == "migrations:112"))
+    if mode == "path":
+        e["source_path"] = "../112.sql"
+    elif mode == "classification":
+        e["do_not_apply_source_to_termux"] = True
+    elif mode == "hash":
+        e["source_blob_sha"] = "a"*40
+    else:
+        e["id"] = "migrations:114"
+        e["source_path"] = "backend/migrations/114_unreviewed.sql"
+        e["classification"] = "APPROVED"
+    with pytest.raises(plan.PlanDenied):
+        plan.action(e)
+
+
+def test_m42540_wrong_sha_and_changed_bytes_denied(tmp_path):
+    from backend.scripts import frfinance_m42540_release_schema_plan as plan
+    with pytest.raises(plan.PlanDenied, match="M42540_TARGET"):
+        plan.build_plan("0"*40)
+    p = tmp_path / "file.sql"
+    p.write_bytes(b"test")
+    with pytest.raises(plan.PlanDenied, match="M42540_SOURCE_DRIFT"):
+        plan.source_bytes(tmp_path, "file.sql", "a"*40)
+    link = tmp_path / "link.sql"
+    link.symlink_to(p)
+    with pytest.raises(plan.PlanDenied, match="M42540_SYMLINK"):
+        plan.source_bytes(tmp_path, "link.sql", plan.blob_sha(b"test"))

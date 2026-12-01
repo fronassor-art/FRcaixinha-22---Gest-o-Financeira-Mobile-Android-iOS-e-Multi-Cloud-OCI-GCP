@@ -42,6 +42,7 @@ on:
       - 'docs/FR_FINANCE_M41180_LEGACY_GUC_GET_GUARD_NO_GO.md'
       - 'backend/app/m40800_financial_dsn_guard.py'
       - 'backend/scripts/frfinance_m40800_migration_delta_readonly.py'
+      - 'backend/scripts/frfinance_m42540_release_schema_plan.py'
       - 'backend/tests/test_m40800_security_migration_offline.py'
       - '.github/workflows/frfinance-m40800-security-migration-preflight-ci.yml'
       - 'backend/app/dependencies.py'
