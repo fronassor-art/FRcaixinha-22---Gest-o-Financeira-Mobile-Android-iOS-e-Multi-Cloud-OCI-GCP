@@ -251,7 +251,7 @@ def master_from_wire(data,cls,bearer):
     return c
 
 
-def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None):
+def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None,recover=None):
     from app.m42539_master_approval_core import ApprovalDenied,ContextIntent,IssueIntent,Command
     gate_master()
     api=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,redirect_slashes=False)
@@ -272,17 +272,26 @@ def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None):
         try:
             gate_master()
             bearer=bearer_header(request,True)
-            fields=(("command","nonce","expires","signature") if operation=="receipt" else
+            recovery=operation in ("recover_context","recover_issue")
+            fields=(("intent","nonce","expires","signature") if recovery else
+                    ("command","nonce","expires","signature") if operation=="receipt" else
                     ("command","password","possession","review") if operation in ("redeem","revoke") else
                     ("intent","password","signature"))
             data=await payload(request,fields)
             try:
-                if operation!="receipt":
+                if operation!="receipt" and not recovery:
                     password=data["password"]
                     if type(password) is not str or not 1<=len(password)<=256:
                         raise ValueError("invalid")
                     password.encode("utf-8")
-                if operation=="receipt":
+                if recovery:
+                    from app.m42539_master_approval_core import recovery_message
+                    c=master_from_wire(data["intent"],ContextIntent if operation=="recover_context" else IssueIntent,bearer)
+                    nonce=uuid_value(data["nonce"])
+                    expires=data["expires"]
+                    recovery_message(c,nonce,expires,bearer)
+                    signature=exact_hex(data["signature"],128)
+                elif operation=="receipt":
                     from app.m42539_master_approval_core import receipt_message
                     c=master_from_wire(data["command"],Command,bearer)
                     nonce=uuid_value(data["nonce"])
@@ -298,6 +307,14 @@ def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None):
                     signature=exact_hex(data["signature"],128)
             except (ValueError,TypeError,UnicodeError):
                 raise BadRequest() from None
+            if recovery:
+                if recover is None:
+                    raise RuntimeError("unavailable")
+                original=await run_in_threadpool(recover,c,nonce=nonce,expires=expires,bearer=bearer,signature=signature)
+                if type(original) is not (IssueIntent if operation=="recover_context" else Command):
+                    raise RuntimeError("unexpected")
+                field="intent" if operation=="recover_context" else "command"
+                return response({field:master_wire(original),"mode":"SYNTHETIC_ONLY"})
             if operation=="context":
                 intent=await run_in_threadpool(context,c,bearer=bearer,password=password,signature=signature)
                 return response({"intent":master_wire(intent),"mode":"SYNTHETIC_ONLY"},201)
@@ -343,5 +360,13 @@ def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None):
     @api.post(MASTER_PREFIX+"/revoke")
     async def revoke_route(request:Request):
         return await execute(request,"revoke")
+
+    @api.post(MASTER_PREFIX+"/recover-context")
+    async def recover_context_route(request:Request):
+        return await execute(request,"recover_context")
+
+    @api.post(MASTER_PREFIX+"/recover-issue")
+    async def recover_issue_route(request:Request):
+        return await execute(request,"recover_issue")
 
     return api

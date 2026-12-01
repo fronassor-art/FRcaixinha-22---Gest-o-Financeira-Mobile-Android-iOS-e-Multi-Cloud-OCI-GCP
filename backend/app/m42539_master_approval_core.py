@@ -337,3 +337,73 @@ def verify_receipt(c,row,event,issuance,*,decision,nonce,expires,now,bearer,sign
         raise ApprovalDenied("M42620_RECEIPT_PROOF") from None
     return {"request":str(c.request),"challenge":str(c.challenge),"decision":decision,
             "revision":c.revision+1,"command_digest":digest,"event_hash":event_hash}
+
+
+def recovery_message(intent,nonce,expires,bearer):
+    """Distinct proof to read an existing context or challenge, never issue."""
+    if type(intent) is ContextIntent:
+        original=context_message(intent,bearer)
+        operation="RECOVER_CONTEXT"
+    elif type(intent) is IssueIntent:
+        original=issuance_message(intent,bearer)
+        operation="RECOVER_ISSUANCE"
+    else:
+        raise ApprovalDenied("M42630_RECOVERY_INTENT")
+    if (type(nonce) is not UUID or not nonce.int or nonce==intent.nonce
+            or type(expires) is not int or not 0<expires<2**63-1):
+        raise ApprovalDenied("M42630_RECOVERY_INTENT")
+    return json.dumps({
+        "version":"FR_FINANCE_M42630_RECOVERY_V1","operation":operation,
+        "original_digest":sha256(original).hexdigest(),"nonce":str(nonce),"expires":expires,
+        "bearer_digest":sha256(bearer.encode("ascii")).hexdigest()
+    },sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+
+
+def verify_recovery(intent,row,*,nonce,expires,now,bearer,signature):
+    payload=recovery_message(intent,nonce,expires,bearer)
+    if (type(row) is not tuple or len(row)!=16 or row[1]!=intent.candidate
+            or not valid_epochs(row[14]) or not valid_authenticator_context(row[15])
+            or not row[15][0] or not row[15][2]
+            or type(now) is not int or now<0 or type(row[5]) is not int or type(row[10]) is not int
+            or not now<expires<=now+120 or now>=min(intent.expires,row[5],row[10])
+            or type(row[9]) is not str or not HEX.fullmatch(row[9])
+            or not hmac.compare_digest(row[9],sha256(bearer.encode("ascii")).hexdigest())
+            or any(type(k) is not bytes or len(k)!=32 for k in row[12:14])
+            or hmac.compare_digest(row[12],row[13])
+            or type(signature) is not bytes or len(signature)!=64):
+        raise ApprovalDenied("M42630_RECOVERY_PROOF")
+    try:
+        Ed25519PublicKey.from_public_bytes(row[12]).verify(signature,payload)
+    except (InvalidSignature,ValueError,TypeError):
+        raise ApprovalDenied("M42630_RECOVERY_PROOF") from None
+    return sha256(payload).hexdigest()
+
+
+def recovered_context(intent,row,claim,*,now,bearer):
+    """Reconstruct only if the immutable original digest still matches."""
+    if (type(claim) is not tuple or len(claim)!=6
+            or claim[0]!=intent.request or claim[2]!=sha256(context_message(intent,bearer)).hexdigest()
+            or type(claim[4]) is not int or type(claim[5]) is not int
+            or not claim[4]<=now<claim[5]<=min(intent.expires,row[5],row[10])):
+        raise ApprovalDenied("M42630_CONTEXT_CLAIM")
+    result=IssueIntent(intent.request,intent.session,intent.master,intent.reviewer,
+                       intent.candidate,claim[1],claim[5],row[14],row[15])
+    if claim[3]!=sha256(issuance_message(result,bearer)).hexdigest():
+        raise ApprovalDenied("M42630_CONTEXT_STALE")
+    return result
+
+
+def recovered_issuance(intent,row,claim,*,now,bearer):
+    original=sha256(issuance_message(intent,bearer)).hexdigest()
+    if (type(claim) is not tuple or len(claim)!=7
+            or claim[:3]!=(row[3],intent.master,intent.nonce) or claim[4]!=original
+            or type(claim[5]) is not int or type(claim[6]) is not int
+            or not claim[5]<=now<claim[6]==row[5] or claim[6]>min(intent.expires,row[10])
+            or row[14]!=(*intent.epochs[:6],intent.epochs[6]+1)
+            or row[15]!=intent.authenticator_context):
+        raise ApprovalDenied("M42630_ISSUANCE_STALE")
+    result=Command(intent.request,intent.session,intent.master,intent.reviewer,intent.candidate,
+                   row[0],row[2],row[3],row[4],row[5],row[6],row[7],row[8],row[14],row[15])
+    if claim[3]!=sha256(message(result,"MASTER_POSSESSION")).hexdigest():
+        raise ApprovalDenied("M42630_ISSUANCE_DIGEST")
+    return result

@@ -8,7 +8,8 @@ from uuid import uuid4
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app.m42539_master_approval_core import (next_attempt_budget, IssueIntent, Command,
     issuance_message, verify_issuance, ContextIntent, context_message, verify_context,
-    decision_message, decision_evidence, receipt_message, verify_receipt)
+    decision_message, decision_evidence, receipt_message, verify_receipt,
+    recovery_message, verify_recovery, recovered_context, recovered_issuance)
 import hmac
 import os
 import re
@@ -633,7 +634,7 @@ def issue_from_context(intent,**proof):
 def master_http():
     with TestClient(create_master_ci_app(context=obtain_approval_context,issue=issue_from_context,
                                         redeem=redeem_approval,receipt=recover_receipt,
-                                        revoke=revoke_pending),base_url="https://testserver") as client:
+                                        revoke=revoke_pending,recover=recover_pending),base_url="https://testserver") as client:
         yield client
 
 
@@ -1013,3 +1014,206 @@ def test_m42620_receipt_claim_append_only(master_http,issuance_sample,mode):
         with pytest.raises(psycopg.errors.InsufficientPrivilege,match="M42250_AUDIT_APPEND_ONLY"):
             with conn.transaction(): conn.execute(sql)
     assert check_receipt(c,*state(c))
+
+
+def recover_pending(intent,*,nonce,expires,bearer,signature):
+    recovery_message(intent,nonce,expires,bearer)
+    # Share the existing read budget and nonce ledger with terminal receipts.
+    reserve_identity_attempt(intent,bearer,receipt=True)
+    with connect() as conn:
+        with conn.transaction():
+            row=locked_approval_row(conn,intent)
+            now=db_now(conn)
+            digest=verify_recovery(intent,row,nonce=nonce,expires=expires,now=now,
+                                   bearer=bearer,signature=signature)
+            check_key_ownership(conn,((row[12],intent.master),(row[13],intent.reviewer)),(),ApprovalDenied)
+            issuance=conn.execute("""SELECT challenge,master,nonce,command_digest,intent_digest,issued_at,expires
+                FROM m42240.approval_issuance WHERE request_id=%s FOR UPDATE""",(intent.request,)).fetchone()
+            if type(intent) is ContextIntent:
+                if issuance is not None:
+                    raise ApprovalDenied("M42630_CONTEXT_CONSUMED")
+                claim=conn.execute("""SELECT request_id,server_nonce,context_digest,intent_digest,issued_at,expires
+                    FROM m42240.approval_context_claim WHERE master=%s AND client_nonce=%s FOR UPDATE""",
+                    (intent.master,intent.nonce)).fetchone()
+                result=recovered_context(intent,row,claim,now=now,bearer=bearer)
+            else:
+                # Require an authenticated context claim, not a historical
+                # fixture-only issuance path.
+                claim=conn.execute("""SELECT master,request_id,intent_digest,issued_at,expires
+                    FROM m42240.approval_context_claim WHERE server_nonce=%s FOR UPDATE""",(intent.nonce,)).fetchone()
+                original=sha256(issuance_message(intent,bearer)).hexdigest()
+                if (claim is None or claim[:3]!=(intent.master,intent.request,original)
+                        or not claim[3]<=now<claim[4]==intent.expires):
+                    raise ApprovalDenied("M42630_CONTEXT_CLAIM")
+                result=recovered_issuance(intent,row,issuance,now=now,bearer=bearer)
+            if conn.execute("""INSERT INTO m42240.receipt_claim(master,nonce,request_id,proof_digest)
+                VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING nonce""",
+                (intent.master,nonce,intent.request,digest)).fetchone()!=(nonce,):
+                raise ApprovalDenied("M42630_RECOVERY_REPLAY")
+            if not now<=db_now(conn)<min(expires,result.expires,row[10]):
+                raise ApprovalDenied("M42630_RECOVERY_EXPIRY")
+    return result
+
+
+def original_context(data):
+    intent=data[1]
+    return ContextIntent(intent.request,intent.session,intent.master,intent.reviewer,
+                         intent.candidate,intent.nonce,intent.expires)
+
+
+def pending_recovery_body(data,intent,nonce=None,expires=None):
+    nonce=uuid4() if nonce is None else nonce
+    if expires is None:
+        with connect() as conn: expires=db_now(conn)+60
+    return {"intent":master_wire(intent),"nonce":str(nonce),"expires":expires,
+            "signature":data[0][1].sign(recovery_message(intent,nonce,expires,data[0][3])).hex()}
+
+
+def recover_http(client,data,intent,body=None):
+    path="/recover-context" if type(intent) is ContextIntent else "/recover-issue"
+    return client.post(MASTER_PREFIX+path,json=pending_recovery_body(data,intent) if body is None else body,
+                       headers=master_header(data))
+
+
+def test_m42630_lost_both_responses(master_http,issuance_sample):
+    data=issuance_sample
+    base=data[0][0]
+    original=original_context(data)
+    context_response=master_http.post(MASTER_PREFIX+"/context",json=context_body(data),headers=master_header(data))
+    assert context_response.status_code==201
+    # Recover from the original signed request only, not the returned nonce.
+    context_recovery=recover_http(master_http,data,original)
+    assert context_recovery.status_code==200 and context_recovery.json()==context_response.json()
+    assert context_recovery.headers["cache-control"]=="no-store"
+    intent=master_from_wire(context_recovery.json()["intent"],IssueIntent,data[0][3])
+    assert count(base)==1 and context_claim_count(base)==1 and issuance_row(base) is None
+    issue_response=master_http.post(MASTER_PREFIX+"/issue",json=http_issue_body(data,intent),headers=master_header(data))
+    assert issue_response.status_code==201
+    before=issuance_row(base)
+    issued=recover_http(master_http,data,intent)
+    assert issued.status_code==200 and issued.json()==issue_response.json()
+    c=master_from_wire(issued.json()["command"],Command,data[0][3])
+    assert count(base)==2 and issuance_row(base)==before and context_claim_count(base)==1
+    unchanged(c)
+    assert master_http.post(MASTER_PREFIX+"/redeem",json=http_redeem_body(data,c),headers=master_header(data)).status_code==200
+    assert count(c)==3 and check_receipt(c,*state(c))
+    # No pending proof after terminal decision.
+    http_denied(recover_http(master_http,data,intent))
+
+
+@pytest.mark.parametrize("stage",["context","issue"])
+@pytest.mark.parametrize("change",["tenant_restore","master_restore","reviewer_generation","revoked_session","expired"])
+def test_m42630_stale_context_denied(master_http,issuance_sample,stage,change):
+    data=issuance_sample
+    intent=http_context(master_http,data)
+    if stage=="issue":
+        http_issue(master_http,data,intent)
+        original=intent
+    else:
+        original=original_context(data)
+    c=data[0][0]
+    before=issuance_row(c)
+    body=pending_recovery_body(data,original)
+    with connect() as conn:
+        if change=="tenant_restore":
+            conn.execute("UPDATE m42240.tenant SET active=false WHERE id=%s",(c.tenant,))
+            conn.execute("UPDATE m42240.tenant SET active=true WHERE id=%s",(c.tenant,))
+        elif change=="master_restore":
+            conn.execute("UPDATE m42240.identity SET active=false WHERE id=%s",(c.master,))
+            conn.execute("UPDATE m42240.identity SET active=true WHERE id=%s",(c.master,))
+        elif change=="reviewer_generation":
+            conn.execute("UPDATE m42240.authenticator_state SET generation=1 WHERE actor=%s",(c.reviewer,))
+            conn.execute("UPDATE m42240.authenticator_state SET generation=0 WHERE actor=%s",(c.reviewer,))
+        elif change=="revoked_session":
+            conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(c.session,))
+        else:
+            body=pending_recovery_body(data,original,expires=1)
+    http_denied(recover_http(master_http,data,original,body))
+    assert issuance_row(c)==before and context_claim_count(c)==1
+    assert count(c)==(1 if stage=="context" else 2)
+    unchanged(c)
+
+
+@pytest.mark.parametrize("stage",["context","issue"])
+def test_m42630_recovery_requires_existing_record(master_http,issuance_sample,stage):
+    data=issuance_sample
+    original=original_context(data) if stage=="context" else http_context(master_http,data)
+    http_denied(recover_http(master_http,data,original))
+    c=data[0][0]
+    assert issuance_row(c) is None and count(c)==(0 if stage=="context" else 1)
+    unchanged(c)
+
+
+def test_m42630_context_cannot_be_recovered_after_issue(master_http,issuance_sample):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    http_denied(recover_http(master_http,data,original_context(data)))
+    assert issuance_row(c)[0]==c.challenge and count(c)==2
+    unchanged(c)
+
+
+@pytest.mark.parametrize("change",["signature","original","nonce","bearer","wrong_stage"])
+def test_m42630_recovery_proof_scope(master_http,issuance_sample,change):
+    data=issuance_sample
+    intent=http_context(master_http,data)
+    c=http_issue(master_http,data,intent)
+    body=pending_recovery_body(data,intent); headers=master_header(data)
+    path="/recover-issue"
+    if change=="signature": body["signature"]="0"*128
+    elif change=="original": body["intent"]["nonce"]=str(uuid4())
+    elif change=="nonce": body["nonce"]=str(uuid4())
+    elif change=="bearer": headers={"Authorization":"Bearer "+"0"*64}
+    else: path="/recover-context"
+    http_denied(master_http.post(MASTER_PREFIX+path,json=body,headers=headers),400 if change=="wrong_stage" else 401)
+    assert issuance_row(c)[0]==c.challenge and count(c)==2
+    unchanged(c)
+
+
+def test_m42630_recovery_nonce_shared_across_stages(master_http,issuance_sample):
+    data=issuance_sample
+    intent=http_context(master_http,data)
+    nonce=uuid4()
+    first=pending_recovery_body(data,original_context(data),nonce=nonce)
+    assert recover_http(master_http,data,original_context(data),first).status_code==200
+    c=http_issue(master_http,data,intent)
+    second=pending_recovery_body(data,intent,nonce=nonce)
+    http_denied(recover_http(master_http,data,intent,second))
+    assert recover_http(master_http,data,intent).status_code==200
+    assert count(c)==2 and issuance_row(c)[0]==c.challenge
+    unchanged(c)
+
+
+def test_m42630_concurrent_recovery_only_one_claim(master_http,issuance_sample):
+    from threading import Barrier
+    data=issuance_sample
+    intent=http_context(master_http,data)
+    c=http_issue(master_http,data,intent)
+    before=issuance_row(c)
+    body=pending_recovery_body(data,intent)
+    barrier=Barrier(3,timeout=10)
+    def run(_):
+        barrier.wait()
+        return recover_http(master_http,data,intent,body).status_code
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert sorted(pool.map(run,range(3)))==[200,401,401]
+    assert issuance_row(c)==before and count(c)==2 and context_claim_count(c)==1
+    unchanged(c)
+
+
+@pytest.mark.parametrize("stage",["context","issue"])
+def test_m42630_recovery_does_not_extend_validity(master_http,issuance_sample,stage):
+    data=issuance_sample
+    intent=http_context(master_http,data)
+    c=http_issue(master_http,data,intent) if stage=="issue" else None
+    original=intent if c else original_context(data)
+    original_expiry=c.expires if c else intent.expires
+    result=recover_http(master_http,data,original)
+    assert result.status_code==200
+    assert result.json()["command" if c else "intent"]["expires"]==original_expiry
+    with connect() as conn:
+        if c:
+            assert conn.execute("SELECT expires FROM m42240.approval_issuance WHERE request_id=%s",
+                                (c.request,)).fetchone()==(original_expiry,)
+        else:
+            assert conn.execute("SELECT expires FROM m42240.approval_context_claim WHERE request_id=%s",
+                                (intent.request,)).fetchone()==(original_expiry,)
