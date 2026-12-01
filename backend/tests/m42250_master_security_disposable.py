@@ -1217,3 +1217,188 @@ def test_m42630_recovery_does_not_extend_validity(master_http,issuance_sample,st
         else:
             assert conn.execute("SELECT expires FROM m42240.approval_context_claim WHERE request_id=%s",
                                 (intent.request,)).fetchone()==(original_expiry,)
+
+
+# M42640: trusted disposable executor only; no production route or migration.
+from app.m42539_master_approval_core import historical_receipt_message, verify_historical_receipt
+
+
+def recover_historical(c,*,session,nonce,expires,bearer,password,signature):
+    historical_receipt_message(c,session,nonce,expires,bearer)
+    current=replace(c,session=session)
+    reserve_identity_attempt(current,bearer,receipt=True)
+    with connect() as conn:
+        with conn.transaction():
+            lock_identities(conn,c.master,c.reviewer,c.candidate)
+            old=conn.execute("""SELECT actor,role,revoked,expiry FROM m42240.session
+                WHERE id=%s FOR UPDATE""",(c.session,)).fetchone()
+            now=db_now(conn)
+            if (old is None or old[:2]!=(c.master,"MASTER")
+                    or not (old[2] or old[3]<=now)):
+                raise ApprovalDenied("M42640_OLD_SESSION")
+            status=conn.execute("SELECT state FROM m42240.request WHERE id=%s FOR UPDATE",
+                                (c.request,)).fetchone()
+            if status not in (("APPROVED",),("REVOKED",)):
+                raise ApprovalDenied("M42640_NOT_TERMINAL")
+            row=locked_approval_row(conn,current,expected_state=status[0])
+            event=conn.execute("""SELECT revision,challenge,actor,reviewer,command_digest,previous_hash,event_hash
+                FROM m42240.audit WHERE request_id=%s AND revision=%s FOR UPDATE""",
+                (c.request,c.revision+1)).fetchone()
+            issuance=conn.execute("""SELECT challenge,master,command_digest,expires
+                FROM m42240.approval_issuance WHERE request_id=%s FOR UPDATE""",(c.request,)).fetchone()
+            evidence,digest=verify_historical_receipt(c,row,event,issuance,decision=status[0],
+                session=session,nonce=nonce,expires=expires,now=now,bearer=bearer,password=password,
+                signature=signature,verify_password=HASHER.verify)
+            check_key_ownership(conn,((row[12],c.master),(row[13],c.reviewer)),(),ApprovalDenied)
+            if conn.execute("""INSERT INTO m42240.receipt_claim(master,nonce,request_id,proof_digest)
+                VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING nonce""",
+                (c.master,nonce,c.request,digest)).fetchone()!=(nonce,):
+                raise ApprovalDenied("M42640_HISTORY_REPLAY")
+            if not now<=db_now(conn)<min(expires,row[10]):
+                raise ApprovalDenied("M42640_HISTORY_EXPIRY")
+    return evidence
+
+
+def revoke_actor_sessions_locked(conn,actor):
+    """Internal CI primitive, not a user-facing authentication endpoint.
+
+    Trusted credential-change transaction must hold the identity lock before
+    changing credentials and calling this primitive; no commits inside it.
+    """
+    attest(conn)
+    lock_identities(conn,actor)
+    return conn.execute("""UPDATE m42240.session SET revoked=true
+        WHERE actor=%s AND NOT revoked RETURNING id""",(actor,)).fetchall()
+
+
+def m42640_session(c,actor=None):
+    from secrets import token_hex
+    session,bearer=uuid4(),token_hex(32)
+    with connect() as conn:
+        with conn.transaction():
+            lock_identities(conn,c.master if actor is None else actor)
+            conn.execute("INSERT INTO m42240.session VALUES(%s,%s,%s,'MASTER',%s,false)",
+                         (session,c.master if actor is None else actor,sha256(bearer.encode()).hexdigest(),db_now(conn)+180))
+    return session,bearer
+
+
+def m42640_history_args(data,c,session,bearer,nonce=None):
+    nonce=uuid4() if nonce is None else nonce
+    with connect() as conn: expires=db_now(conn)+60
+    return dict(session=session,nonce=nonce,expires=expires,bearer=bearer,password=data[0][4],
+        signature=data[0][1].sign(historical_receipt_message(c,session,nonce,expires,bearer)))
+
+
+@pytest.mark.parametrize("decision",["APPROVED","REVOKED"])
+def test_m42640_terminal_history_new_session(master_http,issuance_sample,decision):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    path="/redeem" if decision=="APPROVED" else "/revoke"
+    body=http_redeem_body(data,c) if decision=="APPROVED" else revoke_body(data,c)
+    assert master_http.post(MASTER_PREFIX+path,json=body,headers=master_header(data)).status_code==200
+    before=state(c)
+    with connect() as conn:
+        conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(c.session,))
+    session,bearer=m42640_session(c)
+    args=m42640_history_args(data,c,session,bearer)
+    receipt=recover_historical(c,**args)
+    assert receipt["decision"]==decision and set(receipt)=={"request","challenge","decision","revision","command_digest","event_hash"}
+    with pytest.raises(ApprovalDenied,match="M42640_HISTORY_REPLAY"):
+        recover_historical(c,**args)
+    assert recover_historical(c,**m42640_history_args(data,c,session,bearer))==receipt
+    assert state(c)==before and count(c)==3
+
+
+@pytest.mark.parametrize("change",["old_active","password","signature","bearer","credential_epoch",
+                                  "authenticator_epoch","tenant_epoch","original_command","pending","other_actor"])
+def test_m42640_history_denies_invalid_context(master_http,issuance_sample,change):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    if change!="pending":
+        assert master_http.post(MASTER_PREFIX+"/redeem",json=http_redeem_body(data,c),
+                                headers=master_header(data)).status_code==200
+    before=state(c)
+    with connect() as conn:
+        if change!="old_active":
+            conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(c.session,))
+        if change=="credential_epoch":
+            conn.execute("UPDATE m42240.identity SET password_hash=%s WHERE id=%s",
+                         (HASHER.hash(data[0][4]),c.master))
+        elif change=="authenticator_epoch":
+            conn.execute("UPDATE m42240.authenticator_state SET generation=generation+1 WHERE actor=%s",(c.master,))
+        elif change=="tenant_epoch":
+            conn.execute("UPDATE m42240.tenant SET active=false WHERE id=%s",(c.tenant,))
+            conn.execute("UPDATE m42240.tenant SET active=true WHERE id=%s",(c.tenant,))
+    session,bearer=m42640_session(c,c.reviewer if change=="other_actor" else None)
+    original=replace(c,document_hash="f"*64) if change=="original_command" else c
+    args=m42640_history_args(data,original,session,bearer)
+    if change=="password": args["password"]="invalid"
+    elif change=="signature": args["signature"]=bytes(64)
+    elif change=="bearer": args["bearer"]="0"*64
+    with pytest.raises(ApprovalDenied):
+        recover_historical(original,**args)
+    assert state(c)==before
+    with connect() as conn:
+        assert conn.execute("SELECT count(*) FROM m42240.receipt_claim WHERE request_id=%s",(c.request,)).fetchone()==(0,)
+
+
+@pytest.mark.parametrize("change",["password","authenticator"])
+def test_m42640_credential_change_revokes_all_actor_sessions(master_http,issuance_sample,change):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    other,bearer=m42640_session(c)
+    unrelated,_=m42640_session(c,c.reviewer)
+    with connect() as conn:
+        with conn.transaction():
+            lock_identities(conn,c.master)
+            if change=="password":
+                conn.execute("UPDATE m42240.identity SET password_hash=%s WHERE id=%s",
+                             (HASHER.hash("synthetic-new-password"),c.master))
+            else:
+                conn.execute("UPDATE m42240.authenticator_state SET generation=generation+1 WHERE actor=%s",(c.master,))
+            assert set(revoke_actor_sessions_locked(conn,c.master))=={(c.session,),(other,)}
+            assert revoke_actor_sessions_locked(conn,c.master)==[]
+    with connect() as conn:
+        assert conn.execute("SELECT revoked FROM m42240.session WHERE id=%s",(unrelated,)).fetchone()==(False,)
+    for session,token in ((c.session,data[0][3]),(other,bearer)):
+        with pytest.raises(ApprovalDenied):
+            reserve_identity_attempt(replace(c,session=session),token)
+    http_denied(master_http.post(MASTER_PREFIX+"/redeem",json=http_redeem_body(data,c),headers=master_header(data)))
+    unchanged(c)
+
+
+def test_m42640_revocation_rollback_preserves_sessions(sample):
+    c=sample[0]
+    other,_=m42640_session(c)
+    with connect() as conn:
+        with pytest.raises(RuntimeError,match="synthetic rollback"):
+            with conn.transaction():
+                assert set(revoke_actor_sessions_locked(conn,c.master))=={(c.session,),(other,)}
+                raise RuntimeError("synthetic rollback")
+        assert conn.execute("SELECT count(*) FROM m42240.session WHERE actor=%s AND NOT revoked",
+                            (c.master,)).fetchone()==(2,)
+    unchanged(c)
+
+
+def test_m42640_history_concurrent_nonce(master_http,issuance_sample):
+    from threading import Barrier
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    assert master_http.post(MASTER_PREFIX+"/redeem",json=http_redeem_body(data,c),
+                            headers=master_header(data)).status_code==200
+    before=state(c)
+    with connect() as conn:
+        conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(c.session,))
+    session,bearer=m42640_session(c)
+    args=m42640_history_args(data,c,session,bearer)
+    barrier=Barrier(3,timeout=10)
+    def attempt(_):
+        barrier.wait()
+        try:
+            recover_historical(c,**args)
+            return True
+        except ApprovalDenied:
+            return False
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert sorted(pool.map(attempt,range(3)))==[False,False,True]
+    assert state(c)==before

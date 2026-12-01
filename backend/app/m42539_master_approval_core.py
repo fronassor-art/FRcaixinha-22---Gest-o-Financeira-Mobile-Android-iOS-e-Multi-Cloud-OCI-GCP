@@ -407,3 +407,48 @@ def recovered_issuance(intent,row,claim,*,now,bearer):
     if claim[3]!=sha256(message(result,"MASTER_POSSESSION")).hexdigest():
         raise ApprovalDenied("M42630_ISSUANCE_DIGEST")
     return result
+
+
+def historical_receipt_message(c,session,nonce,expires,bearer):
+    """Read a terminal decision in a new session; never rebind the command."""
+    original=sha256(message(c,"MASTER_POSSESSION")).hexdigest()
+    if (type(session) is not UUID or not session.int or session==c.session
+            or type(nonce) is not UUID or not nonce.int
+            or type(expires) is not int or not 0<expires<2**63-1
+            or type(bearer) is not str or not HEX.fullmatch(bearer)):
+        raise ApprovalDenied("M42640_HISTORY_INTENT")
+    return json.dumps({
+        "version":"FR_FINANCE_M42640_HISTORY_V1","operation":"READ_TERMINAL_DECISION_ONLY",
+        "original_digest":original,"session":str(session),"nonce":str(nonce),
+        "expires":expires,"bearer_digest":sha256(bearer.encode("ascii")).hexdigest()
+    },sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+
+
+def verify_historical_receipt(c,row,event,issuance,*,decision,session,nonce,expires,
+                              now,bearer,password,signature,verify_password):
+    """Caller must lock and check both sessions, identities and nonce ledger.
+
+    Only the session epoch may differ. All business and credential epochs
+    must still match the original decision. No pending capability returned.
+    """
+    payload=historical_receipt_message(c,session,nonce,expires,bearer)
+    digest,event_hash=decision_evidence(c,decision)
+    original=sha256(message(c,"MASTER_POSSESSION")).hexdigest()
+    if (type(row) is not tuple or len(row)!=16
+            or row[:9]!=(c.tenant,c.candidate,c.document,c.challenge,c.revision+1,c.expires,
+                         c.document_hash,c.recipient_digest,event_hash)
+            or not valid_epochs(row[14])
+            or row[14][:3]!=c.epochs[:3]
+            or row[14][4:]!=(*c.epochs[4:6],c.epochs[6]+1)
+            or not valid_authenticator_context(row[15])
+            or row[15]!=c.authenticator_context or not row[15][0] or not row[15][2]
+            or event!=(c.revision+1,c.challenge,c.master,c.reviewer,digest,c.previous_hash,event_hash)
+            or issuance!=(c.challenge,c.master,original,c.expires)):
+        raise ApprovalDenied("M42640_HISTORY_CONTEXT")
+    if (type(now) is not int or now<0 or type(row[10]) is not int
+            or not now<expires<=now+120 or now>=row[10]):
+        raise ApprovalDenied("M42640_HISTORY_EXPIRY")
+    proof=verify_master_factors(payload,row,bearer=bearer,password=password,
+                                signature=signature,verify_password=verify_password)
+    return ({"request":str(c.request),"challenge":str(c.challenge),"decision":decision,
+             "revision":c.revision+1,"command_digest":digest,"event_hash":event_hash},proof)
