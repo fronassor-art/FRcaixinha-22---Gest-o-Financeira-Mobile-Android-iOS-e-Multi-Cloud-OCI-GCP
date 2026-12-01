@@ -15,6 +15,7 @@ import hashlib
 import inspect
 import os
 import re
+from time import monotonic
 from typing import AsyncGenerator, Protocol
 from uuid import UUID, uuid4
 
@@ -106,10 +107,16 @@ async def _provider_call(provider: object, method_name: str, *args, **kwargs):
         method = getattr(provider, method_name, None)
         if not callable(method):
             raise TypeError("M41150_PROVIDER_METHOD_MISSING")
+        deadline = monotonic() + 4
         result = method(*args, **kwargs)
         if not inspect.isawaitable(result):
             raise TypeError("M41150_PROVIDER_MUST_BE_ASYNC")
-        return await asyncio.wait_for(result, timeout=4)
+        value = await asyncio.wait_for(result, timeout=4)
+        # Cancellation is cooperative; never accept an authorization returned
+        # after the original deadline, even if the provider swallowed it.
+        if monotonic() >= deadline:
+            raise TimeoutError("M42560_PROVIDER_DEADLINE")
+        return value
     except Exception:
         # Do not disclose ticket, capability, key, DSN, or issuer errors.
         raise HTTPException(

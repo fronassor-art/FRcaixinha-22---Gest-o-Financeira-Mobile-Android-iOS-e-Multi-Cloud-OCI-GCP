@@ -1,0 +1,6 @@
+# FR Finance M42560 — prazo absoluto de autorização financeira (NO-GO)
+Base eb0b3defb7f5a6db6019bff4d917d36ae0da425e, M42552 sincronizado pelo operador; CP26-0061/0063/0066/0257, CM/CTM V2.3 13.1, issue #5 e matriz 330/2310 preservadas.
+
+A fronteira FastAPI de leitura e o verificador de recuperação agora recusam respostas recebidas no limite ou depois de quatro segundos, mesmo quando o callback suprime CancelledError. Prazo monotônico começa antes da chamada; não se aceita ticket, capability ou assinatura tardia. Cancelamento externo continua propagando; não garante encerramento de callback malicioso, nem revoga efeito já ocorrido no emissor. Quatro segundos são o limite experimental existente, não uma nova política comercial. Sem mudança de protocolo, SQL, RLS, autorização, segredo ou rotas.
+
+20 casos parametrizados adicionais: ISSUE/READ e três métodos do provedor, antes, exatamente no limite, depois e cancelamento suprimido. Gatilhos CI geral e M41150 incluem o verificador. Manter ensaio PG18 descartável e CI integral; não confundir prova offline com autoridade/custódia real. Sem provedor instalado, DB original, migração, restart, reload ou mudança de flags. M40840/M40930 intactos. PRODUCTION=BLOCKED. Próximo: integração e revisão independente do emissor e custódia, evidência runtime/staging; não promover gates por CI.

@@ -14,6 +14,7 @@ from hashlib import sha256
 import inspect
 import re
 from secrets import token_bytes
+from time import monotonic
 from typing import Callable
 from uuid import UUID
 
@@ -75,6 +76,9 @@ class RecoveryReadVerifier:
             payload = self.payload(challenge=token_bytes(32),
                                    ticket_hash=sha256(ticket_or_seed.encode("ascii")).digest(),
                                    **context)
+            # A coroutine can suppress wait_for's cancellation and return a
+            # valid signature late. Reject it against the original deadline.
+            deadline = monotonic() + 4
             pending = self.request_signature(payload)
             if not inspect.isawaitable(pending):
                 raise RecoveryEvidenceDenied("M42537_EVIDENCE_DENIED")
@@ -82,5 +86,7 @@ class RecoveryReadVerifier:
             if type(signature) is not bytes or len(signature) != 64:
                 raise RecoveryEvidenceDenied("M42537_EVIDENCE_DENIED")
             self.public_key.verify(signature, payload)
+            if monotonic() >= deadline:
+                raise RecoveryEvidenceDenied("M42537_EVIDENCE_DENIED")
         except Exception:
             raise RecoveryEvidenceDenied("M42537_EVIDENCE_DENIED") from None

@@ -1465,3 +1465,79 @@ async def test_m42537_recovery_proof_challenge_and_failure(monkeypatch, mode):
             return
     with pytest.raises(recovery.RecoveryEvidenceDenied, match="M42537_EVIDENCE_DENIED"):
         await gate.authorize(**args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["ISSUE", "READ"])
+@pytest.mark.parametrize("mode", ["before", "exact", "late", "swallowed_cancel"])
+async def test_m42560_recovery_deadline_fail_closed(monkeypatch, phase, mode):
+    import asyncio
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from backend.app import m42537_recovery_read_gate as recovery
+
+    key = Ed25519PrivateKey.generate()
+    elapsed = [100.0]
+    monkeypatch.setattr(recovery, "monotonic", lambda: elapsed[0])
+    async def signer(payload):
+        if mode == "swallowed_cancel":
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                elapsed[0] = 105.0
+                return key.sign(payload)
+        elapsed[0] = {"before":103.99, "exact":104.0, "late":105.0}[mode]
+        return key.sign(payload)
+    if mode == "swallowed_cancel":
+        real_wait = asyncio.wait_for
+        async def short_wait(aw, timeout):
+            assert timeout == 4
+            return await real_wait(aw, timeout=0.01)
+        monkeypatch.setattr(recovery.asyncio, "wait_for", short_wait)
+    gate = recovery.RecoveryReadVerifier(key.public_key(), uuid4(), 2,
+                                         b"a"*32, b"b"*32, signer)
+    args = dict(phase=phase, nonce=uuid4(), user=uuid4(), session=uuid4(),
+                tenant=uuid4(), role="TENANT_ADMIN", pid=42, vxid="1/2",
+                started=datetime.now(timezone.utc), target="c"*64, ticket_or_seed="d"*64)
+    if mode == "before":
+        await gate.authorize(**args)
+    else:
+        with pytest.raises(recovery.RecoveryEvidenceDenied, match="M42537_EVIDENCE_DENIED"):
+            await gate.authorize(**args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["issue_ticket", "issue_target_ticket", "bind_ticket"])
+@pytest.mark.parametrize("mode", ["before", "exact", "late", "swallowed_cancel"])
+async def test_m42560_provider_deadline_fail_closed(monkeypatch, method_name, mode):
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from backend.app import m41150_fastapi_rls_context as gateway
+
+    elapsed = [100.0]
+    monkeypatch.setattr(gateway, "monotonic", lambda: elapsed[0])
+    async def provider_method():
+        if mode == "swallowed_cancel":
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                elapsed[0] = 105.0
+                return "synthetic"
+        elapsed[0] = {"before":103.99, "exact":104.0, "late":105.0}[mode]
+        return "synthetic"
+    if mode == "swallowed_cancel":
+        real_wait = asyncio.wait_for
+        async def short_wait(aw, timeout):
+            assert timeout == 4
+            return await real_wait(aw, timeout=0.01)
+        monkeypatch.setattr(gateway.asyncio, "wait_for", short_wait)
+    provider = SimpleNamespace(**{method_name:provider_method})
+    if mode == "before":
+        assert await gateway._provider_call(provider, method_name) == "synthetic"
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await gateway._provider_call(provider, method_name)
+        assert exc.value.status_code == 503
+        assert exc.value.detail == "Autorização financeira indisponível."
