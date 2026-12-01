@@ -88,10 +88,10 @@ REVOKE ALL ON ALL TABLES IN SCHEMA m42240 FROM PUBLIC;
 REVOKE ALL ON m42240.authenticator_state,m42240.authenticator_history
  FROM m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
 CREATE FUNCTION m42240.reject_audit_mutation() RETURNS trigger
-LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $m42250$
 BEGIN
  RAISE EXCEPTION 'M42250_AUDIT_APPEND_ONLY' USING ERRCODE='42501';
-END $;
+END $m42250$;
 REVOKE ALL ON FUNCTION m42240.reject_audit_mutation() FROM PUBLIC;
 CREATE TABLE m42240.context_epoch(
  kind text NOT NULL CHECK(kind IN ('identity','authenticator_state','tenant',
@@ -399,8 +399,9 @@ def test_same_key_even_for_distinct_identities(sample):
     c,a,_,_,_=sample
     with connect() as conn:
         conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",(public(a),c.reviewer))
-    with pytest.raises(ApprovalDenied):
-        submit(sample,overrides={"review":a.sign(message(c,"INDEPENDENT_REVIEW"))})
+        fresh=replace(c,epochs=approval_epochs(conn,c))
+    with pytest.raises(ApprovalDenied,match="M42240_CREDENTIALS"):
+        submit(sample,fresh,overrides={"review":a.sign(message(fresh,"INDEPENDENT_REVIEW"))})
     unchanged(c)
 
 
@@ -408,7 +409,8 @@ def test_expired_challenge(sample):
     c=replace(sample[0],expires=0)
     with connect() as conn:
         conn.execute("UPDATE m42240.request SET expires=0 WHERE id=%s",(c.request,))
-    with pytest.raises(ApprovalDenied):
+        c=replace(c,epochs=approval_epochs(conn,c))
+    with pytest.raises(ApprovalDenied,match="M42240_EXPIRY"):
         submit(sample,c)
     unchanged(c)
 
@@ -418,8 +420,11 @@ def test_rotation_invalidates_old_possession_proof(sample):
     with connect() as conn:
         conn.execute("UPDATE m42240.identity SET public_key=%s WHERE id=%s",
                      (public(Ed25519PrivateKey.generate()),c.master))
-    with pytest.raises(ApprovalDenied):
+        fresh=replace(c,epochs=approval_epochs(conn,c))
+    with pytest.raises(ApprovalDenied,match="M42580_CONTEXT_EPOCH"):
         submit(sample)
+    with pytest.raises(ApprovalDenied,match="M42240_CREDENTIALS"):
+        submit(sample,fresh)
     unchanged(c)
 
 
@@ -595,3 +600,17 @@ def test_m42580_concurrent_restore_commits_before_approval(sample):
         with pytest.raises(ApprovalDenied,match="M42580_CONTEXT_EPOCH"):
             future.result(timeout=10)
     unchanged(c)
+
+
+def test_m42581_legacy_signature_domain_is_rejected(sample):
+    c,a,b,_,_=sample
+    def legacy(purpose):
+        payload=json.loads(message(c,purpose))
+        assert payload.pop("epochs")==list(c.epochs)
+        payload["version"]="FR_FINANCE_M42240_V1"
+        return json.dumps(payload,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+    with pytest.raises(ApprovalDenied,match="M42240_CREDENTIALS"):
+        submit(sample,overrides={"possession":a.sign(legacy("MASTER_POSSESSION")),
+                                 "review":b.sign(legacy("INDEPENDENT_REVIEW"))})
+    unchanged(c)
+    assert submit(sample)=="APPROVED_SYNTHETIC_ONLY"
