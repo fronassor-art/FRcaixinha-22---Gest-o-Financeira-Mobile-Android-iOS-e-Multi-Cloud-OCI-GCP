@@ -52,22 +52,6 @@ CREATE TRIGGER m42370_binding_truncate BEFORE TRUNCATE ON m42240.scoped_session_
 """
 
 # M42410: transactionally monotonic context history; disposable fixture ONLY.
-DDL += """
-CREATE FUNCTION m42240.guard_session_monotonic() RETURNS trigger
- LANGUAGE plpgsql SET search_path=pg_catalog AS $m42410$
-BEGIN
- IF (OLD.revoked AND NOT NEW.revoked) OR NEW.expiry>OLD.expiry
-    OR (OLD.id,OLD.actor,OLD.role,OLD.bearer_digest)
-       IS DISTINCT FROM (NEW.id,NEW.actor,NEW.role,NEW.bearer_digest) THEN
-   RAISE EXCEPTION 'M42410_SESSION_IMMUTABLE';
- END IF;
- RETURN NEW;
-END $m42410$;
-REVOKE ALL ON FUNCTION m42240.guard_session_monotonic() FROM PUBLIC,
- m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
-CREATE TRIGGER m42410_session_monotonic BEFORE UPDATE ON m42240.session
- FOR EACH ROW EXECUTE FUNCTION m42240.guard_session_monotonic();
-"""
 for _table,_key in (
     ("admin_role_grant","id"),("initial_credential_challenge","id"),
 ):

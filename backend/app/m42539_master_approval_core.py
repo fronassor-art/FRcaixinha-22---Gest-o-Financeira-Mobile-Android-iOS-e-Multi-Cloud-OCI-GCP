@@ -42,11 +42,22 @@ class Command:
     recipient_digest: str
     previous_hash: str
     epochs: tuple[int, ...]
+    authenticator_context: tuple[int, ...]
 
 
 def valid_epochs(values):
     return (type(values) is tuple and len(values)==7
             and all(type(v) is int and 1<=v<2**63 for v in values))
+
+
+def valid_authenticator_context(values):
+    # Two ordered (epoch, generation) pairs: Master then reviewer.
+    # (0,0) denotes never enrolled in the disposable experiment ONLY.
+    if (type(values) is not tuple or len(values)!=4
+            or any(type(v) is not int or not 0<=v<2**63 for v in values)):
+        return False
+    return all(epoch>0 or generation==0
+               for epoch,generation in (values[:2],values[2:]))
 
 
 def message(c, purpose):
@@ -56,12 +67,13 @@ def message(c, purpose):
     if (any(type(v) is not UUID or v.int==0 for v in ids)
             or len({c.master,c.reviewer,c.candidate})!=3
             or not valid_epochs(c.epochs)
+            or not valid_authenticator_context(c.authenticator_context)
             or any(type(v) is not int or not 0<=v<2**63-1 for v in (c.revision,c.expires))
             or any(type(v) is not str or not HEX.fullmatch(v)
                    for v in (c.document_hash,c.recipient_digest,c.previous_hash))):
         raise ApprovalDenied("M42240_COMMAND")
     return json.dumps({
-        "version":"FR_FINANCE_M42240_V2","purpose":purpose,
+        "version":"FR_FINANCE_M42240_V3","purpose":purpose,
         "operation":"ADMIN_ONBOARDING_APPROVAL",
         "from":"MASTER_REVIEW","to":"APPROVED","target_role":"TENANT_ADMIN",
         "request":str(c.request),"session":str(c.session),"master":str(c.master),
@@ -71,6 +83,7 @@ def message(c, purpose):
         "document_hash":c.document_hash,"recipient_digest":c.recipient_digest,
         "previous_hash":c.previous_hash,
         "epochs":c.epochs,
+        "authenticator_context":c.authenticator_context,
     },sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
 
 
@@ -94,13 +107,16 @@ def verify_locked_approval(c, row, *, now, bearer, password, possession, review,
     """Check a snapshot locked by the caller; never obtain or persist one."""
     master_message, review_message = validate_proof_shape(
         c, bearer, password, possession, review)
-    if (type(row) is not tuple or len(row) != 15
+    if (type(row) is not tuple or len(row) != 16
             or row[:9] != (c.tenant, c.candidate, c.document, c.challenge, c.revision,
                            c.expires, c.document_hash, c.recipient_digest, c.previous_hash)
             or type(row[4]) is not int or type(row[5]) is not int):
         raise ApprovalDenied("M42240_CONTEXT")
     if not valid_epochs(row[14]) or row[14] != c.epochs:
         raise ApprovalDenied("M42580_CONTEXT_EPOCH")
+    if (not valid_authenticator_context(row[15])
+            or row[15]!=c.authenticator_context):
+        raise ApprovalDenied("M42590_AUTHENTICATOR_CONTEXT")
     if (type(now) is not int or now < 0 or type(row[10]) is not int
             or not now < c.expires <= now + 120 or row[10] <= now):
         raise ApprovalDenied("M42240_EXPIRY")

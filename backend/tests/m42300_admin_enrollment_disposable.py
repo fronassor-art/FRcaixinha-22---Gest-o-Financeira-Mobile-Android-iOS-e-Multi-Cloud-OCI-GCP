@@ -231,9 +231,19 @@ def test_mutable_context(unenrolled,state):
        "unverified":("UPDATE m42240.identity SET email_verified=false WHERE id=%s",c.actor),
        "wrong_binding":("UPDATE m42240.admin_session_binding SET grant_version=1 WHERE session_id=%s",c.session)}[state]
     with connect() as conn:
-        conn.execute(sql,(arg,))
+        if state=="member":
+            from psycopg.errors import RaiseException
+            with pytest.raises(RaiseException,match="M42410_SESSION_IMMUTABLE"):
+                with conn.transaction():
+                    conn.execute(sql,(arg,))
+            member=replace(c,session=uuid4())
+            conn.execute("INSERT INTO m42240.session VALUES(%s,%s,%s,'TENANT_MEMBER',%s,false)",
+                         (member.session,c.actor,sha256(unenrolled[2].encode()).hexdigest(),db_now(conn)+300))
+            conn.execute("INSERT INTO m42240.admin_session_binding VALUES(%s,%s,0)",(member.session,c.grant))
+        else:
+            conn.execute(sql,(arg,))
     with pytest.raises(RecoveryDenied):
-        enrollment_call(unenrolled)
+        enrollment_call(unenrolled,member if state=="member" else c)
     assert enrollment_state(c)==(None,False,0)
 
 

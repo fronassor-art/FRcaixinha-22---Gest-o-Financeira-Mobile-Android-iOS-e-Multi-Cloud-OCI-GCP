@@ -168,6 +168,22 @@ CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.tenant FOR EACH STAT
 CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.request FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
 CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.document FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
 CREATE TRIGGER m42420_no_truncate BEFORE TRUNCATE ON m42240.session FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE FUNCTION m42240.guard_session_monotonic() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog AS $m42410$
+BEGIN
+ IF (OLD.revoked AND NOT NEW.revoked) OR NEW.expiry>OLD.expiry
+    OR (OLD.id,OLD.actor,OLD.role,OLD.bearer_digest)
+       IS DISTINCT FROM (NEW.id,NEW.actor,NEW.role,NEW.bearer_digest) THEN
+   RAISE EXCEPTION 'M42410_SESSION_IMMUTABLE';
+ END IF;
+ RETURN NEW;
+END $m42410$;
+REVOKE ALL ON FUNCTION m42240.guard_session_monotonic() FROM PUBLIC,
+ m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42410_session_monotonic BEFORE UPDATE ON m42240.session
+ FOR EACH ROW EXECUTE FUNCTION m42240.guard_session_monotonic();
+CREATE TRIGGER m42590_session_no_delete BEFORE DELETE ON m42240.session
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
 """
 
 
@@ -207,6 +223,26 @@ def approval_epochs(conn,c):
         ("document",c.document),("request",c.request)))
 
 
+def approval_authenticators(conn,c):
+    # Caller holds both identity locks. Existing authenticator rows are locked
+    # as well; enrollment inserts must acquire the parent FK lock.
+    result=[]
+    for actor in sorted((c.master,c.reviewer)):
+        row=conn.execute("SELECT generation FROM m42240.authenticator_state WHERE actor=%s FOR UPDATE",
+                         (actor,)).fetchone()
+        if row is None:
+            # A removed authenticator is not a never-enrolled identity.
+            if conn.execute("""SELECT 1 FROM m42240.context_epoch
+                   WHERE kind='authenticator_state' AND object_id=%s""",(actor,)).fetchone():
+                raise ApprovalDenied("M42590_AUTHENTICATOR_CONTEXT")
+            pair=(0,0)
+        else:
+            pair=(*read_context_epochs(conn,(("authenticator_state",actor),)),row[0])
+        result.append((actor,pair))
+    by_actor=dict(result)
+    return (*by_actor[c.master],*by_actor[c.reviewer])
+
+
 def approve_candidate(conn, c, *, bearer, password, possession, review):
     """Trusted synthetic executor: atomic transition + audit, never activation."""
     attest(conn)
@@ -231,7 +267,7 @@ def approve_candidate(conn, c, *, bearer, password, possession, review):
         """,(c.session,c.master,c.reviewer,c.request)).fetchone()
         if row is None:
             raise ApprovalDenied("M42240_CONTEXT")
-        row=(*row,approval_epochs(conn,c))
+        row=(*row,approval_epochs(conn,c),approval_authenticators(conn,c))
         verified_at=db_now(conn)
         digest,event_hash=verify_locked_approval(
             c,row,now=verified_at,bearer=bearer,password=password,
@@ -269,7 +305,7 @@ def sample():
     password=secrets.token_urlsafe(24)
     with connect() as conn:
         now=db_now(conn)
-        c=Command(*(uuid4() for _ in range(8)),0,now+90,"a"*64,"b"*64,ZERO,(1,)*7)
+        c=Command(*(uuid4() for _ in range(8)),0,now+90,"a"*64,"b"*64,ZERO,(1,)*7,(0,)*4)
         with conn.transaction():
             conn.execute("INSERT INTO m42240.identity VALUES(%s,true,true,false,true,%s,%s)",
                          (c.master,HASHER.hash(password),public(a)))
@@ -379,7 +415,6 @@ def test_self_approval_rejected(sample,field,source):
     ("UPDATE m42240.identity SET email_verified=false WHERE id=%s","candidate"),
     ("UPDATE m42240.identity SET active=false WHERE id=%s","candidate"),
     ("UPDATE m42240.session SET revoked=true WHERE id=%s","session"),
-    ("UPDATE m42240.session SET role='TENANT_ADMIN' WHERE id=%s","session"),
     ("UPDATE m42240.session SET expiry=0 WHERE id=%s","session"),
     ("UPDATE m42240.tenant SET active=false WHERE id=%s","tenant"),
     ("UPDATE m42240.document SET published=false WHERE id=%s","document"),
@@ -468,7 +503,7 @@ def test_m42539_shared_core_rejects_malformed_locked_evidence(sample,mode):
     p=proofs(sample)
     row=(c.tenant,c.candidate,c.document,c.challenge,c.revision,c.expires,
          c.document_hash,c.recipient_digest,c.previous_hash,sha256(bearer.encode("ascii")).hexdigest(),
-         now+180,HASHER.hash(password),public(a),public(b),c.epochs)
+         now+180,HASHER.hash(password),public(a),public(b),c.epochs,c.authenticator_context)
     kwargs=dict(p,now=now,verify_password=HASHER.verify)
     assert len(verify_locked_approval(c,row,**kwargs))==2
     if mode=="bool_revision":
@@ -529,7 +564,6 @@ def test_m42570_clock_regression_and_expiry_rollback(sample,monkeypatch,offsets,
     ("reviewer","identity","email_verified",False,True,1),
     ("candidate","identity","active",False,True,2),
     ("candidate","identity","email_verified",False,True,2),
-    ("session","session","revoked",True,False,3),
     ("tenant","tenant","active",False,True,4),
     ("document","document","published",False,True,5),
     ("request","request","state","SUSPENDED","MASTER_REVIEW",6),
@@ -607,6 +641,7 @@ def test_m42581_legacy_signature_domain_is_rejected(sample):
     def legacy(purpose):
         payload=json.loads(message(c,purpose))
         assert payload.pop("epochs")==list(c.epochs)
+        assert payload.pop("authenticator_context")==list(c.authenticator_context)
         payload["version"]="FR_FINANCE_M42240_V1"
         return json.dumps(payload,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
     with pytest.raises(ApprovalDenied,match="M42240_CREDENTIALS"):
@@ -614,3 +649,128 @@ def test_m42581_legacy_signature_domain_is_rejected(sample):
                                  "review":b.sign(legacy("INDEPENDENT_REVIEW"))})
     unchanged(c)
     assert submit(sample)=="APPROVED_SYNTHETIC_ONLY"
+
+
+# M42590: generation-only changes, enrollment and permanent session revocation.
+@pytest.mark.parametrize("field",["master","reviewer"])
+@pytest.mark.parametrize("change",["generation","recovery","delete"])
+def test_m42590_authenticator_change_and_restore(sample,field,change):
+    c=sample[0]
+    actor=getattr(c,field)
+    key=public(Ed25519PrivateKey.generate())
+    with connect() as conn:
+        conn.execute("INSERT INTO m42240.authenticator_state VALUES(%s,0,%s)",(actor,key))
+        fresh=replace(c,authenticator_context=approval_authenticators(conn,c))
+        with pytest.raises(ApprovalDenied,match="M42590_AUTHENTICATOR_CONTEXT"):
+            submit(sample,conn=conn)
+        if change=="generation":
+            conn.execute("UPDATE m42240.authenticator_state SET generation=1 WHERE actor=%s",(actor,))
+            conn.execute("UPDATE m42240.authenticator_state SET generation=0 WHERE actor=%s",(actor,))
+        elif change=="recovery":
+            conn.execute("UPDATE m42240.authenticator_state SET recovery_key=%s WHERE actor=%s",
+                         (public(Ed25519PrivateKey.generate()),actor))
+            conn.execute("UPDATE m42240.authenticator_state SET recovery_key=%s WHERE actor=%s",(key,actor))
+        else:
+            conn.execute("DELETE FROM m42240.authenticator_state WHERE actor=%s",(actor,))
+            with pytest.raises(ApprovalDenied,match="M42590_AUTHENTICATOR_CONTEXT"):
+                submit(sample,conn=conn)
+            conn.execute("INSERT INTO m42240.authenticator_state VALUES(%s,0,%s)",(actor,key))
+        latest=replace(c,authenticator_context=approval_authenticators(conn,c))
+    assert latest.authenticator_context!=fresh.authenticator_context
+    assert latest.epochs==fresh.epochs
+    with pytest.raises(ApprovalDenied,match="M42590_AUTHENTICATOR_CONTEXT"):
+        submit(sample,fresh)
+    with pytest.raises(ApprovalDenied,match="M42240_CREDENTIALS"):
+        submit(sample,latest,overrides=proofs(sample,fresh))
+    unchanged(c)
+    assert submit(sample,latest)=="APPROVED_SYNTHETIC_ONLY"
+
+
+@pytest.mark.parametrize("values", [(),(0,)*3,(0,)*5,(False,0,0,0),(-1,0,0,0),
+                                     (0,1,0,0),(1,2**63,0,0),[0]*4])
+def test_m42590_malformed_authenticator_context(sample,values):
+    with pytest.raises(ApprovalDenied,match="M42240_COMMAND"):
+        message(replace(sample[0],authenticator_context=values),"MASTER_POSSESSION")
+    unchanged(sample[0])
+
+
+def test_m42590_v2_proof_rejected(sample):
+    c,a,b,_,_=sample
+    def legacy(purpose):
+        payload=json.loads(message(c,purpose))
+        payload.pop("authenticator_context")
+        payload["version"]="FR_FINANCE_M42240_V2"
+        return json.dumps(payload,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+    with pytest.raises(ApprovalDenied,match="M42240_CREDENTIALS"):
+        submit(sample,overrides={"possession":a.sign(legacy("MASTER_POSSESSION")),
+                                 "review":b.sign(legacy("INDEPENDENT_REVIEW"))})
+    unchanged(c)
+    assert submit(sample)=="APPROVED_SYNTHETIC_ONLY"
+
+
+def test_m42590_authenticator_rollback_preserves_proof(sample):
+    c=sample[0]
+    with connect() as conn:
+        with pytest.raises(RuntimeError,match="synthetic_rollback"):
+            with conn.transaction():
+                conn.execute("INSERT INTO m42240.authenticator_state VALUES(%s,0,%s)",
+                             (c.master,public(Ed25519PrivateKey.generate())))
+                assert approval_authenticators(conn,c)!=(0,)*4
+                raise RuntimeError("synthetic_rollback")
+        assert approval_authenticators(conn,c)==c.authenticator_context
+    assert submit(sample)=="APPROVED_SYNTHETIC_ONLY"
+
+
+def test_m42590_concurrent_authenticator_change(sample):
+    from threading import Event
+    c=sample[0]
+    started=Event()
+    def attempt():
+        started.set()
+        return submit(sample)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with connect() as conn:
+            with conn.transaction():
+                conn.execute("INSERT INTO m42240.authenticator_state VALUES(%s,0,%s)",
+                             (c.master,public(Ed25519PrivateKey.generate())))
+                future=pool.submit(attempt)
+                assert started.wait(5)
+        with pytest.raises(ApprovalDenied,match="M42590_AUTHENTICATOR_CONTEXT"):
+            future.result(timeout=10)
+    unchanged(c)
+
+
+@pytest.mark.parametrize("mutation",["role","bearer","actor","expiry","restore","delete"])
+def test_m42590_session_cannot_be_rewritten(sample,mutation):
+    from psycopg.errors import RaiseException,InsufficientPrivilege
+    c=sample[0]
+    queries={
+        "role":"UPDATE m42240.session SET role='TENANT_ADMIN' WHERE id=%s",
+        "bearer":"UPDATE m42240.session SET bearer_digest=repeat('f',64) WHERE id=%s",
+        "actor":"UPDATE m42240.session SET actor=gen_random_uuid() WHERE id=%s",
+        "expiry":"UPDATE m42240.session SET expiry=expiry+1 WHERE id=%s",
+        "restore":"UPDATE m42240.session SET revoked=false WHERE id=%s",
+        "delete":"DELETE FROM m42240.session WHERE id=%s",
+    }
+    with connect() as conn:
+        if mutation=="restore":
+            conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(c.session,))
+        with pytest.raises((RaiseException,InsufficientPrivilege),match="M42410_SESSION_IMMUTABLE|M42250_AUDIT_APPEND_ONLY"):
+            with conn.transaction():
+                conn.execute(queries[mutation],(c.session,))
+    if mutation=="restore":
+        with pytest.raises(ApprovalDenied,match="M42240_CONTEXT"):
+            submit(sample)
+        unchanged(c)
+    else:
+        assert submit(sample)=="APPROVED_SYNTHETIC_ONLY"
+
+
+def test_m42590_actual_non_master_session_denied(sample):
+    c=replace(sample[0],session=uuid4())
+    with connect() as conn:
+        conn.execute("INSERT INTO m42240.session VALUES(%s,%s,%s,'TENANT_ADMIN',%s,false)",
+                     (c.session,c.master,sha256(sample[3].encode()).hexdigest(),db_now(conn)+180))
+    with pytest.raises(ApprovalDenied,match="M42240_CONTEXT"):
+        submit(sample,c)
+    unchanged(c)
