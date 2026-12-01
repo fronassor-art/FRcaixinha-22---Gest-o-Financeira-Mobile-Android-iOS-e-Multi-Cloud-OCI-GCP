@@ -217,7 +217,15 @@ def verify_issuance(intent, row, *, now, bearer, password, signature, verify_pas
     if (type(now) is not int or now<0 or type(row[5]) is not int or type(row[10]) is not int
             or not now<intent.expires<=now+120 or now>=min(row[5],row[10])):
         raise ApprovalDenied("M42600_EXPIRY")
-    if (type(password) is not str or not 1<=len(password)<=256
+    return verify_master_factors(payload,row,bearer=bearer,password=password,signature=signature,
+                                 verify_password=verify_password)
+
+
+def verify_master_factors(payload,row,*,bearer,password,signature,verify_password):
+    # Called only with a validated canonical payload and locked row.
+    if (type(payload) is not bytes or type(row) is not tuple or len(row)!=16
+            or type(bearer) is not str or not HEX.fullmatch(bearer)
+            or type(password) is not str or not 1<=len(password)<=256
             or type(signature) is not bytes or len(signature)!=64
             or type(row[9]) is not str or not HEX.fullmatch(row[9])
             or not hmac.compare_digest(row[9],sha256(bearer.encode("ascii")).hexdigest())
@@ -233,3 +241,42 @@ def verify_issuance(intent, row, *, now, bearer, password, signature, verify_pas
     except (VerificationError,InvalidHashError,InvalidSignature,ValueError,TypeError):
         raise ApprovalDenied("M42600_CREDENTIALS") from None
     return sha256(payload).hexdigest()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ContextIntent:
+    request: UUID
+    session: UUID
+    master: UUID
+    reviewer: UUID
+    candidate: UUID
+    nonce: UUID
+    expires: int
+
+
+def context_message(intent,bearer):
+    if (type(intent) is not ContextIntent or type(bearer) is not str or not HEX.fullmatch(bearer)
+            or any(type(v) is not UUID or not v.int for v in
+                   (intent.request,intent.session,intent.master,intent.reviewer,intent.candidate,intent.nonce))
+            or len({intent.master,intent.reviewer,intent.candidate})!=3
+            or type(intent.expires) is not int or not 0<intent.expires<2**63-1):
+        raise ApprovalDenied("M42610_CONTEXT_INTENT")
+    return json.dumps({
+        "version":"FR_FINANCE_M42610_CONTEXT_V1","operation":"READ_MASTER_APPROVAL_CONTEXT",
+        "request":str(intent.request),"session":str(intent.session),"master":str(intent.master),
+        "reviewer":str(intent.reviewer),"candidate":str(intent.candidate),"nonce":str(intent.nonce),
+        "expires":intent.expires,"bearer_digest":sha256(bearer.encode("ascii")).hexdigest()
+    },sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+
+
+def verify_context(intent,row,*,now,bearer,password,signature,verify_password):
+    payload=context_message(intent,bearer)
+    if (type(row) is not tuple or len(row)!=16 or row[1]!=intent.candidate
+            or not valid_epochs(row[14]) or not valid_authenticator_context(row[15])
+            or not row[15][0] or not row[15][2]):
+        raise ApprovalDenied("M42610_CONTEXT")
+    if (type(now) is not int or now<0 or type(row[5]) is not int or type(row[10]) is not int
+            or not now<intent.expires<=now+120 or now>=min(row[5],row[10])):
+        raise ApprovalDenied("M42610_EXPIRY")
+    return verify_master_factors(payload,row,bearer=bearer,password=password,
+                                 signature=signature,verify_password=verify_password)

@@ -208,3 +208,115 @@ def create_ci_app(*,issue,redeem,session_action):
         return await execute(request,"LOGOUT")
 
     return api
+
+
+# Separate application factory for the Master approval experiment. Not mounted
+# into the operational app or the previous synthetic session app.
+MASTER_PREFIX="/ci/m42610"
+
+
+def gate_master():
+    gate()
+    if any(os.environ.get(k)!="1" for k in ("CI_M42240_DISPOSABLE","CI_M42250_DISPOSABLE")):
+        raise RuntimeError("M42610_DISPOSABLE_ONLY")
+
+
+def master_wire(c):
+    return {k:str(v) if isinstance(v,UUID) else list(v) if type(v) is tuple else v
+            for k,v in asdict(c).items()}
+
+
+def master_from_wire(data,cls,bearer):
+    from app.m42539_master_approval_core import (
+        ContextIntent, IssueIntent, Command, context_message, issuance_message, message,
+    )
+    if cls not in (ContextIntent,IssueIntent,Command) or type(data) is not dict or set(data)!=set(cls.__dataclass_fields__):
+        raise ValueError("invalid")
+    values=dict(data)
+    for f in ("request","session","master","reviewer","candidate","nonce","tenant","document","challenge"):
+        if f in values:
+            values[f]=uuid_value(values[f])
+    for f in ("epochs","authenticator_context"):
+        if f in values:
+            if type(values[f]) is not list:
+                raise ValueError("invalid")
+            values[f]=tuple(values[f])
+    c=cls(**values)
+    if cls is ContextIntent:
+        context_message(c,bearer)
+    elif cls is IssueIntent:
+        issuance_message(c,bearer)
+    else:
+        message(c,"MASTER_POSSESSION")
+    return c
+
+
+def create_master_ci_app(*,context,issue,redeem):
+    from app.m42539_master_approval_core import ApprovalDenied,ContextIntent,IssueIntent,Command
+    gate_master()
+    api=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,redirect_slashes=False)
+
+    @api.middleware("http")
+    async def envelope(request,call_next):
+        try:
+            gate_master()
+        except RuntimeError:
+            return response({"error":"unavailable"},503)
+        out=await call_next(request)
+        for k,v in (("Cache-Control","no-store"),("Pragma","no-cache"),
+                    ("X-Content-Type-Options","nosniff"),("Referrer-Policy","no-referrer")):
+            out.headers[k]=v
+        return out
+
+    async def execute(request,operation):
+        try:
+            gate_master()
+            bearer=bearer_header(request,True)
+            fields=("intent","password","signature") if operation!="redeem" else (
+                "command","password","possession","review")
+            data=await payload(request,fields)
+            try:
+                password=data["password"]
+                if type(password) is not str or not 1<=len(password)<=256:
+                    raise ValueError("invalid")
+                password.encode("utf-8")
+                if operation=="redeem":
+                    c=master_from_wire(data["command"],Command,bearer)
+                    possession=exact_hex(data["possession"],128)
+                    review=exact_hex(data["review"],128)
+                else:
+                    c=master_from_wire(data["intent"],ContextIntent if operation=="context" else IssueIntent,bearer)
+                    signature=exact_hex(data["signature"],128)
+            except (ValueError,TypeError,UnicodeError):
+                raise BadRequest() from None
+            if operation=="context":
+                intent=await run_in_threadpool(context,c,bearer=bearer,password=password,signature=signature)
+                return response({"intent":master_wire(intent),"mode":"SYNTHETIC_ONLY"},201)
+            if operation=="issue":
+                command=await run_in_threadpool(issue,c,bearer=bearer,password=password,signature=signature)
+                return response({"command":master_wire(command),"mode":"SYNTHETIC_ONLY"},201)
+            result=await run_in_threadpool(redeem,c,bearer=bearer,password=password,
+                                           possession=possession,review=review)
+            if result!="APPROVED_SYNTHETIC_ONLY":
+                raise RuntimeError("unexpected")
+            return response({"status":result,"mode":"SYNTHETIC_ONLY"})
+        except (ApprovalDenied,RecoveryDenied):
+            return response({"error":"denied"},401)
+        except BadRequest:
+            return response({"error":"invalid_request"},400)
+        except Exception:
+            return response({"error":"unavailable"},503)
+
+    @api.post(MASTER_PREFIX+"/context")
+    async def context_route(request:Request):
+        return await execute(request,"context")
+
+    @api.post(MASTER_PREFIX+"/issue")
+    async def issue_route(request:Request):
+        return await execute(request,"issue")
+
+    @api.post(MASTER_PREFIX+"/redeem")
+    async def redeem_route(request:Request):
+        return await execute(request,"redeem")
+
+    return api

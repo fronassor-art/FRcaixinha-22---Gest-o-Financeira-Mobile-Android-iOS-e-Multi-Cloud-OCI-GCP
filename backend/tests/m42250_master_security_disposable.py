@@ -7,7 +7,7 @@ from dataclasses import replace
 from uuid import uuid4
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app.m42539_master_approval_core import (next_attempt_budget, IssueIntent, Command,
-    issuance_message, verify_issuance)
+    issuance_message, verify_issuance, ContextIntent, context_message, verify_context)
 import hmac
 import os
 import re
@@ -23,6 +23,10 @@ from m42240_master_approval_disposable import (
 )
 from m42230_invitation_transaction_disposable import db_now
 from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities
+from app.m42390_http_session_candidate import (
+    create_master_ci_app, master_wire, master_from_wire, MASTER_PREFIX,
+)
+from fastapi.testclient import TestClient
 
 LIMIT = 3
 WINDOW = 60
@@ -37,6 +41,21 @@ CREATE TABLE m42240.attempt_budget(
  last_seen bigint NOT NULL
 );
 REVOKE ALL ON m42240.attempt_budget FROM PUBLIC;
+CREATE TABLE m42240.approval_context_claim(
+ master uuid NOT NULL REFERENCES m42240.identity,
+ client_nonce uuid NOT NULL,
+ server_nonce uuid UNIQUE NOT NULL,
+ request_id uuid NOT NULL REFERENCES m42240.request,
+ context_digest text NOT NULL CHECK(context_digest ~ '^[0-9a-f]{64}$'),
+ intent_digest text NOT NULL CHECK(intent_digest ~ '^[0-9a-f]{64}$'),
+ issued_at bigint NOT NULL, expires bigint NOT NULL CHECK(expires>issued_at),
+ PRIMARY KEY(master,client_nonce)
+);
+REVOKE ALL ON m42240.approval_context_claim FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42610_context_rows BEFORE UPDATE OR DELETE ON m42240.approval_context_claim
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42610_context_truncate BEFORE TRUNCATE ON m42240.approval_context_claim
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
 CREATE TRIGGER m42250_audit_rows BEFORE UPDATE OR DELETE ON m42240.audit
 FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
 CREATE TRIGGER m42250_audit_truncate BEFORE TRUNCATE ON m42240.audit
@@ -261,7 +280,7 @@ def test_existing_real_ci_login_cannot_read_or_modify_master_records(login,passw
             "fr_m40700_disposable_ci",login,login)
         conn.execute("SET ROLE "+role)
         assert conn.execute("SELECT rolsuper,rolbypassrls,rolcreaterole FROM pg_roles WHERE rolname=current_user").fetchone()==(False,False,False)
-        for table in ("identity","session","tenant","document","request","audit","attempt_budget","approval_issuance"):
+        for table in ("identity","session","tenant","document","request","audit","attempt_budget","approval_issuance","approval_context_claim"):
             for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE"):
                 assert conn.execute("SELECT has_table_privilege(current_user,%s,%s)",
                                     ("m42240."+table,privilege)).fetchone()==(False,)
@@ -361,7 +380,7 @@ def test_m42580_stale_proof_after_reactivation_consumes_budget(sample):
     unchanged(c)
 
 
-def issue_approval(intent, *, bearer, password, signature):
+def issue_approval(intent, *, bearer, password, signature, require_context=False):
     """Server-derived challenge, same persistent Master attempt budget.
     Only the CI fixture; one issuance per request, no expiry renewal.
     """
@@ -374,6 +393,14 @@ def issue_approval(intent, *, bearer, password, signature):
             intent_digest=verify_issuance(intent,row,now=now,bearer=bearer,password=password,
                                           signature=signature,verify_password=HASHER.verify)
             check_key_ownership(conn,((row[12],intent.master),(row[13],intent.reviewer)),(),ApprovalDenied)
+            claim=conn.execute("""SELECT master,request_id,intent_digest,issued_at,expires
+                FROM m42240.approval_context_claim WHERE server_nonce=%s FOR UPDATE""",(intent.nonce,)).fetchone()
+            if claim is None:
+                if require_context:
+                    raise ApprovalDenied("M42610_CONTEXT_REQUIRED")
+            elif (claim[:3]!=(intent.master,intent.request,intent_digest)
+                  or not claim[3]<=now<claim[4] or claim[4]!=intent.expires):
+                raise ApprovalDenied("M42610_CONTEXT_CLAIM")
             if conn.execute("SELECT 1 FROM m42240.approval_issuance WHERE request_id=%s",
                             (intent.request,)).fetchone():
                 raise ApprovalDenied("M42600_ALREADY_ISSUED")
@@ -547,3 +574,243 @@ def test_m42600_issuance_append_only(issuance_sample,mutation):
             with conn.transaction(): conn.execute(sql)
     assert issuance_row(c)==before
     assert redeem_approval(c,**proofs(sample,c))=="APPROVED_SYNTHETIC_ONLY"
+
+
+def obtain_approval_context(intent,*,bearer,password,signature):
+    """Authenticated, budgeted context read and append-only nonce claim in CI."""
+    context_message(intent,bearer)
+    reserve_identity_attempt(intent,bearer)
+    with connect() as conn:
+        with conn.transaction():
+            row=locked_approval_row(conn,intent)
+            now=db_now(conn)
+            digest=verify_context(intent,row,now=now,bearer=bearer,password=password,
+                                  signature=signature,verify_password=HASHER.verify)
+            check_key_ownership(conn,((row[12],intent.master),(row[13],intent.reviewer)),(),ApprovalDenied)
+            issued=db_now(conn)
+            expires=min(issued+90,row[5],row[10],intent.expires)
+            if not now<=issued<expires:
+                raise ApprovalDenied("M42610_EXPIRY")
+            result=IssueIntent(intent.request,intent.session,intent.master,intent.reviewer,
+                               intent.candidate,uuid4(),expires,row[14],row[15])
+            intent_digest=sha256(issuance_message(result,bearer)).hexdigest()
+            if conn.execute("""INSERT INTO m42240.approval_context_claim
+                (master,client_nonce,server_nonce,request_id,context_digest,intent_digest,issued_at,expires)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING server_nonce""",
+                (intent.master,intent.nonce,result.nonce,intent.request,digest,intent_digest,issued,expires)
+            ).fetchone()!=(result.nonce,):
+                raise ApprovalDenied("M42610_CONTEXT_REPLAY")
+            if not issued<=db_now(conn)<expires:
+                raise ApprovalDenied("M42610_EXPIRY")
+    return result
+
+
+def issue_from_context(intent,**proof):
+    return issue_approval(intent,require_context=True,**proof)
+
+
+@pytest.fixture
+def master_http():
+    with TestClient(create_master_ci_app(context=obtain_approval_context,issue=issue_from_context,
+                                        redeem=redeem_approval),base_url="https://testserver") as client:
+        yield client
+
+
+def context_body(data,alter=None):
+    sample,intent=data
+    c=ContextIntent(intent.request,intent.session,intent.master,intent.reviewer,
+                    intent.candidate,intent.nonce,intent.expires)
+    c=c if alter is None else alter
+    return {"intent":master_wire(c),"password":sample[4],
+            "signature":sample[1].sign(context_message(c,sample[3])).hex()}
+
+
+def master_header(data):
+    return {"Authorization":"Bearer "+data[0][3]}
+
+
+def context_claim_count(c):
+    with connect() as conn:
+        return conn.execute("SELECT count(*) FROM m42240.approval_context_claim WHERE request_id=%s",
+                            (c.request,)).fetchone()[0]
+
+
+def http_context(client,data):
+    result=client.post(MASTER_PREFIX+"/context",json=context_body(data),headers=master_header(data))
+    assert result.status_code==201 and result.headers["cache-control"]=="no-store"
+    assert set(result.json())=={"intent","mode"} and result.json()["mode"]=="SYNTHETIC_ONLY"
+    return master_from_wire(result.json()["intent"],IssueIntent,data[0][3])
+
+
+def http_issue_body(data,intent):
+    p=issue_args(data,intent)
+    return {"intent":master_wire(intent),"password":p["password"],"signature":p["signature"].hex()}
+
+
+def http_issue(client,data,intent):
+    result=client.post(MASTER_PREFIX+"/issue",json=http_issue_body(data,intent),headers=master_header(data))
+    assert result.status_code==201 and result.headers["cache-control"]=="no-store"
+    assert set(result.json())=={"command","mode"}
+    return master_from_wire(result.json()["command"],Command,data[0][3])
+
+
+def http_redeem_body(data,c):
+    p=proofs(data[0],c)
+    return {"command":master_wire(c),"password":p["password"],
+            "possession":p["possession"].hex(),"review":p["review"].hex()}
+
+
+def http_denied(result,status=401):
+    assert result.status_code==status and result.headers["cache-control"]=="no-store"
+    assert result.json()=={"error":{400:"invalid_request",401:"denied",503:"unavailable"}[status]}
+
+
+def test_m42610_http_full_flow(master_http,issuance_sample):
+    data=issuance_sample
+    c0=data[0][0]
+    intent=http_context(master_http,data)
+    assert intent.nonce!=data[1].nonce and context_claim_count(c0)==1
+    assert intent.epochs==c0.epochs and count(c0)==1
+    c=http_issue(master_http,data,intent)
+    assert count(c)==2 and issuance_row(c)[0]==c.challenge
+    unchanged(c)
+    body=http_redeem_body(data,c)
+    result=master_http.post(MASTER_PREFIX+"/redeem",json=body,headers=master_header(data))
+    assert result.status_code==200 and result.json()=={"status":"APPROVED_SYNTHETIC_ONLY","mode":"SYNTHETIC_ONLY"}
+    assert count(c)==3 and check_receipt(c,*state(c))
+    http_denied(master_http.post(MASTER_PREFIX+"/redeem",json=body,headers=master_header(data)))
+    assert check_receipt(c,*state(c))
+
+
+@pytest.mark.parametrize("factor",["bearer","password","signature","candidate","reviewer"])
+def test_m42610_http_context_denial(master_http,issuance_sample,factor):
+    data=issuance_sample
+    body=context_body(data); headers=master_header(data)
+    if factor=="bearer": headers={"Authorization":"Bearer "+"0"*64}
+    elif factor=="password": body["password"]="invalid"
+    elif factor=="signature": body["signature"]="0"*128
+    else: body["intent"][factor]=str(uuid4())
+    http_denied(master_http.post(MASTER_PREFIX+"/context",json=body,headers=headers))
+    c=data[0][0]
+    assert context_claim_count(c)==0 and issuance_row(c) is None
+    assert count(c)==(0 if factor=="bearer" else 1)
+    unchanged(c)
+
+
+@pytest.mark.parametrize("mode",["extra","missing","bool","uuid","duplicate","oversize","query","cookie","origin","encoding","auth_missing"])
+def test_m42610_http_reject_malformed(master_http,issuance_sample,mode):
+    import json
+    data=issuance_sample
+    body=context_body(data); headers=master_header(data)
+    headers["Content-Type"]="application/json"
+    path=MASTER_PREFIX+"/context"
+    if mode=="extra": body["role"]="MASTER"
+    elif mode=="missing": body.pop("signature")
+    elif mode=="bool": body["intent"]["expires"]=True
+    elif mode=="uuid": body["intent"]["master"]="not-uuid"
+    elif mode=="query": path+="?debug=1"
+    elif mode=="cookie": headers["Cookie"]="session=synthetic"
+    elif mode=="origin": headers["Origin"]="https://example.invalid"
+    elif mode=="encoding": headers["Content-Encoding"]="gzip"
+    elif mode=="auth_missing": headers.pop("Authorization")
+    raw=json.dumps(body)
+    if mode=="duplicate": raw=raw[:-1]+',"password":"duplicate"}'
+    elif mode=="oversize": raw+=" "*5000
+    result=master_http.post(path,content=raw,headers=headers)
+    http_denied(result,401 if mode=="auth_missing" else 400)
+    c=data[0][0]
+    assert count(c)==0 and context_claim_count(c)==0
+    unchanged(c)
+
+
+def test_m42610_context_replay_and_unsigned_renewal(master_http,issuance_sample):
+    data=issuance_sample
+    intent=http_context(master_http,data)
+    http_denied(master_http.post(MASTER_PREFIX+"/context",json=context_body(data),headers=master_header(data)))
+    forged=replace(intent,nonce=uuid4())
+    http_denied(master_http.post(MASTER_PREFIX+"/issue",json=http_issue_body(data,forged),headers=master_header(data)))
+    c=data[0][0]
+    assert context_claim_count(c)==1 and issuance_row(c) is None and count(c)==3
+    unchanged(c)
+
+
+@pytest.mark.parametrize("mode",["no_context","changed_context","revoked_session","reviewer_epoch"])
+def test_m42610_issue_requires_valid_claim(master_http,issuance_sample,mode):
+    data=issuance_sample
+    intent=data[1] if mode=="no_context" else http_context(master_http,data)
+    if mode=="changed_context": intent=replace(intent,expires=intent.expires-1)
+    elif mode=="revoked_session":
+        with connect() as conn: conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(intent.session,))
+    elif mode=="reviewer_epoch":
+        with connect() as conn:
+            conn.execute("UPDATE m42240.authenticator_state SET generation=1 WHERE actor=%s",(intent.reviewer,))
+    http_denied(master_http.post(MASTER_PREFIX+"/issue",json=http_issue_body(data,intent),headers=master_header(data)))
+    assert issuance_row(data[0][0]) is None
+    unchanged(data[0][0])
+
+
+@pytest.mark.parametrize("factor",["review","possession","password","command"])
+def test_m42610_redeem_requires_both_signatures(master_http,issuance_sample,factor):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    body=http_redeem_body(data,c)
+    if factor=="password": body["password"]="invalid"
+    elif factor=="command": body["command"]["document_hash"]="f"*64
+    else: body[factor]="0"*128
+    http_denied(master_http.post(MASTER_PREFIX+"/redeem",json=body,headers=master_header(data)))
+    assert count(c)==3
+    unchanged(c)
+
+
+def test_m42610_concurrent_http_redeem(master_http,issuance_sample):
+    from threading import Barrier
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    body=http_redeem_body(data,c)
+    barrier=Barrier(3,timeout=10)
+    def attempt(_):
+        barrier.wait()
+        return master_http.post(MASTER_PREFIX+"/redeem",json=body,headers=master_header(data)).status_code
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert sorted(pool.map(attempt,range(3)))==[200,401,401]
+    assert count(c)==3 and check_receipt(c,*state(c))
+
+
+@pytest.mark.parametrize("op",["UPDATE","DELETE","TRUNCATE"])
+def test_m42610_context_append_only(master_http,issuance_sample,op):
+    data=issuance_sample
+    http_context(master_http,data)
+    sql={"UPDATE":"UPDATE m42240.approval_context_claim SET intent_digest=repeat('f',64)",
+         "DELETE":"DELETE FROM m42240.approval_context_claim",
+         "TRUNCATE":"TRUNCATE m42240.approval_context_claim"}[op]
+    with connect() as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege,match="M42250_AUDIT_APPEND_ONLY"):
+            with conn.transaction(): conn.execute(sql)
+    assert context_claim_count(data[0][0])==1
+
+
+@pytest.mark.parametrize("path",["/openapi.json","/docs","/redoc","/ci/m42610/activate","/ci/m42610/financial","/ci/m42610/context/"])
+def test_m42610_no_operational_routes(master_http,path):
+    result=master_http.post(path,json={})
+    assert result.status_code==404 and result.headers["cache-control"]=="no-store"
+
+
+@pytest.mark.parametrize("flag",["PIX_REAL","PAGAMENTOS_REAIS","ATIVACAO_REAL","CI_M42250_DISPOSABLE"])
+def test_m42610_gate_closed(master_http,monkeypatch,flag):
+    monkeypatch.setenv(flag,"ON" if flag.endswith("_REAL") else "0")
+    http_denied(master_http.post(MASTER_PREFIX+"/context",json={}),503)
+    with pytest.raises(RuntimeError):
+        create_master_ci_app(context=obtain_approval_context,issue=issue_from_context,redeem=redeem_approval)
+
+
+def test_m42610_context_expiry_rolls_back(issuance_sample,monkeypatch):
+    data=issuance_sample
+    body=context_body(data)
+    c=master_from_wire(body["intent"],ContextIntent,data[0][3])
+    times=iter((c.expires-90,c.expires-89,c.expires-88,c.expires))
+    monkeypatch.setitem(globals(),"db_now",lambda _:next(times))
+    with pytest.raises(ApprovalDenied,match="M42610_EXPIRY"):
+        obtain_approval_context(c,bearer=data[0][3],password=body["password"],
+                                signature=bytes.fromhex(body["signature"]))
+    assert count(c)==1 and context_claim_count(c)==0
+    unchanged(c)
