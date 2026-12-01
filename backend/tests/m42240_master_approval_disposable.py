@@ -257,8 +257,10 @@ def approval_authenticators(conn,c):
     return (*by_actor[c.master],*by_actor[c.reviewer])
 
 
-def locked_approval_row(conn,c):
+def locked_approval_row(conn,c,*,expected_state="MASTER_REVIEW"):
     attest(conn)
+    if expected_state not in ("MASTER_REVIEW","APPROVED","REVOKED"):
+        raise ApprovalDenied("M42620_STATE")
     lock_identities(conn,c.master,c.reviewer,c.candidate)
     row=conn.execute("""
       SELECT r.tenant,r.candidate,r.document,r.challenge,r.revision,r.expires,
@@ -273,9 +275,9 @@ def locked_approval_row(conn,c):
          AND NOT u.master
       JOIN m42240.tenant t ON t.id=r.tenant AND t.active
       JOIN m42240.document d ON d.id=r.document AND d.published
-      WHERE r.id=%s AND r.state='MASTER_REVIEW'
+      WHERE r.id=%s AND r.state=%s
       FOR UPDATE OF r,s,m,v,u,t,d
-    """,(c.session,c.master,c.reviewer,c.request)).fetchone()
+    """,(c.session,c.master,c.reviewer,c.request,expected_state)).fetchone()
     if row is None:
         raise ApprovalDenied("M42240_CONTEXT")
     if row[1]!=c.candidate:
@@ -295,25 +297,27 @@ def require_issued_challenge(conn,c,now,*,required):
         raise ApprovalDenied("M42600_ISSUANCE")
 
 
-def approve_candidate(conn, c, *, bearer, password, possession, review, require_issued=False):
+def approve_candidate(conn, c, *, bearer, password, possession, review, require_issued=False, decision="APPROVED"):
     """Trusted synthetic executor: atomic transition + audit, never activation."""
     attest(conn)
+    if decision not in ("APPROVED","REVOKED") or (decision=="REVOKED" and not require_issued):
+        raise ApprovalDenied("M42620_DECISION")
     validate_proof_shape(c,bearer,password,possession,review)
     with conn.transaction():
         row=locked_approval_row(conn,c)
         verified_at=db_now(conn)
         digest,event_hash=verify_locked_approval(
             c,row,now=verified_at,bearer=bearer,password=password,
-            possession=possession,review=review,verify_password=HASHER.verify)
+            possession=possession,review=review,verify_password=HASHER.verify,decision=decision)
         require_issued_challenge(conn,c,verified_at,required=require_issued)
         check_key_ownership(conn, ((row[12],c.master),(row[13],c.reviewer)), (), ApprovalDenied)
         before_cas=db_now(conn)
         require_current_deadline(c,row[10],before_cas,not_before=verified_at)
         if conn.execute("""
-            UPDATE m42240.request SET state='APPROVED',revision=revision+1,previous_hash=%s
+            UPDATE m42240.request SET state=%s,revision=revision+1,previous_hash=%s
             WHERE id=%s AND revision=%s AND state='MASTER_REVIEW'
             RETURNING revision
-        """,(event_hash,c.request,c.revision)).fetchone()!=(c.revision+1,):
+        """,(decision,event_hash,c.request,c.revision)).fetchone()!=(c.revision+1,):
             raise ApprovalDenied("M42240_REVISION")
         conn.execute("""
             INSERT INTO m42240.audit(request_id,revision,challenge,actor,reviewer,
@@ -322,7 +326,7 @@ def approve_candidate(conn, c, *, bearer, password, possession, review, require_
         """,(c.request,c.revision+1,c.challenge,c.master,c.reviewer,
              digest,c.previous_hash,event_hash))
         require_current_deadline(c,row[10],db_now(conn),not_before=before_cas)
-    return "APPROVED_SYNTHETIC_ONLY"
+    return decision+"_SYNTHETIC_ONLY"
 
 
 @pytest.fixture(scope="module",autouse=True)

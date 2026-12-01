@@ -7,7 +7,8 @@ from dataclasses import replace
 from uuid import uuid4
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app.m42539_master_approval_core import (next_attempt_budget, IssueIntent, Command,
-    issuance_message, verify_issuance, ContextIntent, context_message, verify_context)
+    issuance_message, verify_issuance, ContextIntent, context_message, verify_context,
+    decision_message, decision_evidence, receipt_message, verify_receipt)
 import hmac
 import os
 import re
@@ -41,6 +42,22 @@ CREATE TABLE m42240.attempt_budget(
  last_seen bigint NOT NULL
 );
 REVOKE ALL ON m42240.attempt_budget FROM PUBLIC;
+CREATE TABLE m42240.receipt_budget(
+ actor uuid PRIMARY KEY REFERENCES m42240.identity,
+ window_start bigint NOT NULL, attempts integer NOT NULL CHECK(attempts>0),
+ last_seen bigint NOT NULL
+);
+CREATE TABLE m42240.receipt_claim(
+ master uuid NOT NULL REFERENCES m42240.identity,
+ nonce uuid NOT NULL, request_id uuid NOT NULL REFERENCES m42240.request,
+ proof_digest text NOT NULL CHECK(proof_digest ~ '^[0-9a-f]{64}$'),
+ PRIMARY KEY(master,nonce)
+);
+REVOKE ALL ON m42240.receipt_budget,m42240.receipt_claim FROM PUBLIC,m40680_auth,m40650_app,m40680_auth_login,m40650_ci_login;
+CREATE TRIGGER m42620_receipt_rows BEFORE UPDATE OR DELETE ON m42240.receipt_claim
+ FOR EACH ROW EXECUTE FUNCTION m42240.reject_audit_mutation();
+CREATE TRIGGER m42620_receipt_truncate BEFORE TRUNCATE ON m42240.receipt_claim
+ FOR EACH STATEMENT EXECUTE FUNCTION m42240.reject_audit_mutation();
 CREATE TABLE m42240.approval_context_claim(
  master uuid NOT NULL REFERENCES m42240.identity,
  client_nonce uuid NOT NULL,
@@ -90,7 +107,10 @@ def reserve_attempt(c, bearer):
     reserve_identity_attempt(c,bearer)
 
 
-def reserve_identity_attempt(c,bearer):
+def reserve_identity_attempt(c,bearer,*,receipt=False):
+    # Fixed internal table choice, never supplied via HTTP. Receipt has no
+    # password verification and cannot consume or extend mutation allowance.
+    table="receipt_budget" if receipt else "attempt_budget"
     if type(bearer) is not str or not re.fullmatch(r"[0-9a-f]{64}",bearer):
         raise ApprovalDenied("M42250_SESSION")
     with connect() as conn:
@@ -108,19 +128,19 @@ def reserve_identity_attempt(c,bearer):
                     row[0],sha256(bearer.encode("ascii")).hexdigest())):
                 raise ApprovalDenied("M42250_SESSION")
             # All sessions for the same actor serialize on the identity row.
-            used=conn.execute("""
+            used=conn.execute(f"""
                 SELECT window_start,attempts,last_seen
-                FROM m42240.attempt_budget WHERE actor=%s FOR UPDATE
+                FROM m42240.{table} WHERE actor=%s FOR UPDATE
             """,(c.master,)).fetchone()
             next_row=next_attempt_budget(used,now=now,limit=LIMIT,window=WINDOW)
             if used is None:
-                saved=conn.execute("""
-                    INSERT INTO m42240.attempt_budget VALUES(%s,%s,%s,%s)
+                saved=conn.execute(f"""
+                    INSERT INTO m42240.{table} VALUES(%s,%s,%s,%s)
                     RETURNING window_start,attempts,last_seen
                 """,(c.master,*next_row)).fetchone()
             else:
-                saved=conn.execute("""
-                    UPDATE m42240.attempt_budget
+                saved=conn.execute(f"""
+                    UPDATE m42240.{table}
                     SET window_start=%s,attempts=%s,last_seen=%s
                     WHERE actor=%s AND window_start=%s AND attempts=%s AND last_seen=%s
                     RETURNING window_start,attempts,last_seen
@@ -280,7 +300,7 @@ def test_existing_real_ci_login_cannot_read_or_modify_master_records(login,passw
             "fr_m40700_disposable_ci",login,login)
         conn.execute("SET ROLE "+role)
         assert conn.execute("SELECT rolsuper,rolbypassrls,rolcreaterole FROM pg_roles WHERE rolname=current_user").fetchone()==(False,False,False)
-        for table in ("identity","session","tenant","document","request","audit","attempt_budget","approval_issuance","approval_context_claim"):
+        for table in ("identity","session","tenant","document","request","audit","attempt_budget","approval_issuance","approval_context_claim","receipt_budget","receipt_claim"):
             for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE"):
                 assert conn.execute("SELECT has_table_privilege(current_user,%s,%s)",
                                     ("m42240."+table,privilege)).fetchone()==(False,)
@@ -612,7 +632,8 @@ def issue_from_context(intent,**proof):
 @pytest.fixture
 def master_http():
     with TestClient(create_master_ci_app(context=obtain_approval_context,issue=issue_from_context,
-                                        redeem=redeem_approval),base_url="https://testserver") as client:
+                                        redeem=redeem_approval,receipt=recover_receipt,
+                                        revoke=revoke_pending),base_url="https://testserver") as client:
         yield client
 
 
@@ -814,3 +835,181 @@ def test_m42610_context_expiry_rolls_back(issuance_sample,monkeypatch):
                                 signature=bytes.fromhex(body["signature"]))
     assert count(c)==1 and context_claim_count(c)==0
     unchanged(c)
+
+
+def revoke_pending(c,*,bearer,password,possession,review):
+    reserve_attempt(c,bearer)
+    with connect() as conn:
+        return approve_candidate(conn,c,bearer=bearer,password=password,possession=possession,
+                                 review=review,require_issued=True,decision="REVOKED")
+
+
+def recover_receipt(c,*,nonce,expires,bearer,signature):
+    payload=receipt_message(c,nonce,expires,bearer)
+    reserve_identity_attempt(c,bearer,receipt=True)
+    with connect() as conn:
+        with conn.transaction():
+            # Same lock order as mutation. Only terminal decision evidence;
+            # no state change, no re-execution, no historical access grant.
+            lock_identities(conn,c.master,c.reviewer,c.candidate)
+            current=conn.execute("SELECT state FROM m42240.request WHERE id=%s FOR UPDATE",
+                                 (c.request,)).fetchone()
+            if current not in (("APPROVED",),("REVOKED",)):
+                raise ApprovalDenied("M42620_NOT_COMMITTED")
+            decision=current[0]
+            row=locked_approval_row(conn,c,expected_state=decision)
+            event=conn.execute("""SELECT revision,challenge,actor,reviewer,command_digest,previous_hash,event_hash
+               FROM m42240.audit WHERE request_id=%s AND revision=%s FOR UPDATE""",
+               (c.request,c.revision+1)).fetchone()
+            issuance=conn.execute("""SELECT challenge,master,command_digest,expires
+               FROM m42240.approval_issuance WHERE request_id=%s FOR UPDATE""",(c.request,)).fetchone()
+            now=db_now(conn)
+            evidence=verify_receipt(c,row,event,issuance,decision=decision,nonce=nonce,expires=expires,
+                                    now=now,bearer=bearer,signature=signature)
+            check_key_ownership(conn,((row[12],c.master),(row[13],c.reviewer)),(),ApprovalDenied)
+            if conn.execute("""INSERT INTO m42240.receipt_claim(master,nonce,request_id,proof_digest)
+                VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING nonce""",
+                (c.master,nonce,c.request,sha256(payload).hexdigest())).fetchone()!=(nonce,):
+                raise ApprovalDenied("M42620_RECEIPT_REPLAY")
+            if not now<=db_now(conn)<min(expires,row[10]):
+                raise ApprovalDenied("M42620_RECEIPT_EXPIRY")
+    return evidence
+
+
+def receipt_body(data,c,nonce=None,expires=None):
+    nonce=uuid4() if nonce is None else nonce
+    if expires is None:
+        with connect() as conn: expires=db_now(conn)+60
+    payload=receipt_message(c,nonce,expires,data[0][3])
+    return {"command":master_wire(c),"nonce":str(nonce),"expires":expires,
+            "signature":data[0][1].sign(payload).hex()}
+
+
+def revoke_body(data,c):
+    body=http_redeem_body(data,c)
+    body["possession"]=data[0][1].sign(decision_message(c,"MASTER_POSSESSION","REVOKED")).hex()
+    body["review"]=data[0][2].sign(decision_message(c,"INDEPENDENT_REVIEW","REVOKED")).hex()
+    return body
+
+
+@pytest.mark.parametrize("decision",["APPROVED","REVOKED"])
+def test_m42620_lost_response_recovered_without_mutation(master_http,issuance_sample,decision):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    path="/redeem" if decision=="APPROVED" else "/revoke"
+    body=http_redeem_body(data,c) if decision=="APPROVED" else revoke_body(data,c)
+    result=master_http.post(MASTER_PREFIX+path,json=body,headers=master_header(data))
+    assert result.status_code==200 and result.json()["status"]==decision+"_SYNTHETIC_ONLY"
+    before=state(c)
+    assert before[0][0]==decision and count(c)==3
+    digest,event_hash=decision_evidence(c,decision)
+    first=receipt_body(data,c)
+    result=master_http.post(MASTER_PREFIX+"/receipt",json=first,headers=master_header(data))
+    assert result.status_code==200 and result.headers["cache-control"]=="no-store"
+    assert result.json()=={"receipt":{"request":str(c.request),"challenge":str(c.challenge),
+        "decision":decision,"revision":c.revision+1,"command_digest":digest,"event_hash":event_hash},
+        "mode":"SYNTHETIC_ONLY"}
+    http_denied(master_http.post(MASTER_PREFIX+"/receipt",json=first,headers=master_header(data)))
+    second=master_http.post(MASTER_PREFIX+"/receipt",json=receipt_body(data,c),headers=master_header(data))
+    assert second.status_code==200 and second.json()==result.json()
+    http_denied(master_http.post(MASTER_PREFIX+path,json=body,headers=master_header(data)))
+    assert state(c)==before and count(c)==3
+
+
+@pytest.mark.parametrize("factor",["bearer","signature","document","session","nonce","expired","revoked","epoch","authenticator"])
+def test_m42620_receipt_fails_closed(master_http,issuance_sample,factor):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    assert master_http.post(MASTER_PREFIX+"/redeem",json=http_redeem_body(data,c),
+                            headers=master_header(data)).status_code==200
+    before=state(c)
+    body=receipt_body(data,c); headers=master_header(data)
+    if factor=="bearer": headers={"Authorization":"Bearer "+"0"*64}
+    elif factor=="signature": body["signature"]="0"*128
+    elif factor=="document": body["command"]["document_hash"]="f"*64
+    elif factor=="session": body["command"]["session"]=str(uuid4())
+    elif factor=="nonce": body["nonce"]=str(uuid4())
+    elif factor=="expired": body=receipt_body(data,c,expires=1)
+    elif factor=="revoked":
+        with connect() as conn:
+            conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(c.session,))
+    elif factor=="epoch":
+        with connect() as conn:
+            conn.execute("UPDATE m42240.tenant SET active=false WHERE id=%s",(c.tenant,))
+            conn.execute("UPDATE m42240.tenant SET active=true WHERE id=%s",(c.tenant,))
+    else:
+        with connect() as conn:
+            conn.execute("UPDATE m42240.authenticator_state SET generation=1 WHERE actor=%s",(c.master,))
+    http_denied(master_http.post(MASTER_PREFIX+"/receipt",json=body,headers=headers))
+    assert state(c)==before and count(c)==3
+
+
+def test_m42620_receipt_not_committed(master_http,issuance_sample):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    http_denied(master_http.post(MASTER_PREFIX+"/receipt",json=receipt_body(data,c),headers=master_header(data)))
+    unchanged(c)
+    assert count(c)==2
+
+
+@pytest.mark.parametrize("mode",["approve_as_revoke","revoke_as_approve","missing_review","wrong_password"])
+def test_m42620_revocation_domain_separation(master_http,issuance_sample,mode):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    body=revoke_body(data,c); path="/revoke"
+    if mode=="approve_as_revoke": body=http_redeem_body(data,c)
+    elif mode=="revoke_as_approve": path="/redeem"
+    elif mode=="missing_review": body["review"]="0"*128
+    else: body["password"]="invalid"
+    http_denied(master_http.post(MASTER_PREFIX+path,json=body,headers=master_header(data)))
+    unchanged(c)
+    assert count(c)==3
+
+
+def test_m42620_concurrent_approve_or_revoke(master_http,issuance_sample):
+    from threading import Barrier
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    barrier=Barrier(2,timeout=10)
+    def run(which):
+        body=http_redeem_body(data,c) if which=="/redeem" else revoke_body(data,c)
+        barrier.wait()
+        return master_http.post(MASTER_PREFIX+which,json=body,headers=master_header(data)).status_code
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(run,("/redeem","/revoke")))==[200,401]
+    row,events=state(c)
+    assert row[0] in ("APPROVED","REVOKED") and row[1]==1 and len(events)==1
+    assert row[2]==decision_evidence(c,row[0])[1] and count(c)==3
+
+
+def test_m42620_receipt_concurrent_nonce(master_http,issuance_sample):
+    from threading import Barrier
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    assert master_http.post(MASTER_PREFIX+"/redeem",json=http_redeem_body(data,c),
+                            headers=master_header(data)).status_code==200
+    before=state(c)
+    body=receipt_body(data,c)
+    barrier=Barrier(3,timeout=10)
+    def run(_):
+        barrier.wait()
+        return master_http.post(MASTER_PREFIX+"/receipt",json=body,headers=master_header(data)).status_code
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert sorted(pool.map(run,range(3)))==[200,401,401]
+    assert state(c)==before and count(c)==3
+    http_denied(master_http.post(MASTER_PREFIX+"/receipt",json=receipt_body(data,c),headers=master_header(data)))
+
+
+@pytest.mark.parametrize("mode",["UPDATE","DELETE","TRUNCATE"])
+def test_m42620_receipt_claim_append_only(master_http,issuance_sample,mode):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    assert master_http.post(MASTER_PREFIX+"/redeem",json=http_redeem_body(data,c),
+                            headers=master_header(data)).status_code==200
+    assert master_http.post(MASTER_PREFIX+"/receipt",json=receipt_body(data,c),headers=master_header(data)).status_code==200
+    sql={"UPDATE":"UPDATE m42240.receipt_claim SET proof_digest=repeat('f',64)",
+         "DELETE":"DELETE FROM m42240.receipt_claim","TRUNCATE":"TRUNCATE m42240.receipt_claim"}[mode]
+    with connect() as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege,match="M42250_AUDIT_APPEND_ONLY"):
+            with conn.transaction(): conn.execute(sql)
+    assert check_receipt(c,*state(c))

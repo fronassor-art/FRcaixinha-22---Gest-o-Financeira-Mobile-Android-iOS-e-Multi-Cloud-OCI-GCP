@@ -102,11 +102,28 @@ def validate_proof_shape(c, bearer, password, possession, review):
     return master_message, review_message
 
 
+def decision_message(c,purpose,decision):
+    payload=message(c,purpose)
+    if decision=="APPROVED":
+        return payload
+    if decision!="REVOKED" or "REVOKED" not in EDGES["MASTER_REVIEW"]:
+        raise ApprovalDenied("M42620_DECISION")
+    return b"FR_FINANCE_M42620_REVOKE_V1|" + payload
+
+
+def decision_evidence(c,decision):
+    digest=sha256(decision_message(c,"MASTER_POSSESSION",decision)).hexdigest()
+    domain="FR_FINANCE_M42240_AUDIT_V1" if decision=="APPROVED" else "FR_FINANCE_M42620_REVOKE_AUDIT_V1"
+    event_hash=sha256((domain+"|"+c.previous_hash+"|"+digest+"|"+str(c.revision+1)).encode("ascii")).hexdigest()
+    return digest,event_hash
+
+
 def verify_locked_approval(c, row, *, now, bearer, password, possession, review,
-                           verify_password):
+                           verify_password, decision="APPROVED"):
     """Check a snapshot locked by the caller; never obtain or persist one."""
-    master_message, review_message = validate_proof_shape(
-        c, bearer, password, possession, review)
+    validate_proof_shape(c,bearer,password,possession,review)
+    master_message=decision_message(c,"MASTER_POSSESSION",decision)
+    review_message=decision_message(c,"INDEPENDENT_REVIEW",decision)
     if (type(row) is not tuple or len(row) != 16
             or row[:9] != (c.tenant, c.candidate, c.document, c.challenge, c.revision,
                            c.expires, c.document_hash, c.recipient_digest, c.previous_hash)
@@ -136,10 +153,7 @@ def verify_locked_approval(c, row, *, now, bearer, password, possession, review,
         raise ApprovalDenied("M42240_CREDENTIALS") from None
     # Bind audit to the same canonical command. This is not a signed receipt
     # or external anchor; persistence and revision CAS remain in the executor.
-    digest = sha256(master_message).hexdigest()
-    event_hash = sha256(("FR_FINANCE_M42240_AUDIT_V1|" + c.previous_hash + "|" + digest
-                         + "|" + str(c.revision + 1)).encode("ascii")).hexdigest()
-    return digest, event_hash
+    return decision_evidence(c,decision)
 
 
 def require_current_deadline(c, session_expiry, now, *, not_before=0):
@@ -280,3 +294,46 @@ def verify_context(intent,row,*,now,bearer,password,signature,verify_password):
         raise ApprovalDenied("M42610_EXPIRY")
     return verify_master_factors(payload,row,bearer=bearer,password=password,
                                  signature=signature,verify_password=verify_password)
+
+
+def receipt_message(c,nonce,expires,bearer):
+    canonical=message(c,"MASTER_POSSESSION")
+    if (type(nonce) is not UUID or not nonce.int or type(expires) is not int
+            or not 0<expires<2**63-1 or type(bearer) is not str or not HEX.fullmatch(bearer)):
+        raise ApprovalDenied("M42620_RECEIPT_INTENT")
+    return json.dumps({
+        "version":"FR_FINANCE_M42620_RECEIPT_V1","operation":"READ_COMMITTED_DECISION",
+        "command_digest":sha256(canonical).hexdigest(),"nonce":str(nonce),"expires":expires,
+        "bearer_digest":sha256(bearer.encode("ascii")).hexdigest()
+    },sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+
+
+def verify_receipt(c,row,event,issuance,*,decision,nonce,expires,now,bearer,signature):
+    """Read-only decision evidence, not a server-signed or external receipt."""
+    payload=receipt_message(c,nonce,expires,bearer)
+    digest,event_hash=decision_evidence(c,decision)
+    original=sha256(message(c,"MASTER_POSSESSION")).hexdigest()
+    if (type(row) is not tuple or len(row)!=16
+            or row[:9]!=(c.tenant,c.candidate,c.document,c.challenge,c.revision+1,c.expires,
+                        c.document_hash,c.recipient_digest,event_hash)
+            or not valid_epochs(row[14]) or row[14]!=(*c.epochs[:6],c.epochs[6]+1)
+            or not valid_authenticator_context(row[15]) or row[15]!=c.authenticator_context
+            or not row[15][0] or not row[15][2]
+            or event!=(c.revision+1,c.challenge,c.master,c.reviewer,digest,c.previous_hash,event_hash)
+            or issuance!=(c.challenge,c.master,original,c.expires)):
+        raise ApprovalDenied("M42620_RECEIPT_CONTEXT")
+    if (type(now) is not int or now<0 or type(row[10]) is not int
+            or not now<expires<=now+120 or now>=row[10]
+            or type(row[9]) is not str or not HEX.fullmatch(row[9])
+            or not hmac.compare_digest(row[9],sha256(bearer.encode("ascii")).hexdigest())
+            or type(row[12]) is not bytes or len(row[12])!=32
+            or type(row[13]) is not bytes or len(row[13])!=32
+            or hmac.compare_digest(row[12],row[13])
+            or type(signature) is not bytes or len(signature)!=64):
+        raise ApprovalDenied("M42620_RECEIPT_PROOF")
+    try:
+        Ed25519PublicKey.from_public_bytes(row[12]).verify(signature,payload)
+    except (InvalidSignature,ValueError,TypeError):
+        raise ApprovalDenied("M42620_RECEIPT_PROOF") from None
+    return {"request":str(c.request),"challenge":str(c.challenge),"decision":decision,
+            "revision":c.revision+1,"command_digest":digest,"event_hash":event_hash}

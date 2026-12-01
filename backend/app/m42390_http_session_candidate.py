@@ -251,7 +251,7 @@ def master_from_wire(data,cls,bearer):
     return c
 
 
-def create_master_ci_app(*,context,issue,redeem):
+def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None):
     from app.m42539_master_approval_core import ApprovalDenied,ContextIntent,IssueIntent,Command
     gate_master()
     api=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,redirect_slashes=False)
@@ -272,15 +272,24 @@ def create_master_ci_app(*,context,issue,redeem):
         try:
             gate_master()
             bearer=bearer_header(request,True)
-            fields=("intent","password","signature") if operation!="redeem" else (
-                "command","password","possession","review")
+            fields=(("command","nonce","expires","signature") if operation=="receipt" else
+                    ("command","password","possession","review") if operation in ("redeem","revoke") else
+                    ("intent","password","signature"))
             data=await payload(request,fields)
             try:
-                password=data["password"]
-                if type(password) is not str or not 1<=len(password)<=256:
-                    raise ValueError("invalid")
-                password.encode("utf-8")
-                if operation=="redeem":
+                if operation!="receipt":
+                    password=data["password"]
+                    if type(password) is not str or not 1<=len(password)<=256:
+                        raise ValueError("invalid")
+                    password.encode("utf-8")
+                if operation=="receipt":
+                    from app.m42539_master_approval_core import receipt_message
+                    c=master_from_wire(data["command"],Command,bearer)
+                    nonce=uuid_value(data["nonce"])
+                    expires=data["expires"]
+                    receipt_message(c,nonce,expires,bearer)
+                    signature=exact_hex(data["signature"],128)
+                elif operation in ("redeem","revoke"):
                     c=master_from_wire(data["command"],Command,bearer)
                     possession=exact_hex(data["possession"],128)
                     review=exact_hex(data["review"],128)
@@ -295,9 +304,17 @@ def create_master_ci_app(*,context,issue,redeem):
             if operation=="issue":
                 command=await run_in_threadpool(issue,c,bearer=bearer,password=password,signature=signature)
                 return response({"command":master_wire(command),"mode":"SYNTHETIC_ONLY"},201)
-            result=await run_in_threadpool(redeem,c,bearer=bearer,password=password,
+            if operation=="receipt":
+                if receipt is None:
+                    raise RuntimeError("unavailable")
+                evidence=await run_in_threadpool(receipt,c,nonce=nonce,expires=expires,bearer=bearer,signature=signature)
+                return response({"receipt":evidence,"mode":"SYNTHETIC_ONLY"})
+            handler=revoke if operation=="revoke" else redeem
+            if handler is None:
+                raise RuntimeError("unavailable")
+            result=await run_in_threadpool(handler,c,bearer=bearer,password=password,
                                            possession=possession,review=review)
-            if result!="APPROVED_SYNTHETIC_ONLY":
+            if result!=("REVOKED_SYNTHETIC_ONLY" if operation=="revoke" else "APPROVED_SYNTHETIC_ONLY"):
                 raise RuntimeError("unexpected")
             return response({"status":result,"mode":"SYNTHETIC_ONLY"})
         except (ApprovalDenied,RecoveryDenied):
@@ -318,5 +335,13 @@ def create_master_ci_app(*,context,issue,redeem):
     @api.post(MASTER_PREFIX+"/redeem")
     async def redeem_route(request:Request):
         return await execute(request,"redeem")
+
+    @api.post(MASTER_PREFIX+"/receipt")
+    async def receipt_route(request:Request):
+        return await execute(request,"receipt")
+
+    @api.post(MASTER_PREFIX+"/revoke")
+    async def revoke_route(request:Request):
+        return await execute(request,"revoke")
 
     return api
