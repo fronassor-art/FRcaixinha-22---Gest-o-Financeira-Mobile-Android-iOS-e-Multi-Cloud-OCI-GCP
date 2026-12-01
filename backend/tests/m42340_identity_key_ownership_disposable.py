@@ -34,3 +34,19 @@ def check_key_ownership(conn, current, prospective, denied):
         """,(key,key,sha256(key).hexdigest())).fetchall()
         if (owner is None and owners) or (owner is not None and owners!=[(owner,)]):
             raise denied("M42330_KEY_OWNERSHIP")
+
+
+def revoke_actor_sessions_locked(conn,actor):
+    """M42650: common CI executor for an already authenticated credential change.
+
+    Use inside the caller's transaction with its sorted identity locks acquired
+    BEFORE updating credential state. The issuer must use the same lock domain.
+    No independent commit, session issuance, authorization, or production SQL.
+    """
+    from psycopg.pq import TransactionStatus
+    if conn.info.transaction_status != TransactionStatus.INTRANS:
+        raise RuntimeError("M42650_TRANSACTION_REQUIRED")
+    attest(conn)
+    lock_identities(conn,actor)
+    return conn.execute("""UPDATE m42240.session SET revoked=true
+        WHERE actor=%s AND NOT revoked RETURNING id""",(actor,)).fetchall()

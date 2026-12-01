@@ -4,7 +4,7 @@ Caller must hold the actor identity lock for budget/invalidation.
 from app.m42270_password_recovery_candidate import RecoveryDenied
 from m42260_authenticator_lifecycle_disposable import attest
 from m42230_invitation_transaction_disposable import db_now
-from m42340_identity_key_ownership_disposable import check_key_ownership
+from m42340_identity_key_ownership_disposable import check_key_ownership,revoke_actor_sessions_locked
 
 LIMIT,WINDOW=4,60
 CHALLENGES=("admin_reset_challenge","admin_replace_challenge","reset_challenge","authenticator_challenge")
@@ -47,7 +47,7 @@ def charge_locked(conn,actor,now,prefix):
 
 def invalidate_locked(conn,actor):
     attest(conn)
-    conn.execute("UPDATE m42240.session SET revoked=true WHERE actor=%s AND NOT revoked",(actor,))
+    revoke_actor_sessions_locked(conn,actor)
     for table in CHALLENGES:
         conn.execute("UPDATE m42240."+table+" SET consumed=true WHERE actor=%s AND NOT consumed",(actor,))
 

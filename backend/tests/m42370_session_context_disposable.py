@@ -2388,3 +2388,70 @@ def test_m42510_concurrent_reconciliation(http_client,admin):
         assert list(pool.map(work,range(4)))==["COMMITTED_EVIDENCE_ONLY"]*4
     assert m42510_counts(session[0])==(1,1)
     assert authority[4].calls==2
+
+
+# M42650: exercise real CI candidate issuer and credential executor, not a
+# privileged session INSERT. Old-generation login must never survive reset.
+@pytest.mark.parametrize("ordering",["login_first","change_first","concurrent"])
+@pytest.mark.parametrize("flow",["MASTER_PASSWORD","MASTER_KEY","ADMIN_PASSWORD"])
+def test_m42650_credential_change_serializes_session_issuance(http_client,enrolled,admin,ordering,flow):
+    from app.m42390_http_session_candidate import PREFIX
+    from m42270_password_recovery_disposable import proposed,reset
+    from m42260_authenticator_lifecycle_disposable import challenge,execute
+    if flow=="ADMIN_PASSWORD":
+        original=admin_intent(admin)
+        req=command(admin)
+        reset_call(admin,req,"ISSUE")
+        change=lambda:reset_call(admin,req,"EXECUTE")
+    else:
+        old,key,_,_,password=enrolled[0]
+        with connect() as conn: now=db_now(conn)
+        original=(SessionIntent(old.master,uuid4(),"MASTER",None,None,None,0,0,now+90),key,password)
+        if flow=="MASTER_PASSWORD":
+            req=proposed(enrolled)
+            change=lambda:reset(*req)
+        else:
+            req,new=challenge(enrolled)
+            change=lambda:execute(enrolled,req,new)
+    first=http_challenge(http_client,original)
+    live=http_login(http_client,first)
+    second=http_challenge(http_client,(replace(original[0],nonce=uuid4()),*original[1:]))
+    body=http_login_body(second)
+    def login():
+        return http_client.post(PREFIX+"/login",json=body)
+    if ordering=="login_first":
+        result=login()
+        assert result.status_code==201
+        change()
+    elif ordering=="change_first":
+        change()
+        result=login()
+        denied(result)
+    else:
+        barrier=Barrier(2,timeout=10)
+        def race(fn):
+            barrier.wait()
+            return fn()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a=pool.submit(race,login)
+            b=pool.submit(race,change)
+            result=a.result(timeout=20)
+            b.result(timeout=20)
+    actor=original[0].actor
+    with connect() as conn:
+        assert conn.execute("SELECT generation FROM m42240.authenticator_state WHERE actor=%s",(actor,)).fetchone()==(1,)
+        assert conn.execute("SELECT count(*) FROM m42240.session WHERE actor=%s AND NOT revoked",(actor,)).fetchone()==(0,)
+        assert m42420_revocation_count(conn,live[0])==1
+    denied(http_client.post(PREFIX+"/context",json=http_action_body(first,live),headers=auth(live)))
+    if result.status_code==201:
+        from uuid import UUID
+        racing=(UUID(result.json()["session"]),result.json()["bearer"])
+        denied(http_client.post(PREFIX+"/context",json=http_action_body(second,racing),headers=auth(racing)))
+        with connect() as conn:
+            assert m42420_revocation_count(conn,racing[0])==1
+    else:
+        denied(result)
+    denied(login())
+    # A stale signed login challenge cannot revive or transfer its authority.
+    with connect() as conn:
+        assert conn.execute("SELECT count(*) FROM m42240.session WHERE actor=%s AND NOT revoked",(actor,)).fetchone()==(0,)

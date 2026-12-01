@@ -251,7 +251,7 @@ def master_from_wire(data,cls,bearer):
     return c
 
 
-def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None,recover=None):
+def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None,recover=None,history=None):
     from app.m42539_master_approval_core import ApprovalDenied,ContextIntent,IssueIntent,Command
     gate_master()
     api=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,redirect_slashes=False)
@@ -273,7 +273,8 @@ def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None,recover
             gate_master()
             bearer=bearer_header(request,True)
             recovery=operation in ("recover_context","recover_issue")
-            fields=(("intent","nonce","expires","signature") if recovery else
+            fields=(("command","session","nonce","expires","password","signature") if operation=="history" else
+                    ("intent","nonce","expires","signature") if recovery else
                     ("command","nonce","expires","signature") if operation=="receipt" else
                     ("command","password","possession","review") if operation in ("redeem","revoke") else
                     ("intent","password","signature"))
@@ -290,6 +291,14 @@ def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None,recover
                     nonce=uuid_value(data["nonce"])
                     expires=data["expires"]
                     recovery_message(c,nonce,expires,bearer)
+                    signature=exact_hex(data["signature"],128)
+                elif operation=="history":
+                    from app.m42539_master_approval_core import historical_receipt_message
+                    c=master_from_wire(data["command"],Command,bearer)
+                    session=uuid_value(data["session"])
+                    nonce=uuid_value(data["nonce"])
+                    expires=data["expires"]
+                    historical_receipt_message(c,session,nonce,expires,bearer)
                     signature=exact_hex(data["signature"],128)
                 elif operation=="receipt":
                     from app.m42539_master_approval_core import receipt_message
@@ -321,6 +330,18 @@ def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None,recover
             if operation=="issue":
                 command=await run_in_threadpool(issue,c,bearer=bearer,password=password,signature=signature)
                 return response({"command":master_wire(command),"mode":"SYNTHETIC_ONLY"},201)
+            if operation=="history":
+                if history is None:
+                    raise RuntimeError("unavailable")
+                evidence=await run_in_threadpool(history,c,session=session,nonce=nonce,
+                    expires=expires,bearer=bearer,password=password,signature=signature)
+                if (type(evidence) is not dict or set(evidence)!={"request","challenge","decision",
+                        "revision","command_digest","event_hash"}
+                        or evidence["request"]!=str(c.request) or evidence["challenge"]!=str(c.challenge)
+                        or evidence["decision"] not in ("APPROVED","REVOKED")
+                        or evidence["revision"]!=c.revision+1):
+                    raise RuntimeError("unexpected")
+                return response({"receipt":evidence,"mode":"SYNTHETIC_ONLY"})
             if operation=="receipt":
                 if receipt is None:
                     raise RuntimeError("unavailable")
@@ -364,6 +385,10 @@ def create_master_ci_app(*,context,issue,redeem,receipt=None,revoke=None,recover
     @api.post(MASTER_PREFIX+"/recover-context")
     async def recover_context_route(request:Request):
         return await execute(request,"recover_context")
+
+    @api.post(MASTER_PREFIX+"/history")
+    async def history_route(request:Request):
+        return await execute(request,"history")
 
     @api.post(MASTER_PREFIX+"/recover-issue")
     async def recover_issue_route(request:Request):

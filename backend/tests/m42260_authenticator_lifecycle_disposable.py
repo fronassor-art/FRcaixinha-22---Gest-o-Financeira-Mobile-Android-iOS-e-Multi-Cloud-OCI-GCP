@@ -22,7 +22,7 @@ from m42240_master_approval_disposable import (
 )
 from m42250_master_security_disposable import connect as prior_connect, attest as prior_attest
 from m42230_invitation_transaction_disposable import db_now
-from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities
+from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities,revoke_actor_sessions_locked
 
 DDL = """
 CREATE TABLE m42240.authenticator_challenge(
@@ -124,7 +124,7 @@ def replace_authenticator(conn,c,*,password,authority_signature,new_signature,re
         conn.execute("INSERT INTO m42240.authenticator_history VALUES(%s,%s)",(c.actor,digest))
         conn.execute("UPDATE m42240.authenticator_challenge SET consumed=true WHERE actor=%s AND NOT consumed",(c.actor,))
         conn.execute("UPDATE m42240.reset_challenge SET consumed=true WHERE actor=%s AND NOT consumed",(c.actor,))
-        conn.execute("UPDATE m42240.session SET revoked=true WHERE actor=%s AND NOT revoked",(c.actor,))
+        revoke_actor_sessions_locked(conn,c.actor)
         conn.execute("INSERT INTO m42240.authenticator_event VALUES(%s,%s,%s,%s,%s,%s)",
                      (c.challenge,c.actor,c.reviewer,c.generation+1,c.operation,sha256(payload).hexdigest()))
         if db_now(conn)>=c.expires:

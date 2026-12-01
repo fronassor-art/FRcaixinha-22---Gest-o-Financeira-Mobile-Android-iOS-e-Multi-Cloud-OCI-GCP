@@ -24,7 +24,7 @@ from m42240_master_approval_disposable import (
     locked_approval_row, approval_epochs, approval_authenticators,
 )
 from m42230_invitation_transaction_disposable import db_now
-from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities
+from m42340_identity_key_ownership_disposable import check_key_ownership,lock_identities,revoke_actor_sessions_locked
 from app.m42390_http_session_candidate import (
     create_master_ci_app, master_wire, master_from_wire, MASTER_PREFIX,
 )
@@ -634,7 +634,7 @@ def issue_from_context(intent,**proof):
 def master_http():
     with TestClient(create_master_ci_app(context=obtain_approval_context,issue=issue_from_context,
                                         redeem=redeem_approval,receipt=recover_receipt,
-                                        revoke=revoke_pending,recover=recover_pending),base_url="https://testserver") as client:
+                                        revoke=revoke_pending,recover=recover_pending,history=recover_historical),base_url="https://testserver") as client:
         yield client
 
 
@@ -1259,18 +1259,6 @@ def recover_historical(c,*,session,nonce,expires,bearer,password,signature):
     return evidence
 
 
-def revoke_actor_sessions_locked(conn,actor):
-    """Internal CI primitive, not a user-facing authentication endpoint.
-
-    Trusted credential-change transaction must hold the identity lock before
-    changing credentials and calling this primitive; no commits inside it.
-    """
-    attest(conn)
-    lock_identities(conn,actor)
-    return conn.execute("""UPDATE m42240.session SET revoked=true
-        WHERE actor=%s AND NOT revoked RETURNING id""",(actor,)).fetchall()
-
-
 def m42640_session(c,actor=None):
     from secrets import token_hex
     session,bearer=uuid4(),token_hex(32)
@@ -1402,3 +1390,69 @@ def test_m42640_history_concurrent_nonce(master_http,issuance_sample):
     with ThreadPoolExecutor(max_workers=3) as pool:
         assert sorted(pool.map(attempt,range(3)))==[False,False,True]
     assert state(c)==before
+
+
+# M42650: actual bounded HTTP adapter for terminal historical evidence only.
+def m42650_history_http(client,data,c,session,bearer,*,change=None):
+    args=m42640_history_args(data,c,session,bearer)
+    body={"command":master_wire(c),"session":str(session),"nonce":str(args["nonce"]),
+          "expires":args["expires"],"password":args["password"],"signature":args["signature"].hex()}
+    headers={"Authorization":"Bearer "+bearer}
+    if change=="password": body["password"]="wrong"
+    elif change=="signature": body["signature"]="0"*128
+    elif change=="bearer": headers["Authorization"]="Bearer "+"0"*64
+    elif change=="extra": body["role"]="MASTER"
+    elif change=="same_session": body["session"]=str(c.session)
+    elif change=="expires_bool": body["expires"]=True
+    return client.post(MASTER_PREFIX+"/history",json=body,headers=headers),body,headers
+
+
+@pytest.mark.parametrize("decision",["APPROVED","REVOKED"])
+def test_m42650_history_http_terminal(master_http,issuance_sample,decision):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    path="/redeem" if decision=="APPROVED" else "/revoke"
+    body=http_redeem_body(data,c) if decision=="APPROVED" else revoke_body(data,c)
+    assert master_http.post(MASTER_PREFIX+path,json=body,headers=master_header(data)).status_code==200
+    before=state(c)
+    with connect() as conn:
+        with conn.transaction():
+            revoke_actor_sessions_locked(conn,c.master)
+    session,bearer=m42640_session(c)
+    result,body,headers=m42650_history_http(master_http,data,c,session,bearer)
+    assert result.status_code==200 and result.headers["cache-control"]=="no-store"
+    assert set(result.json())=={"receipt","mode"} and result.json()["mode"]=="SYNTHETIC_ONLY"
+    assert result.json()["receipt"]["decision"]==decision
+    assert set(result.json()["receipt"])=={"request","challenge","decision","revision","command_digest","event_hash"}
+    http_denied(master_http.post(MASTER_PREFIX+"/history",json=body,headers=headers))
+    http_denied(master_http.post(MASTER_PREFIX+"/redeem",json=http_redeem_body(data,c),headers=headers))
+    assert state(c)==before and count(c)==3
+
+
+@pytest.mark.parametrize("change,status",[("password",401),("signature",401),("bearer",401),
+    ("extra",400),("same_session",400),("expires_bool",400),("pending",401),("other_actor",401)])
+def test_m42650_history_http_denial(master_http,issuance_sample,change,status):
+    data=issuance_sample
+    c=http_issue(master_http,data,http_context(master_http,data))
+    if change!="pending":
+        assert master_http.post(MASTER_PREFIX+"/redeem",json=http_redeem_body(data,c),
+                                headers=master_header(data)).status_code==200
+    before=state(c)
+    with connect() as conn:
+        with conn.transaction():
+            revoke_actor_sessions_locked(conn,c.master)
+    session,bearer=m42640_session(c,c.reviewer if change=="other_actor" else None)
+    result,_,_=m42650_history_http(master_http,data,c,session,bearer,change=change)
+    http_denied(result,status)
+    assert state(c)==before
+    with connect() as conn:
+        assert conn.execute("SELECT count(*) FROM m42240.receipt_claim WHERE request_id=%s",(c.request,)).fetchone()==(0,)
+
+
+def test_m42650_revocation_requires_transaction(sample):
+    from psycopg.pq import TransactionStatus
+    with connect() as conn:
+        assert conn.info.transaction_status==TransactionStatus.IDLE
+        with pytest.raises(RuntimeError,match="M42650_TRANSACTION_REQUIRED"):
+            revoke_actor_sessions_locked(conn,sample[0].master)
+    unchanged(sample[0])
