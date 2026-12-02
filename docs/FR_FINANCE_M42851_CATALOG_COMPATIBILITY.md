@@ -14,3 +14,8 @@ A revisão offline M42851 deriva a minuta M42820 exata, preserva hash histórico
 - Exigir revisão de dados, backup comprovadamente restaurável, rollback, SQL local revisado com hash, autorização específica e aceite independente. Sem produção.
 
 Rastreabilidade: CM/CTM V2.3, CP26-0062/0068/0099 (histórico, adendo prospectivo)/0151/0162, issue #5. Nenhuma mudança de regra financeira ou contrato aceito. Flags reais OFF.
+
+
+## Retificação de escopo M42862 — 02/12/2026
+
+Por decisão expressa do proprietário, os dois documentos mestres V2.3 (adendo M42862) esclarecem que o aceite por terceiro **não é condição de continuidade da engenharia interna**. A expressão “aceite independente” acima continua válida no âmbito da homologação de produção e das operações sensíveis onde aplicável, e não impede a migração aditiva de desenvolvimento M42860 de hash 87b1b3ae0d19d6391933cfaa03ee81d2f15f44ee28894def82ca20a2bc61bee6, especificamente autorizada pelo proprietário. Permanecem revisão técnica, backup restaurável, plano de rollback, validação de identidade, compatibilidade, execução transacional, pós-validação, ausência de funções/grants de runtime e flags reais OFF. A minuta integral M42820 permanece não executável. Não registrar aceite independente como PASS, nem liberar produção. O histórico acima não foi apagado.
