@@ -138,7 +138,9 @@ async def tenant_license_preparation(
     rows = await conn.fetch(
         "SELECT id,plan_tier,price_version_id,billing_period,status,created_at "
         "FROM public.saas_subscription_preparations "
-        "WHERE tenant_id=$1 ORDER BY created_at DESC,id DESC LIMIT 50",tenant
+        "WHERE tenant_id=$1 AND admin_user_id=$2 "
+        "ORDER BY created_at DESC,id DESC LIMIT 50",
+        tenant, uuid.UUID(session.user_id),
     )
     return {
         "source":"POSTGRESQL_RLS","tenant_id":str(tenant),
@@ -167,10 +169,13 @@ async def own_contracts_in_tenant(
         "d.version_label,d.sha256,d.source_reference "
         "FROM public.contract_acceptances a "
         "JOIN public.contract_documents d ON d.id=a.document_id "
-        "WHERE a.user_id=$1 AND (a.tenant_id=$2 OR "
-        "(a.tenant_id IS NULL AND a.document_kind='PLATFORM_LICENSE')) "
+        "WHERE a.user_id=$1 AND d.document_kind=a.document_kind "
+        "AND d.published_at IS NOT NULL AND a.accepted_at>=d.published_at "
+        "AND ((a.tenant_id=$2 AND a.document_kind='TENANT_MEMBERSHIP') OR "
+        "($3::text='TENANT_ADMIN' AND a.tenant_id IS NULL "
+        "AND a.document_kind='PLATFORM_LICENSE')) "
         "ORDER BY a.accepted_at DESC,a.id DESC LIMIT 100",
-        uuid.UUID(session.user_id),tenant,
+        uuid.UUID(session.user_id),tenant,session.role,
     )
     return {
         "source":"POSTGRESQL_RLS","tenant_id":str(tenant),
@@ -198,15 +203,22 @@ async def tenant_saas_payment_status(
     tenant=_tenant_uuid(tenant_id)
     payments=await conn.fetch(
         "SELECT id,status,expected_amount_cents,currency,created_at "
-        "FROM public.saas_payment_intents WHERE tenant_id=$1 "
-        "ORDER BY created_at DESC,id DESC LIMIT 50",tenant,
+        "FROM public.saas_payment_intents WHERE tenant_id=$1 AND admin_user_id=$2 "
+        "ORDER BY created_at DESC,id DESC LIMIT 50",
+        tenant, uuid.UUID(session.user_id),
     )
     entitlements=await conn.fetch(
-        "SELECT id,plan_tier,status,valid_from,valid_until,"
-        "CASE WHEN status='ACTIVE' AND valid_until<=NOW() THEN 'EXPIRED' "
-        "ELSE status END AS effective_status "
-        "FROM public.saas_license_entitlements WHERE tenant_id=$1 "
-        "ORDER BY valid_until DESC,id DESC LIMIT 50",tenant,
+        "SELECT e.id,e.plan_tier,e.status,e.valid_from,e.valid_until,"
+        "CASE WHEN e.status='ACTIVE' AND e.valid_until<=NOW() THEN 'EXPIRED' "
+        "ELSE e.status END AS effective_status "
+        "FROM public.saas_license_entitlements e "
+        "JOIN public.saas_subscription_preparations sp ON sp.id=e.preparation_id "
+        "AND sp.tenant_id=e.tenant_id AND sp.plan_tier=e.plan_tier "
+        "JOIN public.saas_payment_intents pi ON pi.id=e.payment_intent_id "
+        "AND pi.preparation_id=sp.id AND pi.tenant_id=e.tenant_id "
+        "WHERE e.tenant_id=$1 AND sp.admin_user_id=$2 AND pi.admin_user_id=$2 "
+        "ORDER BY e.valid_until DESC,e.id DESC LIMIT 50",
+        tenant, uuid.UUID(session.user_id),
     )
     return {
         "source":"POSTGRESQL_RLS","tenant_id":str(tenant),

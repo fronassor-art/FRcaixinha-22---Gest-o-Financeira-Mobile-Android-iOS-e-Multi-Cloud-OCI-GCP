@@ -81,3 +81,52 @@ def test_m42851_catalog_review_preserves_existing_keys_and_orders_replacements()
     assert review.report(raw)["review_draft_sha256"] == compat.CATALOG_DRAFT_SHA
     with pytest.raises(review.DraftDenied):
         compat.compatibility_review(raw+b" ")
+
+
+@pytest.mark.asyncio
+async def test_m42852_original_contract_and_saas_readback_scope():
+    from app.routers import tenants
+    from app.dependencies import AuthenticatedSession
+    actor, tenant, other = uuid4(), uuid4(), uuid4()
+
+    class Readback:
+        def __init__(self):
+            self.calls = []
+        async def fetch(self, query, *args):
+            self.calls.append((query, args))
+            return []
+
+    def principal(role, scope):
+        return AuthenticatedSession(str(actor), role, str(scope) if scope else None,
+                                    "ci@example.invalid", "CI", role == "MASTER")
+
+    for role in ("TENANT_ADMIN", "TENANT_MEMBER"):
+        conn = Readback()
+        response = await tenants.own_contracts_in_tenant(str(tenant), principal(role, tenant), conn)
+        assert response == {"source": "POSTGRESQL_RLS", "tenant_id": str(tenant), "contracts": []}
+        query, args = conn.calls[0]
+        assert args == (actor, tenant, role)
+        assert "a.user_id=$1" in query and "a.tenant_id=$2" in query
+        assert "($3::text='TENANT_ADMIN' AND a.tenant_id IS NULL" in query
+        assert "d.document_kind=a.document_kind" in query
+        assert "a.accepted_at>=d.published_at" in query
+
+    conn = Readback()
+    admin = principal("TENANT_ADMIN", tenant)
+    await tenants.tenant_license_preparation(str(tenant), admin, conn)
+    await tenants.tenant_saas_payment_status(str(tenant), admin, conn)
+    assert len(conn.calls) == 3
+    assert all(args == (tenant, actor) for _, args in conn.calls)
+    assert all("admin_user_id=$2" in q for q, _ in conn.calls)
+    assert "pi.preparation_id=sp.id" in conn.calls[2][0]
+    assert "pi.tenant_id=e.tenant_id" in conn.calls[2][0]
+    assert "sp.tenant_id=e.tenant_id" in conn.calls[2][0]
+    assert "sp.plan_tier=e.plan_tier" in conn.calls[2][0]
+
+    for role, scope in (("MASTER", None), ("TENANT_MEMBER", tenant), ("TENANT_ADMIN", other)):
+        conn = Readback()
+        for endpoint in (tenants.tenant_license_preparation, tenants.tenant_saas_payment_status):
+            with pytest.raises(HTTPException) as exc:
+                await endpoint(str(tenant), principal(role, scope), conn)
+            assert exc.value.status_code == 403
+        assert not conn.calls
