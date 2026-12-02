@@ -7,6 +7,10 @@ on:
     branches:
       - atualizacao-ai-studio-9b46a63187
     paths:
+      # M42681: every source-only checkpoint on the pinned branch must run
+      # the full push CI, including changes outside the historical allowlist.
+      # Keep explicit historical entries for traceability and static contracts.
+      - '**'
       - '.github/workflows/validacao-atualizacao.yml'
       - 'backend/app/mp_pix_execution.py'
       - 'backend/app/mp_connect_http_runtime.py'
