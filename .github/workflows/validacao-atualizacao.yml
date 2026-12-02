@@ -1560,6 +1560,97 @@ jobs:
           unchanged()
           print("M42855_RLS_DRIFT_DENIED_ROLLBACK=PASS")
           print("M42855_ORIGINAL_ENVELOPE_AND_INDEPENDENT_REVIEW=NOT_ATTESTED")
+          # M42863: install ONLY the existing non-privileged immutability
+          # guards on the 20-table structural baseline, never on legacy tables.
+          # The original database is not a target; all fixtures roll back.
+          guard_groups={
+              "fr_v23_plan_change_immutable":["fr_v23_plan_change_quotes"],
+              "fr_v23_upgrade_review_immutable":["fr_v23_upgrade_settlement_reviews",
+                  "fr_v23_subscription_cancellations","fr_v23_upgrade_applications",
+                  "fr_v23_upgrade_segments","fr_v23_upgrade_refunds","fr_v23_saas_provider_claims"],
+              "fr_v23_immutable":["fr_v23_policy","fr_v23_member_consent","fr_v23_admission",
+                  "fr_v23_receipts","fr_v23_events","fr_v23_reservation_events","fr_v23_expense_events",
+                  "fr_v23_cycle_invites","fr_v23_cycle_invite_revocations",
+                  "fr_v23_identity_invite_bindings","fr_v23_admin_invite_bindings"]}
+          guarded=[n for group in guard_groups.values() for n in group]
+          assert len(guarded)==len(set(guarded))==18 and set(guarded)<=set(names)
+          guards=[]
+          for f,group in guard_groups.items():
+              matches=re.findall(r"CREATE FUNCTION public\."+f+r"\(\) RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public,pg_temp AS \$\$[\s\S]*?END \$\$;",source)
+              assert len(matches)==1
+              guards.append(matches[0].replace("LANGUAGE plpgsql SET search_path=pg_catalog,public,pg_temp","LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp",1))
+              guards.append(f"REVOKE ALL ON FUNCTION public.{f}() FROM PUBLIC,{role_sql};")
+              for n in group:
+                  guards.append(f"CREATE TRIGGER m42863_immutable_row BEFORE UPDATE OR DELETE ON public.{n} FOR EACH ROW EXECUTE FUNCTION public.{f}();")
+                  guards.append(f"CREATE TRIGGER m42863_immutable_truncate BEFORE TRUNCATE ON public.{n} FOR EACH STATEMENT EXECUTE FUNCTION public.{f}();")
+          guard_sql="\n".join(guards)
+          function_array="ARRAY["+",".join("'"+n+"'" for n in guard_groups)+"]"
+          guarded_array="ARRAY["+",".join("'"+n+"'" for n in guarded)+"]"
+          guard_validation=f"""DO $g$ BEGIN
+            IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                WHERE n.nspname='public' AND left(p.proname,7)='fr_v23_')<>3
+            OR (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                WHERE n.nspname='public' AND p.proname::text=ANY({function_array})
+                AND p.pronargs=0 AND p.prorettype='trigger'::regtype AND NOT p.prosecdef
+                AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp'])<>3
+            THEN RAISE EXCEPTION 'M42863_FUNCTION_DRIFT'; END IF;
+            IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                WHERE n.nspname='public' AND p.proname::text=ANY({function_array}) AND a.grantee<>p.proowner)
+            OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace CROSS JOIN pg_roles r
+                WHERE n.nspname='public' AND p.proname::text=ANY({function_array})
+                AND r.rolname::text=ANY({role_array}) AND has_function_privilege(r.oid,p.oid,'EXECUTE'))
+            THEN RAISE EXCEPTION 'M42863_FUNCTION_ACL'; END IF;
+            IF (SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+                JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_proc p ON p.oid=t.tgfoid
+                WHERE n.nspname='public' AND c.relname::text=ANY({guarded_array})
+                AND p.proname::text=ANY({function_array}) AND NOT t.tgisinternal
+                AND t.tgenabled='O' AND ((t.tgname='m42863_immutable_row' AND t.tgtype=27)
+                   OR (t.tgname='m42863_immutable_truncate' AND t.tgtype=34)))<>36
+            OR (SELECT count(*) FROM pg_trigger t WHERE NOT t.tgisinternal
+                AND t.tgfoid IN (SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                WHERE n.nspname='public' AND p.proname::text=ANY({function_array})))<>36
+            THEN RAISE EXCEPTION 'M42863_TRIGGER_DRIFT'; END IF;
+          END $g$;"""
+          # Validate the unchanged structural envelope before adding guards.
+          protected=start+validation+"\n"+guard_sql+"\n"+guard_validation+"\n"
+          fixture_rows="""DO $seed$ DECLARE u uuid:=gen_random_uuid(); t uuid:=gen_random_uuid();
+          BEGIN
+            INSERT INTO public.users(id,email,full_name,cpf,phone,status)
+              VALUES(u,'ci-m42863-'||u||'@example.invalid','CI guard',left(replace(u::text,'-',''),14),'+550000000000','ACTIVE');
+            INSERT INTO public.tenants(id,display_name,contracting_party_id,admin_user_id,status)
+              VALUES(t,'CI guard',t::text,u,'ATIVO');
+            INSERT INTO public.fr_v23_plan_change_quotes(request_id,tenant_id,actor,snapshot,snapshot_hash,calculated_at,expires_at)
+              VALUES('00000000-0000-4000-8000-000000042863',t,u,'{}',repeat('a',64),now(),now()+interval '15 minutes');
+            INSERT INTO public.fr_v23_saas_provider_claims(provider_payment_id,source_kind,object_id,tenant_id)
+              VALUES('42863','INTENT',gen_random_uuid(),t);
+          END $seed$;
+          UPDATE public.fr_v23_plan_change_quotes SET accepted_at=calculated_at
+            WHERE request_id='00000000-0000-4000-8000-000000042863';
+          DO $ok$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM public.fr_v23_plan_change_quotes
+              WHERE request_id='00000000-0000-4000-8000-000000042863' AND accepted_at=calculated_at)
+            THEN RAISE EXCEPTION 'M42863_ACCEPT_ONCE_MISSING'; END IF;
+          END $ok$;"""
+          sql(protected+fixture_rows+"\nROLLBACK;")
+          unchanged()
+          for command,message in [
+              ("UPDATE public.fr_v23_plan_change_quotes SET accepted_at=NULL","immutable plan change quote"),
+              ("UPDATE public.fr_v23_plan_change_quotes SET snapshot='{\"x\":1}'","immutable plan change quote"),
+              ("DELETE FROM public.fr_v23_plan_change_quotes","immutable plan change quote"),
+              ("UPDATE public.fr_v23_saas_provider_claims SET source_kind='UPGRADE'","immutable upgrade settlement review"),
+              ("DELETE FROM public.fr_v23_saas_provider_claims","immutable upgrade settlement review"),
+              ("TRUNCATE public.fr_v23_saas_provider_claims","immutable upgrade settlement review"),
+              ("TRUNCATE public.fr_v23_cycle_invite_revocations","immutable V23")]:
+              sql(protected+fixture_rows+"\n"+command+";\nROLLBACK;",message)
+              unchanged()
+          sql(protected+"ALTER TABLE public.fr_v23_receipts DISABLE TRIGGER m42863_immutable_row;\n"+guard_validation+"\nROLLBACK;","M42863_TRIGGER_DRIFT")
+          unchanged()
+          sql(protected+"GRANT EXECUTE ON FUNCTION public.fr_v23_immutable() TO frcaixinha_app_role;\n"+guard_validation+"\nROLLBACK;","M42863_FUNCTION_ACL")
+          unchanged()
+          print("M42863_3_INVOKER_FUNCTIONS_36_TRIGGERS_18_TABLES_ROLLBACK=PASS")
+          print("M42863_ACCEPT_ONCE_AND_9_NEGATIVE_SCENARIOS=PASS")
+          print("M42863_ORIGINAL_INSTALL=NOT_AUTHORIZED_NOT_EXECUTED")
           PY
       - name: M42800 — V2.3 na API principal, pool original e suíte transacional existente
         env:
