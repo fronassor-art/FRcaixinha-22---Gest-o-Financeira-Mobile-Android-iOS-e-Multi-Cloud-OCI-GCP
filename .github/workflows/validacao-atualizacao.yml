@@ -1877,7 +1877,128 @@ jobs:
         run: |
           set -euo pipefail
           PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/tests/sql/m41320_v23_candidate_ci_only.sql
+          # M42876: ownership experiment ONLY in this existing CI service.
+          # Run the actual existing HTTP suite below as a non-superuser owner.
+          test "$GITHUB_ACTIONS:$FRCAIXINHA_CI_ISOLATED:$PGHOST:$PGPORT:$PGUSER:$PGDATABASE:$PIX_REAL:$PAGAMENTOS_REAIS:$ATIVACAO_REAL" = 'true:1:127.0.0.1:5432:postgres:frcaixinha_ci:OFF:OFF:OFF'
+          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 <<'M42876_SQL'
+          BEGIN;
+          SET LOCAL search_path=pg_catalog,pg_temp;
+          DO $identity$ BEGIN
+           IF current_database()<>'frcaixinha_ci' OR current_user<>'postgres'
+           OR session_user<>'postgres' OR inet_server_port()<>5432
+           OR current_setting('server_version_num')::int NOT BETWEEN 180000 AND 189999
+           OR current_setting('frfinance.m41320_ci',true) IS DISTINCT FROM 'DISPOSABLE_ONLY'
+           OR EXISTS(SELECT 1 FROM pg_roles WHERE rolname='frcaixinha_pg18_v23_owner_ci')
+           THEN RAISE EXCEPTION 'M42876_DISPOSABLE_ONLY'; END IF;
+          END $identity$;
+          CREATE ROLE frcaixinha_pg18_v23_owner_ci NOLOGIN NOSUPERUSER NOBYPASSRLS
+           NOINHERIT NOCREATEROLE NOCREATEDB NOREPLICATION;
+          GRANT USAGE,CREATE ON SCHEMA public TO frcaixinha_pg18_v23_owner_ci;
+          -- Explicit relation list only. Credentials and unrelated relations excluded.
+          -- The owner has no membership or login; these policies are never for runtime.
+          DO $priv$
+          DECLARE t text; r regclass; f regprocedure;
+          BEGIN
+           FOREACH t IN ARRAY ARRAY[
+           'audit_events','contract_acceptances','contract_documents','contributions','cycles',
+           'fr_v23_admin_invite_bindings','fr_v23_admission','fr_v23_cycle_invite_revocations',
+           'fr_v23_cycle_invites','fr_v23_events','fr_v23_expense_events',
+           'fr_v23_identity_invite_bindings','fr_v23_member_consent','fr_v23_plan_change_quotes',
+           'fr_v23_policy','fr_v23_receipts','fr_v23_reservation_events','fr_v23_saas_provider_claims',
+           'fr_v23_upgrade_applications','fr_v23_upgrade_refunds','fr_v23_upgrade_segments',
+           'fr_v23_upgrade_settlement_reviews','invitations','invite_email_verification',
+           'ledger_accounts','ledger_entries','ledger_transactions','loans','member_lifecycle_requests',
+           'memberships','pix_payment_intents','platform_license_plans','platform_license_price_versions',
+           'quotas','saas_license_entitlements','saas_payment_intents','saas_subscription_preparations','tenants',
+           'users','sessions'] LOOP
+            r:=format('public.%I',t)::regclass;
+            IF t NOT IN ('users','sessions') THEN
+             EXECUTE format('GRANT SELECT ON %s TO frcaixinha_pg18_v23_owner_ci',r);
+            END IF;
+            IF (SELECT relrowsecurity FROM pg_class WHERE oid=r) THEN
+             EXECUTE format('CREATE POLICY m42876_ci_owner_select ON %s FOR SELECT TO frcaixinha_pg18_v23_owner_ci USING (true)',r);
+            END IF;
+           END LOOP;
+           FOREACH t IN ARRAY ARRAY[
+           'cycles','fr_v23_policy','fr_v23_cycle_invites','fr_v23_cycle_invite_revocations',
+           'fr_v23_member_consent','fr_v23_admission','contributions','fr_v23_receipts',
+           'ledger_accounts','ledger_transactions','ledger_entries','fr_v23_events',
+           'fr_v23_expense_events','fr_v23_reservation_events','member_lifecycle_requests',
+           'fr_v23_saas_provider_claims'] LOOP
+            r:=format('public.%I',t)::regclass;
+            EXECUTE format('GRANT INSERT ON %s TO frcaixinha_pg18_v23_owner_ci',r);
+            IF (SELECT relrowsecurity FROM pg_class WHERE oid=r) THEN
+             EXECUTE format('CREATE POLICY m42876_ci_owner_insert ON %s FOR INSERT TO frcaixinha_pg18_v23_owner_ci WITH CHECK (true)',r);
+            END IF;
+           END LOOP;
+           -- PostgreSQL requires UPDATE privilege for row locks even for read-only
+           -- FOR SHARE. Grant one column, deny changes via a restrictive RLS policy
+           -- wherever RLS is present. No session/user/token write permission intended.
+           FOREACH t IN ARRAY ARRAY['sessions','users','tenants','memberships',
+           'saas_license_entitlements','saas_subscription_preparations','saas_payment_intents',
+           'platform_license_plans','platform_license_price_versions','contract_acceptances',
+           'contract_documents','cycles','fr_v23_policy'] LOOP
+            r:=format('public.%I',t)::regclass;
+            EXECUTE format('GRANT UPDATE (%I) ON %s TO frcaixinha_pg18_v23_owner_ci',
+             CASE t WHEN 'platform_license_plans' THEN 'tier' WHEN 'fr_v23_policy' THEN 'cycle_id' ELSE 'id' END,r);
+            IF (SELECT relrowsecurity FROM pg_class WHERE oid=r) THEN
+             EXECUTE format('CREATE POLICY m42876_ci_owner_lock ON %s FOR UPDATE TO frcaixinha_pg18_v23_owner_ci USING (true) WITH CHECK (false)',r);
+             EXECUTE format('CREATE POLICY m42876_ci_owner_no_write ON %s AS RESTRICTIVE FOR UPDATE TO frcaixinha_pg18_v23_owner_ci USING (true) WITH CHECK (false)',r);
+            END IF;
+           END LOOP;
+           FOR f IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+            WHERE n.nspname='public' AND left(p.proname,7)='fr_v23_' LOOP
+            EXECUTE format('ALTER FUNCTION %s SET search_path TO pg_catalog,pg_temp',f);
+            IF (SELECT prosecdef FROM pg_proc WHERE oid=f) THEN
+             EXECUTE format('ALTER FUNCTION %s OWNER TO frcaixinha_pg18_v23_owner_ci',f);
+            ELSE
+             EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO frcaixinha_pg18_v23_owner_ci',f);
+            END IF;
+           END LOOP;
+          END $priv$;
+          GRANT SELECT(id,status,is_master,email,email_verified_at,fr_v23_approval_version)
+           ON public.users TO frcaixinha_pg18_v23_owner_ci;
+          GRANT SELECT(id,user_id,active_tenant_id,active_role,token_hash,revoked_at,expires_at,fr_v23_approval_version)
+           ON public.sessions TO frcaixinha_pg18_v23_owner_ci;
+          GRANT UPDATE(balance_cents) ON public.ledger_accounts TO frcaixinha_pg18_v23_owner_ci;
+          GRANT UPDATE(amount_paid,payment_status,due_status,paid_at)
+           ON public.contributions TO frcaixinha_pg18_v23_owner_ci;
+          CREATE POLICY m42876_ci_owner_balance ON public.ledger_accounts FOR UPDATE
+           TO frcaixinha_pg18_v23_owner_ci USING (true) WITH CHECK (true);
+          CREATE POLICY m42876_ci_owner_contribution ON public.contributions FOR UPDATE
+           TO frcaixinha_pg18_v23_owner_ci USING (true) WITH CHECK (true);
+          REVOKE CREATE ON SCHEMA public FROM frcaixinha_pg18_v23_owner_ci;
+          DO $verify$
+          DECLARE o oid; n integer;
+          BEGIN
+           SELECT oid INTO STRICT o FROM pg_roles WHERE rolname='frcaixinha_pg18_v23_owner_ci'
+           AND NOT rolcanlogin AND NOT rolsuper AND NOT rolbypassrls AND NOT rolcreaterole AND NOT rolcreatedb;
+           IF EXISTS(SELECT 1 FROM pg_auth_members WHERE roleid=o OR member=o)
+           OR has_schema_privilege(o,'public','CREATE')
+           OR has_table_privilege(o,'public.credentials','SELECT,INSERT,UPDATE,DELETE')
+           OR has_any_column_privilege(o,'public.credentials','SELECT,INSERT,UPDATE,REFERENCES')
+           OR has_column_privilege(o,'public.sessions','token_hash','UPDATE')
+           OR has_column_privilege(o,'public.users','email','UPDATE')
+           THEN RAISE EXCEPTION 'M42876_OWNER_BOUNDARY'; END IF;
+           SELECT count(*) INTO n FROM pg_proc p JOIN pg_namespace s ON s.oid=p.pronamespace
+           WHERE s.nspname='public' AND left(p.proname,7)='fr_v23_' AND p.prosecdef
+           AND p.proowner=o AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp'];
+           IF n<>41 OR (SELECT count(*) FROM pg_proc p JOIN pg_namespace s ON s.oid=p.pronamespace
+           WHERE s.nspname='public' AND left(p.proname,7)='fr_v23_' AND p.prosecdef)<>41
+           THEN RAISE EXCEPTION 'M42876_OWNER_COUNT'; END IF;
+           IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace s ON s.oid=p.pronamespace
+           WHERE s.nspname='public' AND left(p.proname,7)='fr_v23_'
+           AND has_function_privilege('frcaixinha_pg18_app',p.oid,'EXECUTE'))<>25
+           OR has_function_privilege('frcaixinha_pg18_app','public.fr_v23_actor(text,uuid,boolean)','EXECUTE')
+           OR has_function_privilege('frcaixinha_pg18_app','public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,int)','EXECUTE')
+           OR has_function_privilege('frcaixinha_pg18_app','public.fr_v23_approval_authority_hash(uuid,uuid,uuid)','EXECUTE')
+           THEN RAISE EXCEPTION 'M42876_RUNTIME_ACL'; END IF;
+           RAISE NOTICE 'M42876_41_DEFINERS_NONLOGIN_NONSUPER_OWNER=PASS';
+          END $verify$;
+          COMMIT;
+          M42876_SQL
           PYTHONPATH=backend python -B backend/tests/m41320_product_pg18_ci.py
+          echo 'M42876_EXISTING_HTTP_SUITE_NON_SUPER_OWNER=PASS'
 
       - name: M42710 — consentimento coletivo transacional, locks e revogacao PG18 descartavel
         env:
