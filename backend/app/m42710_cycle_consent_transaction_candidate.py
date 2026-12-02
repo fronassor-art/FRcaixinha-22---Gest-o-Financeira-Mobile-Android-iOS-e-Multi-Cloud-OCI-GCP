@@ -184,9 +184,30 @@ async def _snapshot(conn,row,now):
                                  e["decision"],e["occurred_at"],e["evidence"]) for e in events),now)
 
 
+@dataclass(frozen=True, slots=True)
+class _Operation:
+    tenant_id: UUID
+    cycle_id: UUID
+    loan_id: UUID
+    admin_membership_id: UUID
+    principal_cents: int
+
+
+def _operation(row):
+    return _Operation(*(_db_uuid(row[k]) for k in
+        ("tenant","cycle","loan","member")),row["principal"])
+
+
+def _review(snapshot,op,stage,at,previous=None):
+    return review_cycle_consent(snapshot=snapshot,tenant_id=op.tenant_id,
+        cycle_id=op.cycle_id,loan_id=op.loan_id,
+        admin_membership_id=op.admin_membership_id,principal_cents=op.principal_cents,
+        stage=stage,checked_at=at,previous=previous)
+
+
 def _receipt(row,op):
-    return ConsentCheckpoint(row["stage"],*(_db_uuid(op[k]) for k in
-        ("tenant","cycle","loan","member")),op["principal"],row["snapshot"],
+    return ConsentCheckpoint(row["stage"],op.tenant_id,op.cycle_id,
+        op.loan_id,op.admin_membership_id,op.principal_cents,row["snapshot"],
         row["checked_at"],row["previous"],row["digest"])
 
 
@@ -202,7 +223,11 @@ async def review_operation_ci(conn,tenant,cycle,loan,stage):
         row=await _lock(conn,tenant,cycle)
         op=await conn.fetchrow("""SELECT * FROM public.m42710_operations
           WHERE tenant=$1 AND cycle=$2 AND loan=$3""",tenant,cycle,loan)
-        if op is None or op["member"]!=row["admin_member"]:
+        if op is None:
+            raise CycleConsentDenied("M42710_OPERATION")
+        op=_operation(op)
+        if ((op.tenant_id,op.cycle_id,op.loan_id)!=(tenant,cycle,loan)
+                or op.admin_membership_id!=_db_uuid(row["admin_member"])):
             raise CycleConsentDenied("M42710_OPERATION")
         args=(tenant,cycle,loan)
         if await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM public.m42710_suspensions
@@ -222,11 +247,8 @@ async def review_operation_ci(conn,tenant,cycle,loan,stage):
             prev=None
             for saved in receipts:
                 old=_receipt(saved,op)
-                rebuilt=review_cycle_consent(
-                    snapshot=replace(snapshot,observed_at=old.checked_at),
-                    tenant_id=tenant,cycle_id=cycle,loan_id=loan,
-                    admin_membership_id=op["member"],principal_cents=op["principal"],
-                    stage=old.stage,checked_at=old.checked_at,previous=prev)
+                rebuilt=_review(replace(snapshot,observed_at=old.checked_at),
+                    op,old.stage,old.checked_at,prev)
                 if rebuilt!=old or old.checked_at>now:
                     raise CycleConsentDenied("M42710_HISTORY_CHANGED")
                 prev=old
@@ -235,15 +257,11 @@ async def review_operation_ci(conn,tenant,cycle,loan,stage):
                 # is not sufficient even if every stored receipt matched.
                 old=prev
                 parent=_receipt(receipts[idx-1],op) if idx else None
-                fresh=review_cycle_consent(snapshot=snapshot,tenant_id=tenant,cycle_id=cycle,
-                    loan_id=loan,admin_membership_id=op["member"],principal_cents=op["principal"],
-                    stage=stage,checked_at=now,previous=parent)
+                fresh=_review(snapshot,op,stage,now,parent)
                 if fresh.snapshot_sha256!=old.snapshot_sha256:
                     raise CycleConsentDenied("M42710_HISTORY_CHANGED")
                 return "REPLAY_CURRENT_CI_NOT_AUTHORIZED",old.digest
-            proof=review_cycle_consent(snapshot=snapshot,tenant_id=tenant,cycle_id=cycle,
-                loan_id=loan,admin_membership_id=op["member"],principal_cents=op["principal"],
-                stage=stage,checked_at=now,previous=prev)
+            proof=_review(snapshot,op,stage,now,prev)
         except CycleConsentDenied:
             if receipts:
                 await conn.execute("""INSERT INTO public.m42710_suspensions

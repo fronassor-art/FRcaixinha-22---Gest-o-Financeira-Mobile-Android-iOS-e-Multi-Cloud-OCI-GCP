@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app.annual_consent import CycleConsentDenied
 from app.m42710_cycle_consent_transaction_candidate import (
     ENV,ConsentIntent,intent_message,record_consent_ci,review_operation_ci,change_membership_ci,
-    _db_uuid,_lock,_snapshot,_now,
+    _db_uuid,_lock,_snapshot,_now,_operation,_review,
 )
 
 async def denied(awaitable,reason=None):
@@ -70,7 +70,19 @@ async def main():
                 view.scope.admin_user_id,view.scope.admin_membership_id))
             assert all(type(x) is UUID for m in view.members for x in (m.membership_id,m.user_id))
             assert all(type(x) is UUID for e in view.events for x in (e.membership_id,e.actor_id))
+            raw_op=await a.fetchrow("SELECT * FROM public.m42710_operations WHERE tenant=$1 AND cycle=$2 AND loan=$3",t,c,l)
+            op=_operation(raw_op)
+            assert all(type(x) is UUID for x in
+                       (op.tenant_id,op.cycle_id,op.loan_id,op.admin_membership_id))
+            assert (op.tenant_id,op.cycle_id,op.loan_id)==(t,c,l)
+            assert op.admin_membership_id==view.scope.admin_membership_id
+            assert op.principal_cents==15000
+            # Exercise the exact adapter used by every transactional phase.
+            # An unexpected domain denial must surface its original reason here.
+            preview=_review(view,op,"APPROVAL",view.observed_at)
+            assert preview.stage=="APPROVAL" and preview.admin_membership_id==op.admin_membership_id
         print("M42711_DB_UUID_BOUNDARY=PASS")
+        print("M42712_OPERATION_UUID_AND_DOMAIN_REVIEW=PASS")
         outcomes=await asyncio.gather(review_operation_ci(a,t,c,l,"APPROVAL"),review_operation_ci(b,t,c,l,"APPROVAL"))
         assert {x[0] for x in outcomes}=={"RECORDED_CI_NOT_AUTHORIZED","REPLAY_CURRENT_CI_NOT_AUTHORIZED"},tuple(x[0] for x in outcomes)
         assert outcomes[0][1]==outcomes[1][1]

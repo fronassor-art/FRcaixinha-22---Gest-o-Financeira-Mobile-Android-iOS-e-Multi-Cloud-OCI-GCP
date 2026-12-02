@@ -11,3 +11,7 @@ A conexão de teste usa host fixo 127.0.0.1 no cliente; o endereço interno do s
 ## M42711 — correção de fronteira UUID
 
 O run 46927021517 (SHA a67c56755cefdfb58c03e9a32dee50e92887e9fb) criou o SQL descartável, mas falhou na asserção de aprovação concorrente; APK pulado pelo gate. Hipótese técnica: UUID otimizado retornado por asyncpg não atende type(x) is UUID do M42700. Canonicalização exclusivamente nas colunas UUID tipadas lidas do banco (escopo, membros, eventos e recibos), sem alterar a validação do motor ou aceitar identificadores de requisição inválidos. Regressão com driver real, valores inválidos e concorrência original preservada. Confirmação depende da nova CI no SHA publicado. Nenhuma mudança SQL adicional ou no banco original.
+
+## M42712 — fronteira completa da operação
+
+Run 46928294908 confirmou M42711_DB_UUID_BOUNDARY=PASS, mas ambas as aprovações retornaram DENIED_CI. Na revisão encontramos que op["member"] ainda seguia diretamente do driver ao motor estrito em três chamadas. A operação agora é normalizada uma única vez em estrutura tipada imutável, e todas as fases e reconstruções passam pelo mesmo adaptador. Teste adicional verifica a operação real lida do PG18 e chama diretamente o motor antes da concorrência, expondo eventual código de negação original. Nenhum gate removido. Eficácia depende da CI deste SHA. Sem SQL adicional, acesso ao banco original ou alteração de flags.
