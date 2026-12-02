@@ -1437,11 +1437,12 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: ci-test-only
           PGDATABASE: frcaixinha_ci
+          M42855_SERVICE_ID: ${{ job.services.postgres.id }}
         run: |
           python -B - <<'PY'
           # Rehearse the structural subset, not the original Termux envelope.
           # No original backup, credentials, cluster or application data.
-          import hashlib, os, re, subprocess
+          import hashlib, ipaddress, json, os, re, subprocess
           from pathlib import Path
           expected = dict(GITHUB_ACTIONS="true", FRCAIXINHA_CI_ISOLATED="1",
                           PGHOST="127.0.0.1", PGPORT="5432", PGUSER="postgres",
@@ -1458,8 +1459,25 @@ jobs:
               elif p.returncode:
                   raise RuntimeError(p.stderr)
               return p.stdout.strip()
-          identity = "SELECT current_database()='frcaixinha_ci' AND session_user='postgres' AND current_user='postgres' AND inet_server_addr()='127.0.0.1'::inet AND inet_server_port()=5432 AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999;"
-          assert sql(identity) == "t"
+          # The runner connects via loopback; PostgreSQL sees its Docker
+          # service address. Bind that address to the actual Actions service,
+          # not to any arbitrary non-loopback host or the original Termux DB.
+          service_id=os.getenv("M42855_SERVICE_ID","")
+          if not re.fullmatch(r"[0-9a-f]{64}",service_id):
+              raise RuntimeError("M42856_SERVICE_ID_MISSING")
+          info=json.loads(subprocess.check_output(["docker","inspect",service_id],text=True))
+          if len(info)!=1 or info[0]["Id"]!=service_id or not info[0]["State"]["Running"]:
+              raise RuntimeError("M42856_SERVICE_NOT_RUNNING")
+          network=info[0]["NetworkSettings"]
+          if not any(p["HostPort"]=="5432" for p in (network["Ports"].get("5432/tcp") or [])):
+              raise RuntimeError("M42856_SERVICE_PORT_MISMATCH")
+          addresses={ipaddress.ip_address(v[k]) for v in network["Networks"].values()
+                     for k in ("IPAddress","GlobalIPv6Address") if v.get(k)}
+          identity = "SELECT current_database()='frcaixinha_ci' AND session_user='postgres' AND current_user='postgres' AND inet_server_port()=5432 AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999, host(inet_server_addr());"
+          status,address=sql(identity).split("|",1)
+          if status!="t" or not address or ipaddress.ip_address(address) not in addresses:
+              raise RuntimeError("M42856_DATABASE_SERVICE_IDENTITY_MISMATCH")
+          print("M42856_DOCKER_SERVICE_IDENTITY=PASS")
           raw = Path("backend/tests/sql/m41320_v23_candidate_ci_only.sql").read_bytes()
           assert hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()=="243d7fd1ae841f85f9531118855741956151ad75"
           source=raw.decode()
