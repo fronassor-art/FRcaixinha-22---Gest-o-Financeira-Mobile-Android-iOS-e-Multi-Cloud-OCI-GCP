@@ -3,6 +3,8 @@ on:
   push:
     branches: [atualizacao-ai-studio-9b46a63187]
     paths:
+      # M42681: exact-SHA PG18 evidence is required even for CI-only corrections.
+      - '**'
       - 'backend/tests/m40700_request_proof_disposable.py'
       - 'backend/tests/test_m40700_request_proof_ci.py'
       - 'backend/tests/m42230_invitation_transaction_disposable.py'
