@@ -7,6 +7,7 @@ The sanitized output cannot be used as an operational release approval.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Callable, Mapping
 import re
 
@@ -14,7 +15,7 @@ TARGET_REGION = "sa-saopaulo-1"
 TARGET_COMPARTMENT = "fr-finance-staging"
 TARGET_VCN = "FR Finance"
 TARGET_SUBNET = "FR Finance"
-_OCID = re.compile(r"ocid1\.(?:tenancy|compartment|vcn|instance)\.oc1\.(?:\.[a-z0-9]{8,256}|[a-z0-9-]+\.[a-z0-9]{8,256})\Z")
+_OCID = re.compile(r"ocid1\.(?:tenancy|compartment|vcn|subnet|instance)\.oc1\.(?:\.[a-z0-9]{8,256}|[a-z0-9-]+\.[a-z0-9]{8,256})\Z")
 SAFE_QUERY_GROUPS = frozenset((
     ("iam","region-subscription","list"),
     ("iam","compartment","list"),
@@ -49,10 +50,22 @@ class OCIInventorySummary:
     paid_upgrade_authorized: bool = False
     real_users_authorized: bool = False
     real_pix_authorized: bool = False
+    network_location: str = "ROOT"
+    staging_vcn: str = "NOT_CHECKED"
+    staging_subnet: str = "NOT_CHECKED"
+    network_identity: str = ""
 
 
 def _ocid(value: object, resource: str) -> bool:
     return type(value) is str and value.startswith("ocid1."+resource+".oc1.") and _OCID.fullmatch(value) is not None
+
+
+def relocated_network_identity(compartment, vcn, subnet):
+    """Internal join key; not printed or an operational authorization."""
+    if not all(_ocid(value,kind) for value,kind in (
+            (compartment,"compartment"),(vcn,"vcn"),(subnet,"subnet"))):
+        raise OCIInventoryBlocked("OCI_NETWORK_IDENTITY_INVALID")
+    return sha256(("FR_FINANCE_OCI_NETWORK_V1\0"+compartment+"\0"+vcn+"\0"+subnet).encode("ascii")).hexdigest()
 
 
 def _data(response: object) -> list[dict]:
@@ -95,7 +108,8 @@ def _list(query: Callable[[tuple[str,...]],object], command: tuple[str,...]) -> 
 
 
 def inspect_live_oci_inventory(*,tenancy_id: str, region: str,
-                               query: Callable[[tuple[str,...]],object]) -> OCIInventorySummary:
+                               query: Callable[[tuple[str,...]],object],
+                               relocated_staging: bool = False) -> OCIInventorySummary:
     """Provide an OCI CLI JSON reader; no external read means no actual proof."""
     if not _ocid(tenancy_id,"tenancy") or region != TARGET_REGION:
         raise OCIInventoryBlocked("OCI_TENANCY_OR_REGION_DENIED")
@@ -113,8 +127,15 @@ def inspect_live_oci_inventory(*,tenancy_id: str, region: str,
     if folder is None:
         raise OCIInventoryBlocked("OCI_STAGING_COMPARTMENT_NOT_FOUND")
 
+    if type(relocated_staging) is not bool:
+        raise OCIInventoryBlocked("OCI_NETWORK_SCOPE_INVALID")
+    if relocated_staging and folder.get("compartment-id") != tenancy_id:
+        raise OCIInventoryBlocked("OCI_STAGING_PARENT_MISMATCH")
     root_vcns=_list(query,("network","vcn","list",
         "--compartment-id",tenancy_id,"--all"))
+    if relocated_staging and any(r.get("display-name")==TARGET_VCN and r.get("lifecycle-state")!="TERMINATED"
+                                 for r in root_vcns):
+        raise OCIInventoryBlocked("OCI_ROOT_NETWORK_CONFLICT")
     vcn=_match_one(root_vcns,TARGET_VCN,"AVAILABLE","vcn")
     if vcn:
         subnets=_list(query,("network","subnet","list",
@@ -127,6 +148,25 @@ def inspect_live_oci_inventory(*,tenancy_id: str, region: str,
         subnet_status="AVAILABLE" if len(found)==1 else "MISSING"
     else:
         subnet_status="NOT_CHECKED"
+
+    staging_vcn_status = staging_subnet_status = "NOT_CHECKED"
+    identity = ""
+    if relocated_staging:
+        # M42690: explicitly require the relocated pair; never fall back to root.
+        stage_id = folder["id"]
+        stage_vcns = _list(query,("network","vcn","list","--compartment-id",stage_id,"--all"))
+        selected = _match_one(stage_vcns,TARGET_VCN,"AVAILABLE","vcn")
+        if selected is None or selected.get("compartment-id") != stage_id:
+            raise OCIInventoryBlocked("OCI_STAGING_VCN_NOT_VERIFIED")
+        subnets = _list(query,("network","subnet","list","--compartment-id",stage_id,
+                               "--vcn-id",selected["id"],"--all"))
+        found = [row for row in subnets if row.get("display-name")==TARGET_SUBNET
+                 and row.get("lifecycle-state")=="AVAILABLE"]
+        if (len(found)!=1 or found[0].get("compartment-id")!=stage_id
+                or found[0].get("vcn-id")!=selected["id"]):
+            raise OCIInventoryBlocked("OCI_STAGING_SUBNET_NOT_VERIFIED")
+        identity = relocated_network_identity(stage_id,selected["id"],found[0].get("id"))
+        staging_vcn_status = staging_subnet_status = "AVAILABLE"
 
     root_machines=_list(query,("compute","instance","list",
         "--compartment-id",tenancy_id,"--all"))
@@ -151,4 +191,7 @@ def inspect_live_oci_inventory(*,tenancy_id: str, region: str,
         staging_instances_running=running,staging_instances_provisioning=provisioning,
         staging_vaults_active=active,staging_vm_present=running>0,
         observations_from_live_api=True,
+        network_location="STAGING" if relocated_staging else "ROOT",
+        staging_vcn=staging_vcn_status,staging_subnet=staging_subnet_status,
+        network_identity=identity,
     )

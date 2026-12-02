@@ -189,3 +189,130 @@ def test_no_cloud_writes_finance_or_live_enrollment_in_scripts():
         assert forbidden not in code+netcode
     assert "OCI_DEPLOYMENT_AUTHORIZED=NO" in code
     assert "PIX_REAL=OFF" in code
+
+
+# M42690 — relocated OCI network; legacy root behavior remains unchanged.
+from app.oci_staging_live_inventory import inspect_live_oci_inventory, OCIInventoryBlocked
+from app.oci_existing_network_audit import inspect_existing_root_network, NetworkAuditBlocked
+from test_m37312_m37316_oci_existing_network_ci import data as network_fixture
+
+COMP="ocid1.compartment.oc1.."+"b"*25
+
+def relocated_inventory_query(*, root_conflict=False, wrong_scope=False, wrong_parent=False):
+    calls=[]
+    vcn="ocid1.vcn.oc1.sa-saopaulo-1."+"b"*25
+    def query(cmd):
+        calls.append(cmd)
+        key=cmd[:3]
+        if key==("iam","region-subscription","list"):
+            rows=[{"region-name":"sa-saopaulo-1","is-home-region":True,"status":"READY"}]
+        elif key==("iam","compartment","list"):
+            rows=[{"id":COMP,"name":"fr-finance-staging","lifecycle-state":"ACTIVE",
+                   "compartment-id":COMP if wrong_parent else TEN}]
+        elif key==("network","vcn","list"):
+            rows=[] if cmd[4]==TEN and not root_conflict else [
+                {"id":vcn,"display-name":"FR Finance","lifecycle-state":"AVAILABLE",
+                 "compartment-id":TEN if wrong_scope else COMP}]
+        elif key==("network","subnet","list"):
+            assert cmd[4]==COMP and cmd[6]==vcn
+            rows=[{"id":"ocid1.subnet.oc1.sa-saopaulo-1."+"c"*25,
+                   "display-name":"FR Finance","lifecycle-state":"AVAILABLE",
+                   "vcn-id":vcn,"compartment-id":COMP}]
+        elif key==("compute","instance","list"):
+            rows=[] if cmd[4]==TEN else [
+                {"id":"ocid1.instance.oc1.sa-saopaulo-1."+"d"*25,"lifecycle-state":"RUNNING"}]
+        elif cmd[:4]==("kms","management","vault","list"):
+            rows=[]
+        else:
+            raise AssertionError("unexpected read")
+        return {"data":rows}
+    return query,calls
+
+def relocated_network_query(*, drift=None, conflict=False):
+    fixture=network_fixture()
+    vcn=fixture[("network","vcn","list")]["data"][0]["id"]
+    calls=[]
+    for key,envelope in fixture.items():
+        rows=envelope["data"] if type(envelope["data"]) is list else [envelope["data"]]
+        for row in rows:
+            row["compartment-id"]=TEN if key==drift else COMP
+            if key != ("network","vcn","list"):
+                row["vcn-id"]=vcn
+    def query(cmd):
+        calls.append(cmd)
+        if cmd[:3]==("network","vcn","list") and cmd[4]==TEN:
+            return fixture[cmd[:3]] if conflict else {"data":[]}
+        if cmd[2]=="list":
+            assert cmd[4]==COMP
+        return fixture[cmd[:3]]
+    return query,calls
+
+def test_m42690_join_relocated_inventory_and_network():
+    iq,ic=relocated_inventory_query()
+    nq,nc=relocated_network_query()
+    inventory=inspect_live_oci_inventory(tenancy_id=TEN,region="sa-saopaulo-1",
+                                         query=iq,relocated_staging=True)
+    network=inspect_existing_root_network(TEN,"sa-saopaulo-1",nq,staging_compartment_id=COMP)
+    report=assess_staging_readiness(inventory,network)
+    assert inventory.root_vcn=="MISSING" and inventory.staging_vcn=="AVAILABLE"
+    assert inventory.staging_subnet=="AVAILABLE" and network.network_location=="STAGING"
+    assert inventory.network_identity==network.network_identity
+    assert report.staging_running==1
+    assert "OCI_STAGING_RUNNING_VM_ABSENT" not in report.blockers
+    assert "OCI_HTTPS_443_INGRESS_NOT_PREPARED" in report.blockers
+    assert "OCI_DATABASE_TLS_RLS_NOT_VERIFIED" in report.blockers
+    assert not report.deploy_authorized and not report.real_pix_authorized
+    assert len(ic)==8 and len(nc)==6
+    with pytest.raises(ReleaseReadinessBlocked):
+        assess_staging_readiness(inventory,net())
+    with pytest.raises(ReleaseReadinessBlocked):
+        assess_staging_readiness(inventory,replace(network,network_identity="0"*64))
+
+@pytest.mark.parametrize("kwargs,reason",[
+    ({"root_conflict":True},"OCI_ROOT_NETWORK_CONFLICT"),
+    ({"wrong_scope":True},"OCI_STAGING_VCN_NOT_VERIFIED"),
+    ({"wrong_parent":True},"OCI_STAGING_PARENT_MISMATCH"),
+])
+def test_m42690_inventory_drift_denied(kwargs,reason):
+    query,_=relocated_inventory_query(**kwargs)
+    with pytest.raises(OCIInventoryBlocked,match=reason):
+        inspect_live_oci_inventory(tenancy_id=TEN,region="sa-saopaulo-1",
+                                   query=query,relocated_staging=True)
+
+@pytest.mark.parametrize("key",[
+    ("network","vcn","list"),("network","subnet","list"),
+    ("network","route-table","get"),("network","internet-gateway","list"),
+    ("network","security-list","get"),
+])
+def test_m42690_cross_compartment_resources_denied(key):
+    query,_=relocated_network_query(drift=key)
+    with pytest.raises(NetworkAuditBlocked,match="OCI_NETWORK_SCOPE_MISMATCH"):
+        inspect_existing_root_network(TEN,"sa-saopaulo-1",query,staging_compartment_id=COMP)
+
+def test_m42690_root_decoy_denied():
+    query,_=relocated_network_query(conflict=True)
+    with pytest.raises(NetworkAuditBlocked,match="OCI_ROOT_NETWORK_CONFLICT"):
+        inspect_existing_root_network(TEN,"sa-saopaulo-1",query,staging_compartment_id=COMP)
+
+
+def test_m42690_cli_relocated_mode_uses_same_identity(monkeypatch,capsys):
+    m=_script()
+    iq,_=relocated_inventory_query()
+    nq,_=relocated_network_query()
+    monkeypatch.setattr(m,"read_cli_identity",lambda:(TEN,"sa-saopaulo-1"))
+    monkeypatch.setattr(m,"_run",iq)
+    monkeypatch.setattr(m,"_sdk_query",lambda client,oci,cmd:nq(cmd))
+    class NoRetry: pass
+    sdk=SimpleNamespace(
+        config=SimpleNamespace(from_file=lambda **kw:{"tenancy":TEN,"region":"sa-saopaulo-1"}),
+        core=SimpleNamespace(VirtualNetworkClient=lambda *a,**kw:object()),
+        retry=SimpleNamespace(NoneRetryStrategy=NoRetry),
+    )
+    monkeypatch.setitem(sys.modules,"oci",sdk)
+    assert m.main(relocated_staging=True)==0
+    output=capsys.readouterr().out
+    assert "OCI_NETWORK_LOCATION=STAGING" in output
+    assert "OCI_STAGING_VM_RUNNING=1" in output
+    assert "OCI_DEPLOYMENT_AUTHORIZED=NO" in output
+    assert "OCI_BLOCKER=OCI_HTTPS_443_INGRESS_NOT_PREPARED" in output
+    assert "ocid1." not in output

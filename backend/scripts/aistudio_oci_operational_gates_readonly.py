@@ -23,13 +23,14 @@ from aistudio_oci_live_inventory_readonly import read_cli_identity,_run
 from aistudio_oci_existing_network_readonly import _sdk_query
 
 
-def main()->int:
+def main(*, relocated_staging: bool = False)->int:
     print("=== FR FINANCE OCI M37322 READ ONLY OPERATIONAL GATES ===")
     try:
         import oci
         tenancy,region=read_cli_identity()
         inventory=inspect_live_oci_inventory(
             tenancy_id=tenancy,region=region,query=_run,
+            **({"relocated_staging":True} if relocated_staging else {}),
         )
         cfg=oci.config.from_file(
             file_location=str(Path(os.environ.get(
@@ -41,9 +42,18 @@ def main()->int:
         client=oci.core.VirtualNetworkClient(
             cfg,timeout=(5,30),retry_strategy=oci.retry.NoneRetryStrategy(),
         )
+        scope = {}
+        if relocated_staging:
+            from app.oci_staging_live_inventory import _list, _match_one, TARGET_COMPARTMENT
+            rows = _list(_run,("iam","compartment","list","--compartment-id",tenancy,"--all"))
+            folder = _match_one(rows,TARGET_COMPARTMENT,"ACTIVE","compartment",name_field="name")
+            if folder is None or folder.get("compartment-id")!=tenancy:
+                raise ReleaseReadinessBlocked("OCI_STAGING_PARENT_MISMATCH")
+            scope = {"staging_compartment_id":folder["id"]}
         network=inspect_existing_root_network(
             tenancy_id=tenancy,region=region,
             query=lambda cmd:_sdk_query(client,oci,cmd),
+            **scope,
         )
         report=assess_staging_readiness(inventory,network)
     except (OCIInventoryBlocked,NetworkAuditBlocked,ReleaseReadinessBlocked) as exc:
@@ -66,6 +76,7 @@ def main()->int:
     print("OCI_M37322_STATUS=READ_ONLY_PASS")
     print("OCI_REGION="+report.region)
     print("OCI_NETWORK_STATE="+network.state)
+    print("OCI_NETWORK_LOCATION="+network.network_location)
     print("OCI_ROOT_VM_RUNNING="+str(report.root_running))
     print("OCI_STAGING_VM_RUNNING="+str(report.staging_running))
     print("OCI_STAGING_VM_PROVISIONING="+str(report.staging_provisioning))
@@ -90,4 +101,8 @@ def main()->int:
 
 
 if __name__=="__main__":
-    raise SystemExit(main())
+    import argparse
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--relocated-staging", action="store_true")
+    args=parser.parse_args()
+    raise SystemExit(main(relocated_staging=args.relocated_staging))

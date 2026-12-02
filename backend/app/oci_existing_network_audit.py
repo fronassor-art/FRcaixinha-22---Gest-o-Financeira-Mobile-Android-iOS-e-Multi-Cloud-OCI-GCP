@@ -43,6 +43,8 @@ class NetworkReport:
     deployment_authorized: bool = False
     real_pix_authorized: bool = False
     mutations_performed: bool = False
+    network_location: str = "ROOT"
+    network_identity: str = ""
 
 
 def _blocked(reason: str):
@@ -145,15 +147,27 @@ def _port_exposed(rule: dict, port: int, *, any_external: bool=False) -> bool:
     return rng["min"] <= port <= rng["max"]
 
 
-def inspect_existing_root_network(tenancy_id: str, region: str, query: Callable) -> NetworkReport:
-    """Perform exact read-only query sequence for the existing root network."""
+def inspect_existing_root_network(tenancy_id: str, region: str, query: Callable, *,
+                                  staging_compartment_id: str | None = None) -> NetworkReport:
+    """Read root network, or explicitly scoped relocated staging network."""
     if not _ocid(tenancy_id,"tenancy") or region!=REGION:
         _blocked("OCI_NETWORK_REGION_OR_TENANCY_DENIED")
+    stage = staging_compartment_id is not None
+    if stage and (not _ocid(staging_compartment_id,"compartment") or staging_compartment_id==tenancy_id):
+        _blocked("OCI_NETWORK_SCOPE_INVALID")
+    scope = staging_compartment_id if stage else tenancy_id
+    if stage:
+        root_rows = _json(query,("network","vcn","list","--compartment-id",tenancy_id,"--all"),list_mode=True)
+        if any(row.get("display-name")==VCN_NAME and row.get("lifecycle-state")!="TERMINATED"
+               for row in root_rows):
+            _blocked("OCI_ROOT_NETWORK_CONFLICT")
     vcn_rows=_json(query,("network","vcn","list",
-        "--compartment-id",tenancy_id,"--all"),list_mode=True)
+        "--compartment-id",scope,"--all"),list_mode=True)
     vcn=_unique(vcn_rows,VCN_NAME,"vcn")
     if vcn is None:
         _blocked("OCI_NETWORK_VCN_NOT_FOUND")
+    if stage and vcn.get("compartment-id")!=scope:
+        _blocked("OCI_NETWORK_SCOPE_MISMATCH")
     cidr=vcn.get("cidr-blocks")
     if cidr is None:
         cidr=[vcn.get("cidr-block")]
@@ -162,11 +176,13 @@ def inspect_existing_root_network(tenancy_id: str, region: str, query: Callable)
         _blocked("OCI_NETWORK_VCN_CIDR_UNSAFE_OR_MISSING")
 
     subnets=_json(query,("network","subnet","list",
-        "--compartment-id",tenancy_id,"--vcn-id",vcn["id"],"--all"),list_mode=True)
+        "--compartment-id",scope,"--vcn-id",vcn["id"],"--all"),list_mode=True)
     subnet=_unique([r for r in subnets if r.get("vcn-id")==vcn["id"]],
                    SUBNET_NAME,"subnet")
     if subnet is None:
         _blocked("OCI_NETWORK_SUBNET_NOT_FOUND")
+    if stage and subnet.get("compartment-id")!=scope:
+        _blocked("OCI_NETWORK_SCOPE_MISMATCH")
     if not _private_cidr(subnet.get("cidr-block")):
         _blocked("OCI_NETWORK_SUBNET_CIDR_UNSAFE_OR_MISSING")
     public_flag=subnet.get("prohibit-public-ip-on-vnic")
@@ -185,11 +201,13 @@ def inspect_existing_root_network(tenancy_id: str, region: str, query: Callable)
                    "--rt-id",route_id),list_mode=False)
     if r.get("id")!=route_id or r.get("lifecycle-state")!="AVAILABLE":
         _blocked("OCI_NETWORK_ROUTE_TABLE_INVALID")
+    if stage and (r.get("compartment-id")!=scope or r.get("vcn-id")!=vcn["id"]):
+        _blocked("OCI_NETWORK_SCOPE_MISMATCH")
     rules=r.get("route-rules")
     if type(rules) is not list or len(rules)>200:
         _blocked("OCI_NETWORK_ROUTE_TABLE_INVALID")
     gwrows=_json(query,("network","internet-gateway","list",
-        "--compartment-id",tenancy_id,"--vcn-id",vcn["id"],"--all"),list_mode=True)
+        "--compartment-id",scope,"--vcn-id",vcn["id"],"--all"),list_mode=True)
     gwids=set()
     for g in gwrows:
         if (g.get("vcn-id")==vcn["id"]
@@ -197,6 +215,8 @@ def inspect_existing_root_network(tenancy_id: str, region: str, query: Callable)
                 and g.get("is-enabled") is True):
             if not _ocid(g.get("id"),"internetgateway"):
                 _blocked("OCI_NETWORK_GATEWAY_INVALID")
+            if stage and g.get("compartment-id")!=scope:
+                _blocked("OCI_NETWORK_SCOPE_MISMATCH")
             gwids.add(g["id"])
     to_igw=False
     for rule in rules:
@@ -213,6 +233,8 @@ def inspect_existing_root_network(tenancy_id: str, region: str, query: Callable)
                          "--security-list-id",sid),list_mode=False)
         if sec.get("id")!=sid or sec.get("lifecycle-state")!="AVAILABLE":
             _blocked("OCI_NETWORK_SECURITY_LIST_INVALID")
+        if stage and (sec.get("compartment-id")!=scope or sec.get("vcn-id")!=vcn["id"]):
+            _blocked("OCI_NETWORK_SCOPE_MISMATCH")
         items=sec.get("ingress-security-rules")
         if type(items) is not list or len(items)>500 or any(type(x) is not dict for x in items):
             _blocked("OCI_NETWORK_SECURITY_LIST_INVALID")
@@ -237,6 +259,13 @@ def inspect_existing_root_network(tenancy_id: str, region: str, query: Callable)
         state="NETWORK_HTTPS_INGRESS_NOT_PREPARED"
     else:
         state="NETWORK_ONLY_NO_VM_OR_PUBLIC_TLS_PROOF"
+    identity = ""
+    if stage:
+        from .oci_staging_live_inventory import relocated_network_identity, OCIInventoryBlocked
+        try:
+            identity = relocated_network_identity(scope,vcn["id"],subnet["id"])
+        except (OCIInventoryBlocked,KeyError):
+            _blocked("OCI_NETWORK_IDENTITY_INVALID")
     return NetworkReport(
         region=region,state=state,vcn="AVAILABLE",subnet="AVAILABLE",
         vcn_private_ipv4=True,subnet_private_ipv4=True,
@@ -245,4 +274,5 @@ def inspect_existing_root_network(tenancy_id: str, region: str, query: Callable)
         security_lists_checked=len(sec_ids),public_tcp_80_rule_present=p80,
         public_tcp_443_rule_present=p443,public_tcp_22_rule_present=p22,
         public_db_port_exposure=db,
+        network_location="STAGING" if stage else "ROOT",network_identity=identity,
     )

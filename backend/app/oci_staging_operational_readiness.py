@@ -5,6 +5,7 @@ Use only with OCIInventorySummary and NetworkReport produced by live reads.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+import re
 
 from .oci_existing_network_audit import NetworkReport
 from .oci_staging_live_inventory import OCIInventorySummary
@@ -48,8 +49,16 @@ def assess_staging_readiness(
             or inventory.region != "sa-saopaulo-1"
             or network.region != inventory.region
             or inventory.staging_compartment!="ACTIVE"
-            or inventory.root_vcn!="AVAILABLE"
-            or inventory.root_subnet!="AVAILABLE"
+            or inventory.network_location != network.network_location
+            or inventory.network_location not in ("ROOT","STAGING")
+            or (inventory.network_location=="ROOT" and
+                (inventory.root_vcn!="AVAILABLE" or inventory.root_subnet!="AVAILABLE"))
+            or (inventory.network_location=="STAGING" and
+                (inventory.root_vcn!="MISSING" or inventory.root_subnet!="NOT_CHECKED"
+                 or inventory.staging_vcn!="AVAILABLE" or inventory.staging_subnet!="AVAILABLE"
+                 or type(inventory.network_identity) is not str
+                 or re.fullmatch(r"[0-9a-f]{64}",inventory.network_identity) is None
+                 or inventory.network_identity!=network.network_identity))
             or network.vcn!="AVAILABLE"
             or network.subnet!="AVAILABLE"):
         raise ReleaseReadinessBlocked("OCI_LIVE_EVIDENCE_INCOMPLETE")
