@@ -85,7 +85,8 @@ def test_tenant_license_is_admin_only_and_scoped(db):
     assert good.json()["preparations"][0]["status"]=="PENDING_PAYMENT"
     assert wrong.status_code==403
     assert len(db.queries)==1
-    assert db.queries[0][1]==(uuid.UUID(TENANT_A),)
+    assert db.queries[0][1]==(uuid.UUID(TENANT_A),uuid.UUID(ADMIN_ID))
+    assert "tenant_id=$1 AND admin_user_id=$2" in db.queries[0][0]
 
 
 def test_member_cannot_access_tenant_license_but_can_read_own_acceptances(db):
@@ -99,7 +100,9 @@ def test_member_cannot_access_tenant_license_but_can_read_own_acceptances(db):
     assert own.json()['contracts'][0]['kind']=='TENANT_MEMBERSHIP'
     assert elsewhere.status_code==403
     assert len(db.queries)==1
-    assert db.queries[0][1]==(uuid.UUID(MEMBER_ID),uuid.UUID(TENANT_A))
+    assert db.queries[0][1]==(uuid.UUID(MEMBER_ID),uuid.UUID(TENANT_A),'TENANT_MEMBER')
+    assert "a.user_id=$1" in db.queries[0][0]
+    assert "($3::text='TENANT_ADMIN' AND a.tenant_id IS NULL" in db.queries[0][0]
 
 
 def test_master_does_not_inherit_tenant_contract_access(db):
@@ -108,3 +111,17 @@ def test_master_does_not_inherit_tenant_contract_access(db):
         r=client.get(f'/api/v1/tenants/{TENANT_A}/my-contracts')
     assert r.status_code==403
     assert db.queries==[]
+
+
+def test_same_identity_contract_readback_uses_active_role(db):
+    # Same identity and tenant; the session role is the deciding SQL bind,
+    # not a client-selected role or the identity's other memberships.
+    with TestClient(app) as client:
+        for role in ('TENANT_ADMIN','TENANT_MEMBER'):
+            app.dependency_overrides[get_current_session]=lambda role=role:actor(ADMIN_ID,role,TENANT_A)
+            result=client.get(f'/api/v1/tenants/{TENANT_A}/my-contracts')
+            assert result.status_code==200,result.text
+    assert len(db.queries)==2
+    assert db.queries[0][0]==db.queries[1][0]
+    assert db.queries[0][1]==(uuid.UUID(ADMIN_ID),uuid.UUID(TENANT_A),'TENANT_ADMIN')
+    assert db.queries[1][1]==(uuid.UUID(ADMIN_ID),uuid.UUID(TENANT_A),'TENANT_MEMBER')
