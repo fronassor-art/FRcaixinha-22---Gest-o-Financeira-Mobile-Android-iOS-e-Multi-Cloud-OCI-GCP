@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app.annual_consent import CycleConsentDenied
 from app.m42710_cycle_consent_transaction_candidate import (
     ENV,ConsentIntent,intent_message,record_consent_ci,review_operation_ci,change_membership_ci,
-    _db_uuid,_lock,_snapshot,_now,_operation,_review,
+    _db_uuid,_lock,_snapshot,_now,_operation,_review,review_original_operation_ci,
 )
 
 async def denied(awaitable,reason=None):
@@ -144,6 +144,67 @@ async def main():
                 task.cancel()
                 await asyncio.gather(task,return_exceptions=True)
         print("M42710_LOCK_CONTENTION=PASS")
+        # M42720: bind the same consent engine to original schema rows.
+        # Only disposable fixtures, never a real cycle or financial transition.
+        t5,c5,l5,k5,i5=await seed()
+        row=await a.fetchrow("SELECT * FROM public.m42710_scope WHERE tenant=$1 AND cycle=$2",t5,c5)
+        admin,am=row["admin_user"],row["admin_member"]
+        # Set exact legacy calendar boundaries, before any signatures exist.
+        dates=await a.fetchrow("""SELECT (clock_timestamp() AT TIME ZONE 'America/Belem')::date-2 AS start,
+            (clock_timestamp() AT TIME ZONE 'America/Belem')::date+2 AS finish""")
+        await a.execute("""UPDATE public.m42710_scope SET
+            starts_at=$3::date::timestamp AT TIME ZONE 'America/Belem',
+            ends_before=($4::date+1)::timestamp AT TIME ZONE 'America/Belem'
+            WHERE tenant=$1 AND cycle=$2""",t5,c5,dates["start"],dates["finish"])
+        await a.execute("""UPDATE public.m42710_members SET active_since=
+            $3::date::timestamp AT TIME ZONE 'America/Belem' WHERE tenant=$1 AND cycle=$2""",
+            t5,c5,dates["start"])
+        await denied(review_original_operation_ci(a,t5,c5,l5,"APPROVAL"),"M42720_ORIGINAL_OPERATION")
+        for idx,user in enumerate((admin,i5.actor)):
+            await a.execute("""INSERT INTO public.users(id,email,full_name,cpf,phone)
+                VALUES($1,$2,'CI M42720',$3,'000000000')""",
+                user,f"m42720-{idx}-{user}@example.invalid",f"9272000000{idx}")
+        await a.execute("""INSERT INTO public.tenants(id,display_name,contracting_party_id,admin_user_id)
+            VALUES($1,'CI M42720','CI-M42720',$2)""",t5,admin)
+        for member,user,role in ((am,admin,"TENANT_ADMIN"),(i5.member,i5.actor,"TENANT_MEMBER")):
+            await a.execute("""INSERT INTO public.memberships(id,tenant_id,user_id,role)
+                VALUES($1,$2,$3,$4)""",member,t5,user,role)
+        await a.execute("""INSERT INTO public.cycles(id,tenant_id,year,start_date,end_date,settlement_date)
+            VALUES($1,$2,extract(year from $3::date)::int,$3,$4,$4)""",
+            c5,t5,dates["start"],dates["finish"])
+        policy=uuid4()
+        await a.execute("""INSERT INTO public.policies(id,tenant_id,cycle_id,contribution_per_quota)
+            VALUES($1,$2,$3,150.00)""",policy,t5,c5)
+        await a.execute("""INSERT INTO public.loans(id,tenant_id,cycle_id,borrower_membership_id,
+            policy_id,is_admin_loan,principal,monthly_rate,term_months,monthly_payment,last_payment,total_interest)
+            VALUES($1,$2,$3,$4,$5,true,150.00,0,1,150.00,150.00,0)""",l5,t5,c5,am,policy)
+        assert await record(a,k5,i5)=="RECORDED_CI_NOT_AUTHORIZED"
+        await a.execute("UPDATE public.loans SET principal=151 WHERE id=$1",l5)
+        await denied(review_original_operation_ci(a,t5,c5,l5,"APPROVAL"),"M42720_ORIGINAL_OPERATION")
+        await a.execute("UPDATE public.loans SET principal=150 WHERE id=$1",l5)
+        await a.execute("UPDATE public.memberships SET status='SUSPENSA' WHERE id=$1",i5.member)
+        await denied(review_original_operation_ci(a,t5,c5,l5,"APPROVAL"),"M42720_ORIGINAL_ROSTER")
+        await a.execute("UPDATE public.memberships SET status='ATIVA' WHERE id=$1",i5.member)
+        # Legacy status roundtrip cannot prove generation. Invalidate and
+        # explicitly obtain fresh synthetic consent rather than reuse it.
+        await change_membership_ci(a,t5,c5,i5.member,False)
+        await change_membership_ci(a,t5,c5,i5.member,True)
+        await denied(record(a,k5,i5),"M42710_ACTOR")
+        assert await record(a,k5,replace(i5,request=uuid4(),generation=3,revision=3,head=1))=="RECORDED_CI_NOT_AUTHORIZED"
+        assert (await review_original_operation_ci(a,t5,c5,l5,"APPROVAL"))[0]=="RECORDED_CI_NOT_AUTHORIZED"
+        assert await a.fetchval("SELECT status FROM public.loans WHERE id=$1",l5)=="SOLICITADO"
+        await denied(review_original_operation_ci(a,t5,c5,l5,"RESERVATION"),"M42720_ORIGINAL_OPERATION")
+        # Simulate legacy phase change only in the fixture; bridge must not
+        # change loan status itself or create a financial reserve.
+        await a.execute("UPDATE public.loans SET status='APROVADO' WHERE id=$1",l5)
+        assert (await review_original_operation_ci(a,t5,c5,l5,"RESERVATION"))[0]=="RECORDED_CI_NOT_AUTHORIZED"
+        await a.execute("UPDATE public.loans SET status='RESERVADO' WHERE id=$1",l5)
+        assert (await review_original_operation_ci(a,t5,c5,l5,"PAYOUT"))[0]=="RECORDED_CI_NOT_AUTHORIZED"
+        assert await a.fetchval("SELECT status FROM public.loans WHERE id=$1",l5)=="RESERVADO"
+        assert await a.fetchval("SELECT count(*) FROM public.m42710_receipts WHERE loan=$1 AND real_authorized",l5)==0
+        await denied(review_original_operation_ci(low,t5,c5,l5,"APPROVAL"),"M42710_DISPOSABLE_ONLY")
+        print("M42720_ORIGINAL_SCHEMA_BINDING=PASS")
+        print("M42720_ORIGINAL_FINANCIAL_WRITES_BY_BRIDGE=NONE")
         # ACL and immutable history.
         for table in ("scope","members","events","operations","receipts","suspensions"):
             name="public.m42710_"+table

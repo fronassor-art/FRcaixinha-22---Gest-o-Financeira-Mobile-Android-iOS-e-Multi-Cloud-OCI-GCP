@@ -211,7 +211,67 @@ def _receipt(row,op):
         row["checked_at"],row["previous"],row["digest"])
 
 
-async def review_operation_ci(conn,tenant,cycle,loan,stage):
+async def _bind_original_operation_ci(conn, row, op, stage):
+    """Compare candidate evidence against actual legacy rows in disposable CI.
+
+    Table SHARE locks deliberately prevent phantom members and uncoordinated
+    legacy writes in this rehearsal. They are NOT a production lock design.
+    Original tables remain read-only here. The legacy schema has no trusted
+    cycle membership generation or signature version; matching rows alone
+    cannot establish those facts or authorize a real financial operation.
+    """
+    await _guard(conn)
+    await conn.execute("""LOCK TABLE public.tenants, public.cycles,
+        public.memberships, public.users, public.loans, public.policies
+        IN SHARE MODE""")
+    original = await conn.fetchrow("""SELECT t.admin_user_id,
+        c.start_date::timestamp AT TIME ZONE 'America/Belem' AS starts_at,
+        (c.end_date + 1)::timestamp AT TIME ZONE 'America/Belem' AS ends_before,
+        l.borrower_membership_id, l.principal, l.status, l.is_admin_loan
+        FROM public.loans l
+        JOIN public.cycles c ON c.id=l.cycle_id AND c.tenant_id=l.tenant_id
+        JOIN public.tenants t ON t.id=l.tenant_id
+        JOIN public.policies p ON p.id=l.policy_id AND p.tenant_id=l.tenant_id
+            AND p.cycle_id=l.cycle_id AND p.status='ACTIVE'
+        WHERE l.tenant_id=$1 AND l.cycle_id=$2 AND l.id=$3
+            AND t.status='ATIVO' AND c.status='ABERTO'""",
+        op.tenant_id, op.cycle_id, op.loan_id)
+    expected_status = {"APPROVAL":"SOLICITADO", "RESERVATION":"APROVADO",
+                       "PAYOUT":"RESERVADO"}[stage]
+    if (original is None or original["admin_user_id"] != row["admin_user"]
+            or original["borrower_membership_id"] != op.admin_membership_id
+            or original["principal"] * 100 != op.principal_cents
+            or original["starts_at"] != row["starts_at"]
+            or original["ends_before"] != row["ends_before"]
+            or original["status"] != expected_status
+            or not original["is_admin_loan"]):
+        raise CycleConsentDenied("M42720_ORIGINAL_OPERATION")
+    roster = await conn.fetch("""SELECT m.id, m.user_id, m.role, u.status
+        FROM public.memberships m JOIN public.users u ON u.id=m.user_id
+        WHERE m.tenant_id=$1 AND m.status='ATIVA' ORDER BY m.id""", op.tenant_id)
+    candidates = await conn.fetch("""SELECT member,actor
+        FROM public.m42710_members WHERE tenant=$1 AND cycle=$2 AND active
+        ORDER BY member""", op.tenant_id, op.cycle_id)
+    # Never silently omit a suspended identity, unknown role or duplicate
+    # identity. Tenant-wide legacy membership is only a conservative proxy.
+    if (not roster or any(m["status"] != "ACTIVE" for m in roster)
+            or len({m["user_id"] for m in roster}) != len(roster)
+            or any(m["role"] != ("TENANT_ADMIN" if m["id"] == op.admin_membership_id
+                                 else "TENANT_MEMBER") for m in roster)
+            or {(m["id"],m["user_id"]) for m in roster}
+               != {(m["member"],m["actor"]) for m in candidates}
+            or (op.admin_membership_id, row["admin_user"]) not in
+               {(m["id"],m["user_id"]) for m in roster}):
+        raise CycleConsentDenied("M42720_ORIGINAL_ROSTER")
+
+
+async def review_original_operation_ci(conn, tenant, cycle, loan, stage):
+    """Persist candidate receipts only after original-schema binding in CI."""
+    return await review_operation_ci(conn, tenant, cycle, loan, stage,
+                                     _bind_original=True)
+
+
+async def review_operation_ci(conn,tenant,cycle,loan,stage,*,_bind_original=False):
     """Derive scope and principal from locked storage; commit evidence or suspension.
     
     A committed synthetic receipt never authorizes a financial operation.
@@ -229,6 +289,8 @@ async def review_operation_ci(conn,tenant,cycle,loan,stage):
         if ((op.tenant_id,op.cycle_id,op.loan_id)!=(tenant,cycle,loan)
                 or op.admin_membership_id!=_db_uuid(row["admin_member"])):
             raise CycleConsentDenied("M42710_OPERATION")
+        if _bind_original is True:
+            await _bind_original_operation_ci(conn,row,op,stage)
         args=(tenant,cycle,loan)
         if await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM public.m42710_suspensions
             WHERE tenant=$1 AND cycle=$2 AND loan=$3)""",*args):
