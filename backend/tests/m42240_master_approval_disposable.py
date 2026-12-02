@@ -297,7 +297,7 @@ def require_issued_challenge(conn,c,now,*,required):
         raise ApprovalDenied("M42600_ISSUANCE")
 
 
-def approve_candidate(conn, c, *, bearer, password, possession, review, require_issued=False, decision="APPROVED"):
+def approve_candidate(conn, c, *, bearer, password, possession, review, require_issued=False, decision="APPROVED", origin=None):
     """Trusted synthetic executor: atomic transition + audit, never activation."""
     attest(conn)
     if decision not in ("APPROVED","REVOKED") or (decision=="REVOKED" and not require_issued):
@@ -305,6 +305,8 @@ def approve_candidate(conn, c, *, bearer, password, possession, review, require_
     validate_proof_shape(c,bearer,password,possession,review)
     with conn.transaction():
         row=locked_approval_row(conn,c)
+        if origin is not None:
+            origin(conn,c,bearer)
         verified_at=db_now(conn)
         digest,event_hash=verify_locked_approval(
             c,row,now=verified_at,bearer=bearer,password=password,

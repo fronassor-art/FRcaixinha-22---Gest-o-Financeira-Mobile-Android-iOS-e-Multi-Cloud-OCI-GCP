@@ -99,16 +99,16 @@ def attest(conn):
     prior_attest(conn)
 
 
-def reserve_attempt(c, bearer):
+def reserve_attempt(c, bearer, *, origin=None):
     """Separate committed transaction: failed proof cannot refund its budget.
     Only an actual active Master session may consume its actor's budget.
     Fixed window is a CI parameter; no production abuse policy is inferred.
     """
     message(c,"MASTER_POSSESSION")
-    reserve_identity_attempt(c,bearer)
+    reserve_identity_attempt(c,bearer,origin=origin)
 
 
-def reserve_identity_attempt(c,bearer,*,receipt=False):
+def reserve_identity_attempt(c,bearer,*,receipt=False,origin=None):
     # Fixed internal table choice, never supplied via HTTP. Receipt has no
     # password verification and cannot consume or extend mutation allowance.
     table="receipt_budget" if receipt else "attempt_budget"
@@ -128,6 +128,8 @@ def reserve_identity_attempt(c,bearer,*,receipt=False):
             if (row is None or row[1]<=now or not hmac.compare_digest(
                     row[0],sha256(bearer.encode("ascii")).hexdigest())):
                 raise ApprovalDenied("M42250_SESSION")
+            if origin is not None:
+                origin(conn,c,bearer)
             # All sessions for the same actor serialize on the identity row.
             used=conn.execute(f"""
                 SELECT window_start,attempts,last_seen
@@ -401,15 +403,17 @@ def test_m42580_stale_proof_after_reactivation_consumes_budget(sample):
     unchanged(c)
 
 
-def issue_approval(intent, *, bearer, password, signature, require_context=False):
+def issue_approval(intent, *, bearer, password, signature, require_context=False, origin=None):
     """Server-derived challenge, same persistent Master attempt budget.
     Only the CI fixture; one issuance per request, no expiry renewal.
     """
     issuance_message(intent,bearer)
-    reserve_identity_attempt(intent,bearer)
+    reserve_identity_attempt(intent,bearer,origin=origin)
     with connect() as conn:
         with conn.transaction():
             row=locked_approval_row(conn,intent)
+            if origin is not None:
+                origin(conn,intent,bearer)
             now=db_now(conn)
             intent_digest=verify_issuance(intent,row,now=now,bearer=bearer,password=password,
                                           signature=signature,verify_password=HASHER.verify)
@@ -450,11 +454,11 @@ def issue_approval(intent, *, bearer, password, signature, require_context=False
     return c
 
 
-def redeem_approval(c, *, bearer, password, possession, review):
-    reserve_attempt(c,bearer)
+def redeem_approval(c, *, bearer, password, possession, review, origin=None):
+    reserve_attempt(c,bearer,origin=origin)
     with connect() as conn:
         return approve_candidate(conn,c,bearer=bearer,password=password,possession=possession,
-                                 review=review,require_issued=True)
+                                 review=review,require_issued=True,origin=origin)
 
 
 @pytest.fixture
@@ -597,13 +601,15 @@ def test_m42600_issuance_append_only(issuance_sample,mutation):
     assert redeem_approval(c,**proofs(sample,c))=="APPROVED_SYNTHETIC_ONLY"
 
 
-def obtain_approval_context(intent,*,bearer,password,signature):
+def obtain_approval_context(intent,*,bearer,password,signature,origin=None):
     """Authenticated, budgeted context read and append-only nonce claim in CI."""
     context_message(intent,bearer)
-    reserve_identity_attempt(intent,bearer)
+    reserve_identity_attempt(intent,bearer,origin=origin)
     with connect() as conn:
         with conn.transaction():
             row=locked_approval_row(conn,intent)
+            if origin is not None:
+                origin(conn,intent,bearer)
             now=db_now(conn)
             digest=verify_context(intent,row,now=now,bearer=bearer,password=password,
                                   signature=signature,verify_password=HASHER.verify)
@@ -838,16 +844,16 @@ def test_m42610_context_expiry_rolls_back(issuance_sample,monkeypatch):
     unchanged(c)
 
 
-def revoke_pending(c,*,bearer,password,possession,review):
-    reserve_attempt(c,bearer)
+def revoke_pending(c,*,bearer,password,possession,review,origin=None):
+    reserve_attempt(c,bearer,origin=origin)
     with connect() as conn:
         return approve_candidate(conn,c,bearer=bearer,password=password,possession=possession,
-                                 review=review,require_issued=True,decision="REVOKED")
+                                 review=review,require_issued=True,decision="REVOKED",origin=origin)
 
 
-def recover_receipt(c,*,nonce,expires,bearer,signature):
+def recover_receipt(c,*,nonce,expires,bearer,signature,origin=None):
     payload=receipt_message(c,nonce,expires,bearer)
-    reserve_identity_attempt(c,bearer,receipt=True)
+    reserve_identity_attempt(c,bearer,receipt=True,origin=origin)
     with connect() as conn:
         with conn.transaction():
             # Same lock order as mutation. Only terminal decision evidence;
@@ -859,6 +865,8 @@ def recover_receipt(c,*,nonce,expires,bearer,signature):
                 raise ApprovalDenied("M42620_NOT_COMMITTED")
             decision=current[0]
             row=locked_approval_row(conn,c,expected_state=decision)
+            if origin is not None:
+                origin(conn,c,bearer)
             event=conn.execute("""SELECT revision,challenge,actor,reviewer,command_digest,previous_hash,event_hash
                FROM m42240.audit WHERE request_id=%s AND revision=%s FOR UPDATE""",
                (c.request,c.revision+1)).fetchone()
@@ -1016,13 +1024,15 @@ def test_m42620_receipt_claim_append_only(master_http,issuance_sample,mode):
     assert check_receipt(c,*state(c))
 
 
-def recover_pending(intent,*,nonce,expires,bearer,signature):
+def recover_pending(intent,*,nonce,expires,bearer,signature,origin=None):
     recovery_message(intent,nonce,expires,bearer)
     # Share the existing read budget and nonce ledger with terminal receipts.
-    reserve_identity_attempt(intent,bearer,receipt=True)
+    reserve_identity_attempt(intent,bearer,receipt=True,origin=origin)
     with connect() as conn:
         with conn.transaction():
             row=locked_approval_row(conn,intent)
+            if origin is not None:
+                origin(conn,intent,bearer)
             now=db_now(conn)
             digest=verify_recovery(intent,row,nonce=nonce,expires=expires,now=now,
                                    bearer=bearer,signature=signature)
@@ -1223,10 +1233,10 @@ def test_m42630_recovery_does_not_extend_validity(master_http,issuance_sample,st
 from app.m42539_master_approval_core import historical_receipt_message, verify_historical_receipt
 
 
-def recover_historical(c,*,session,nonce,expires,bearer,password,signature):
+def recover_historical(c,*,session,nonce,expires,bearer,password,signature,origin=None):
     historical_receipt_message(c,session,nonce,expires,bearer)
     current=replace(c,session=session)
-    reserve_identity_attempt(current,bearer,receipt=True)
+    reserve_identity_attempt(current,bearer,receipt=True,origin=origin)
     with connect() as conn:
         with conn.transaction():
             lock_identities(conn,c.master,c.reviewer,c.candidate)
@@ -1241,6 +1251,9 @@ def recover_historical(c,*,session,nonce,expires,bearer,password,signature):
             if status not in (("APPROVED",),("REVOKED",)):
                 raise ApprovalDenied("M42640_NOT_TERMINAL")
             row=locked_approval_row(conn,current,expected_state=status[0])
+            if origin is not None:
+                origin(conn,current,bearer)
+                origin(conn,c,None,historical=True)
             event=conn.execute("""SELECT revision,challenge,actor,reviewer,command_digest,previous_hash,event_hash
                 FROM m42240.audit WHERE request_id=%s AND revision=%s FOR UPDATE""",
                 (c.request,c.revision+1)).fetchone()

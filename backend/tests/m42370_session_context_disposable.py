@@ -2455,3 +2455,221 @@ def test_m42650_credential_change_serializes_session_issuance(http_client,enroll
     # A stale signed login challenge cannot revive or transfer its authority.
     with connect() as conn:
         assert conn.execute("SELECT count(*) FROM m42240.session WHERE actor=%s AND NOT revoked",(actor,)).fetchone()==(0,)
+
+
+# M42660: stricter composition of existing CI-only candidates. No real issuer,
+# signer, registry, production route, or schema. Legacy fixtures remain for
+# regression; this composition requires pinned issuance evidence on all paths.
+def m42660_origin(registry,conn,command,bearer,*,historical=False):
+    from app.m42539_master_approval_core import ApprovalDenied
+    from app.m42500_issuance_candidate import issuance_digest
+    from app.m42430_security_evidence_candidate import EvidenceDenied
+    from app.m42490_locked_evidence_candidate import LockedEvidence
+    gate()
+    attest(conn)
+    lock_identities(conn,command.master)
+    evidence=registry.get(command.session)
+    if type(evidence) is not LockedEvidence or evidence.pin.session!=command.session:
+        raise ApprovalDenied("M42660_ORIGIN_REGISTRY")
+    row=conn.execute("""SELECT b.actor,b.nonce,b.role,b.tenant,b.grant_id,b.request_id,
+        b.revision,b.generation,b.expiry,b.intent_digest,b.context_hash,
+        q.actor,q.intent_digest,q.context_hash,q.created,q.deadline,h.claimed_at,
+        p.session_id,p.binding,r.session_id,r.binding,s.actor,s.role,s.expiry,s.revoked
+        FROM m42240.scoped_session_binding b
+        JOIN m42240.session s ON s.id=b.session_id
+        JOIN m42240.login_challenge q ON q.nonce=b.nonce
+        JOIN m42240.login_challenge_claim h ON h.nonce=q.nonce
+        JOIN m42240.login_challenge_session o ON o.nonce=q.nonce AND o.session_id=s.id
+        JOIN m42240.m42500_issuance_pin p ON p.nonce=q.nonce
+        JOIN m42240.m42500_issuance_receipt r ON r.nonce=q.nonce
+        WHERE s.id=%s FOR UPDATE OF s""",(command.session,)).fetchone()
+    if (not row or row[0]!=command.master or row[2]!="MASTER"
+            or row[11:14]!=(row[0],row[9],row[10])
+            or not row[14]<=row[16]<row[15]<=row[8]
+            or row[17]!=command.session or row[19]!=command.session
+            or row[18]!=row[20] or row[21:24]!=(command.master,"MASTER",row[8])):
+        raise ApprovalDenied("M42660_ORIGIN_CHAIN")
+    c=SessionIntent(*row[:9])
+    try:
+        if (sha256(canonical(c)).hexdigest()!=row[9]
+                or issuance_digest(evidence,c)!=row[18]):
+            raise ApprovalDenied("M42660_ORIGIN_DIGEST")
+        if historical:
+            # Only the original terminal receipt can use this branch.
+            # Never treat a revoked/expired session as a live authorization.
+            if bearer is not None or not (row[24] or db_now(conn)>=row[8]):
+                raise ApprovalDenied("M42660_ORIGIN_HISTORY")
+            if row[24] and not conn.execute("SELECT 1 FROM m42240.session_revocation_event WHERE session_id=%s",
+                                           (command.session,)).fetchone():
+                raise ApprovalDenied("M42660_ORIGIN_REVOCATION")
+            return
+        verify_session(conn,c,command.session,bearer)
+        _,_,_,keys=context(conn,c,include_keys=True)
+        evidence.verify(keys,command.session,lambda scope:m42430_export(conn,scope))
+    except (RecoveryDenied,EvidenceDenied) as exc:
+        raise ApprovalDenied("M42660_ORIGIN_DENIED") from exc
+
+
+@pytest.fixture
+def m42660_master():
+    from functools import partial
+    from fastapi.testclient import TestClient
+    from app.m42390_http_session_candidate import create_master_ci_app
+    import m42250_master_security_disposable as master
+    registry={}
+    origin=partial(m42660_origin,registry)
+    with TestClient(create_master_ci_app(
+        context=partial(master.obtain_approval_context,origin=origin),
+        issue=partial(master.issue_from_context,origin=origin),
+        redeem=partial(master.redeem_approval,origin=origin),
+        revoke=partial(master.revoke_pending,origin=origin),
+        receipt=partial(master.recover_receipt,origin=origin),
+        recover=partial(master.recover_pending,origin=origin),
+        history=partial(master.recover_historical,origin=origin)),
+        base_url="https://testserver") as client:
+        yield client,registry
+
+
+def m42660_login(http_client,base,registry,*,mode="pinned"):
+    from fastapi.testclient import TestClient
+    from app.m42390_http_session_candidate import create_ci_app
+    original,key,_,_,password=base[0]
+    with connect() as conn: now=db_now(conn)
+    intent=SessionIntent(original.master,uuid4(),"MASTER",None,None,None,0,0,now+90)
+    data=http_challenge(http_client,(intent,key,password))
+    evidence,authorities=m42500_fixture(data)
+    if mode=="plain":
+        session=http_login(http_client,data)
+    else:
+        with TestClient(create_ci_app(issue=request_challenge,
+                redeem=lambda *a:m42500_redeem(evidence,*a),
+                session_action=lambda *a:m42490_action(evidence,*a)),
+                base_url="https://testserver") as client:
+            session=http_login(client,data)
+    if mode!="missing_registry":
+        registry[session[0]]=evidence
+    return session,authorities
+
+
+def m42660_rebind(base,session):
+    from m42240_master_approval_disposable import approval_epochs,approval_authenticators
+    c,key,reviewer,_,password=base[0]
+    c=replace(c,session=session[0])
+    with connect() as conn:
+        with conn.transaction():
+            lock_identities(conn,c.master,c.reviewer,c.candidate)
+            c=replace(c,epochs=approval_epochs(conn,c),authenticator_context=approval_authenticators(conn,c))
+    return (c,key,reviewer,session[1],password),replace(base[1],session=session[0],nonce=uuid4(),
+        epochs=c.epochs,authenticator_context=c.authenticator_context)
+
+
+from m42250_master_security_disposable import issuance_sample
+
+
+@pytest.mark.parametrize("decision",["APPROVED","REVOKED"])
+def test_m42660_pinned_origin_full_approval(m42660_master,http_client,issuance_sample,decision):
+    import m42250_master_security_disposable as m
+    client,registry=m42660_master
+    session,_=m42660_login(http_client,issuance_sample,registry)
+    data=m42660_rebind(issuance_sample,session)
+    intent=m.http_context(client,data)
+    assert m.recover_http(client,data,m.original_context(data)).status_code==200
+    c=m.http_issue(client,data,intent)
+    assert m.recover_http(client,data,intent).status_code==200
+    path="/redeem" if decision=="APPROVED" else "/revoke"
+    body=m.http_redeem_body(data,c) if decision=="APPROVED" else m.revoke_body(data,c)
+    result=client.post(m.MASTER_PREFIX+path,json=body,headers=m.master_header(data))
+    assert result.status_code==200
+    receipt=client.post(m.MASTER_PREFIX+"/receipt",json=m.receipt_body(data,c),headers=m.master_header(data))
+    assert receipt.status_code==200 and receipt.json()["receipt"]["decision"]==decision
+    assert m.count(c)==3
+    assert m.state(c)[0][0]==decision
+
+
+@pytest.mark.parametrize("mode",["legacy","plain","missing_registry","witness_down","credential_restore","wrong_bearer"])
+def test_m42660_unproven_origin_denied(m42660_master,http_client,issuance_sample,mode):
+    import m42250_master_security_disposable as m
+    client,registry=m42660_master
+    data=issuance_sample
+    if mode!="legacy":
+        session,authorities=m42660_login(http_client,data,registry,mode=mode)
+        data=m42660_rebind(data,session)
+        if mode=="witness_down": authorities["identity"][5].mode="down"
+        elif mode=="credential_restore":
+            with connect() as conn:
+                with conn.transaction():
+                    conn.execute("UPDATE m42240.identity SET active=false WHERE id=%s",(data[0][0].master,))
+                    conn.execute("UPDATE m42240.identity SET active=true WHERE id=%s",(data[0][0].master,))
+        elif mode=="wrong_bearer":
+            c,a,b,_,pw=data[0]
+            data=((c,a,b,"0"*64,pw),data[1])
+    result=client.post(m.MASTER_PREFIX+"/context",json=m.context_body(data),headers=m.master_header(data))
+    m.http_denied(result)
+    c=data[0][0]
+    assert m.count(c)==0 and m.context_claim_count(c)==0
+    m.unchanged(c)
+
+
+@pytest.mark.parametrize("stage",["context","issue","redeem","recover_context","recover_issue","receipt"])
+def test_m42660_origin_rechecked_after_budget(m42660_master,http_client,issuance_sample,monkeypatch,stage):
+    import m42250_master_security_disposable as m
+    client,registry=m42660_master
+    session,_=m42660_login(http_client,issuance_sample,registry)
+    data=m42660_rebind(issuance_sample,session)
+    c=data[0][0]
+    intent=m.http_context(client,data) if stage!="context" else None
+    if stage in ("redeem","recover_issue","receipt"):
+        c=m.http_issue(client,data,intent)
+    if stage=="receipt":
+        assert client.post(m.MASTER_PREFIX+"/redeem",json=m.http_redeem_body(data,c),
+                           headers=m.master_header(data)).status_code==200
+    before=m.state(c)
+    reserve=m.reserve_identity_attempt
+    def revoke_after_budget(*args,**kwargs):
+        reserve(*args,**kwargs)
+        with connect() as conn:
+            conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(session[0],))
+    monkeypatch.setattr(m,"reserve_identity_attempt",revoke_after_budget)
+    if stage=="context":
+        path,body="/context",m.context_body(data)
+    elif stage=="issue":
+        path,body="/issue",m.http_issue_body(data,intent)
+    elif stage=="redeem":
+        path,body="/redeem",m.http_redeem_body(data,c)
+    elif stage=="recover_context":
+        path,body="/recover-context",m.pending_recovery_body(data,m.original_context(data))
+    elif stage=="recover_issue":
+        path,body="/recover-issue",m.pending_recovery_body(data,intent)
+    else:
+        path,body="/receipt",m.receipt_body(data,c)
+    m.http_denied(client.post(m.MASTER_PREFIX+path,json=body,headers=m.master_header(data)))
+    assert m.state(c)==before
+    with connect() as conn:
+        assert m42420_revocation_count(conn,session[0])==1
+        assert conn.execute("SELECT count(*) FROM m42240.receipt_claim WHERE request_id=%s",(c.request,)).fetchone()==(0,)
+
+
+@pytest.mark.parametrize("mode",["pinned","legacy_new","missing_old_registry"])
+def test_m42660_history_requires_two_issued_origins(m42660_master,http_client,issuance_sample,mode):
+    import m42250_master_security_disposable as m
+    client,registry=m42660_master
+    first,_=m42660_login(http_client,issuance_sample,registry)
+    data=m42660_rebind(issuance_sample,first)
+    c=m.http_issue(client,data,m.http_context(client,data))
+    assert client.post(m.MASTER_PREFIX+"/redeem",json=m.http_redeem_body(data,c),
+                       headers=m.master_header(data)).status_code==200
+    before=m.state(c)
+    with connect() as conn:
+        conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(first[0],))
+    if mode=="legacy_new":
+        second=m.m42640_session(c)
+    else:
+        second,_=m42660_login(http_client,issuance_sample,registry)
+    if mode=="missing_old_registry":
+        registry.pop(first[0])
+    result,_,_=m.m42650_history_http(client,data,c,*second)
+    if mode=="pinned":
+        assert result.status_code==200 and result.json()["receipt"]["decision"]=="APPROVED"
+    else:
+        m.http_denied(result)
+    assert m.state(c)==before
