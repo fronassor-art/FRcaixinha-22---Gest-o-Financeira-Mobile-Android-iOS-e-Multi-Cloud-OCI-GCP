@@ -148,6 +148,187 @@ def readback_payload(row):
     except (KeyError, TypeError, ValueError):
         raise HTTPException(503,"Resultado transacional não confirmado.") from None
 
+
+# M42853: financial readback is a documentary projection of the existing SQL
+# ledger contract, not an independent source of balance or payment authority.
+# Fail closed before serialization; do not retry, repair or write any result.
+def _financial_invalid():
+    raise HTTPException(503, "Resultado financeiro inconsistente; revisão necessária.")
+
+
+def _financial_fields(row, names):
+    if type(row) is not dict or set(row) != set(names.split()):
+        _financial_invalid()
+
+
+def _financial_int(row, name):
+    value = row.get(name)
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        _financial_invalid()
+    return value
+
+
+def _financial_id(value, expected=None):
+    try:
+        identifier = UUID(str(value))
+        if identifier.int == 0 or (expected is not None and identifier != expected):
+            raise ValueError()
+    except (ValueError, TypeError, AttributeError):
+        _financial_invalid()
+    return identifier
+
+
+def _financial_false(row, *fields):
+    if any(row.get(name) is not False for name in fields):
+        _financial_invalid()
+
+
+def _financial_null(row, *fields):
+    if any(name not in row or row[name] is not None for name in fields):
+        _financial_invalid()
+
+
+def _financial_scope(row, tenant, cycle, *, member=None, admin=False):
+    _financial_id(row.get("tenant_id"), tenant)
+    _financial_id(row.get("cycle_id"), cycle)
+    _financial_id(row.get("user_id"))
+    if row.get("role") not in (("TENANT_ADMIN",) if admin else ("TENANT_ADMIN", "TENANT_MEMBER")):
+        _financial_invalid()
+    if member is not None:
+        _financial_id(row.get("membership_id"), member)
+
+
+def _financial_summary(row, cycle, *, member=False):
+    common = "cycle_id obligation_cents paid_cents manual_pending_cents contested_receipts bank_reconciled"
+    _financial_fields(row, common + (" membership_id" if member else
+                      " manual_documented_cents member_capital_documented_cents"))
+    _financial_id(row["cycle_id"], cycle)
+    due, paid, pending = (_financial_int(row, k) for k in
+                         ("obligation_cents", "paid_cents", "manual_pending_cents"))
+    _financial_int(row, "contested_receipts")
+    _financial_false(row, "bank_reconciled")
+    if paid > due or pending > due - paid:
+        _financial_invalid()
+    if member:
+        _financial_id(row["membership_id"])
+    else:
+        cash = _financial_int(row, "manual_documented_cents")
+        capital = _financial_int(row, "member_capital_documented_cents")
+        if capital != paid or cash > capital:
+            _financial_invalid()
+    return row
+
+
+def _financial_reserves(row):
+    _financial_fields(row, "documented_cents contested_cents reserved_cents "
+                      "unreserved_documented_cents reserve_deficit_cents bank_available_cents "
+                      "bank_reconciled payout_authorized")
+    d, c, r, free, deficit, bank = (_financial_int(row, k) for k in
+        ("documented_cents", "contested_cents", "reserved_cents",
+         "unreserved_documented_cents", "reserve_deficit_cents", "bank_available_cents"))
+    _financial_false(row, "bank_reconciled", "payout_authorized")
+    if bank != 0 or free != max(d-c-r, 0) or deficit != max(r+c-d, 0):
+        _financial_invalid()
+    return row
+
+
+def _financial_expenses(row, tenant, cycle):
+    _financial_fields(row, "tenant_id user_id role cycle_id pending_cents documented_cents "
+                      "reversed_cents bank_reconciled profit_eligible production_authorized")
+    _financial_scope(row, tenant, cycle, admin=True)
+    for name in ("pending_cents", "documented_cents", "reversed_cents"):
+        _financial_int(row, name)
+    _financial_false(row, "bank_reconciled", "profit_eligible", "production_authorized")
+    return row
+
+
+def _financial_closing(row, tenant, cycle, cutoff):
+    _financial_scope(row, tenant, cycle, admin=True)
+    _financial_false(row, "cutoff_approved", "eligibility_decided", "bank_reconciled",
+                     "payout_authorized", "production_authorized")
+    _financial_null(row, "realized_revenue_cents", "recognized_loss_cents", "eligible_net_profit_cents",
+                    "admin_distribution_cents", "member_distribution_cents")
+    if (row.get("basis") != "DOCUMENTARY_CLOSING_REVIEW_CURRENT_EVIDENCE"
+            or row.get("cutoff_exclusive") != cutoff.isoformat()):
+        _financial_invalid()
+    admin, member, capital, cash, expense, contested, reserved, deficit, count, outside = (
+        _financial_int(row, k) for k in ("admin_bps", "member_bps", "current_capital_cents",
+        "current_documented_cash_cents", "current_documented_expense_cents", "contested_receipt_cents",
+        "reserved_cents", "reserve_deficit_cents", "journal_transactions", "journal_at_or_after_cutoff"))
+    for key in ("admitted_members", "capital_at_cutoff_cents", "pending_expense_cents",
+                "reversed_expense_cents", "pending_receipt_cents"):
+        _financial_int(row, key)
+    if (admin + member != 10000 or cash + expense != capital
+            or deficit != max(reserved + contested - cash, 0) or outside > count):
+        _financial_invalid()
+    return row
+
+
+def _financial_reconciliation(row, tenant, cycle, member):
+    _financial_scope(row, tenant, cycle, member=member)
+    _financial_false(row, "bank_reconciled", "provider_get_verified", "manual_fallback_authorized",
+                     "ledger_written", "financial_effect_applied", "payment_marked_paid", "production_authorized")
+    _financial_null(row, "provider_verified_cents", "independent_statement_cents")
+    due, paid, unpaid, pending, contested, active, active_cents, terminal = (
+        _financial_int(row, k) for k in ("obligation_cents", "manual_documented_cents", "unpaid_cents",
+        "manual_pending_cents", "manual_contested_cents", "active_pix_count", "active_pix_cents",
+        "terminal_pix_attempts"))
+    obligations, pix_obligations, overlap = (_financial_int(row, k) for k in
+        ("obligation_count", "pix_obligation_count", "historical_manual_overlap_count"))
+    if (row.get("basis") != "DOCUMENTARY_CHANNEL_REVIEW"
+            or row.get("mode") not in ("MANUAL", "MERCADO_PAGO", "HYBRID")
+            or due != paid + unpaid or pending > unpaid or active_cents > unpaid
+            or (active == 0) != (active_cents == 0)
+            or not overlap <= pix_obligations <= obligations
+            or active > pix_obligations
+            or row.get("status") != ("REVIEW_REQUIRED" if active or terminal or pending or contested
+                                     else "DOCUMENTARY_ONLY")):
+        _financial_invalid()
+    if row["mode"] == "MANUAL" and (active or terminal or pix_obligations):
+        _financial_invalid()
+    return row
+
+
+def _financial_workspace(row, tenant, cycle, offset):
+    _financial_scope(row, tenant, cycle)
+    if type(row.get("offset")) is not int or row["offset"] != offset or type(row.get("has_more")) is not bool:
+        _financial_invalid()
+    items, summary, reserves = row.get("items"), row.get("summary"), row.get("reserves")
+    if type(items) is not list or len(items) > 50 or (row["has_more"] and len(items) != 50):
+        _financial_invalid()
+    if row["role"] == "TENANT_ADMIN":
+        if row.get("membership_id") is not None:
+            _financial_invalid()
+        _financial_summary(summary, cycle)
+        _financial_reserves(reserves)
+        if summary["manual_documented_cents"] != reserves["documented_cents"]:
+            _financial_invalid()
+        own = None
+    else:
+        own = _financial_id(row.get("membership_id"))
+        if reserves is not None:
+            _financial_invalid()
+        if summary is None:
+            if items or row["has_more"]:
+                _financial_invalid()
+        else:
+            _financial_summary(summary, cycle, member=True)
+            _financial_id(summary["membership_id"], own)
+    seen = set()
+    for item in items:
+        _financial_fields(item, "contribution_id membership_id competence due_date due_cents "
+                          "paid_cents payment_status pending_manual_cents")
+        key = _financial_id(item["contribution_id"])
+        _financial_id(item["membership_id"], own)
+        due, paid, pending = (_financial_int(item, k) for k in
+                             ("due_cents", "paid_cents", "pending_manual_cents"))
+        expected = "QUITADA" if paid == due else "PARCIAL" if paid else "PENDENTE"
+        if key in seen or due == 0 or paid > due or pending > due-paid or item["payment_status"] != expected:
+            _financial_invalid()
+        seen.add(key)
+    return row
+
+
 @router.get("/capabilities")
 async def capabilities(tenant_id:UUID):
     return {"contract":"FR_FINANCE_V23_TRANSACTION_V1","available":False,"manual_receipts_enabled":False,
@@ -193,11 +374,13 @@ async def read_receipt(tenant_id:UUID,receipt_id:UUID,request:Request,conn=Depen
 
 @router.get("/cycles/{cycle_id}/financial-summary")
 async def cycle_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
-    return await call(conn.fetchrow("SELECT * FROM public.fr_v23_cycle_summary($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
+    row = await call(conn.fetchrow("SELECT * FROM public.fr_v23_cycle_summary($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
+    return _financial_summary(row, cycle_id)
 
 @router.get("/cycles/{cycle_id}/my-contributions")
 async def member_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
-    return await call(conn.fetchrow("SELECT * FROM public.fr_v23_member_summary($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
+    row = await call(conn.fetchrow("SELECT * FROM public.fr_v23_member_summary($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
+    return _financial_summary(row, cycle_id, member=True)
 
 @router.get("/cycles/{cycle_id}/members/{membership_id}/contribution-position")
 async def contribution_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,reference_date:date,request:Request,conn=Depends(unreleased_transaction)):
@@ -220,7 +403,7 @@ async def exit_request(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,p:ExitInp
 async def reconciliation_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_reconciliation_position($1,$2,$3,$4)::text AS payload",
         bearer_token(request),tenant_id,cycle_id,membership_id))
-    return readback_payload(row)
+    return _financial_reconciliation(readback_payload(row), tenant_id, cycle_id, membership_id)
 
 @router.get("/cycles/{cycle_id}/members/{membership_id}/exit-request")
 async def exit_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
@@ -232,7 +415,7 @@ async def exit_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,request:
 async def closing_basis(tenant_id:UUID,cycle_id:UUID,cutoff_exclusive:date,request:Request,conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_closing_basis($1,$2,$3,$4)::text AS payload",
         bearer_token(request),tenant_id,cycle_id,cutoff_exclusive))
-    return readback_payload(row)
+    return _financial_closing(readback_payload(row), tenant_id, cycle_id, cutoff_exclusive)
 
 @router.post("/cycles/{cycle_id}/expenses")
 async def expense_event(tenant_id:UUID,cycle_id:UUID,p:ExpenseInput,request:Request,conn=Depends(unreleased_transaction)):
@@ -243,11 +426,12 @@ async def expense_event(tenant_id:UUID,cycle_id:UUID,p:ExpenseInput,request:Requ
 async def expense_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_expense_summary($1,$2,$3)::text AS payload",
         bearer_token(request),tenant_id,cycle_id))
-    return readback_payload(row)
+    return _financial_expenses(readback_payload(row), tenant_id, cycle_id)
 
 @router.get("/cycles/{cycle_id}/reserves")
 async def read_reserves(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
-    return await call(conn.fetchrow("SELECT * FROM public.fr_v23_reserves($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
+    row = await call(conn.fetchrow("SELECT * FROM public.fr_v23_reserves($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
+    return _financial_reserves(row)
 
 @router.post("/cycles/{cycle_id}/reserves")
 async def reserve_event(tenant_id:UUID,cycle_id:UUID,p:ReservationInput,request:Request,conn=Depends(unreleased_transaction)):
@@ -262,7 +446,7 @@ async def cycle_directory(tenant_id:UUID,request:Request,offset:int=Query(0,ge=0
 @router.get("/cycles/{cycle_id}/workspace")
 async def workspace(tenant_id:UUID,cycle_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(unreleased_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload",bearer_token(request),tenant_id,cycle_id,offset))
-    return readback_payload(row)
+    return _financial_workspace(readback_payload(row), tenant_id, cycle_id, offset)
 
 @router.get("/form-options")
 async def document_options(tenant_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(unreleased_transaction)):
