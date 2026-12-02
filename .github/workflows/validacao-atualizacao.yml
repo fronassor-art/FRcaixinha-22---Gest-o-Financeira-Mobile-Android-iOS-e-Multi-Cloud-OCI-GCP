@@ -1425,6 +1425,124 @@ jobs:
           cache: npm
       - name: Dependências TypeScript fixadas para ponte de formulários CI
         run: npm ci
+      - name: M42855 — ensaio estrutural aditivo V2.3 com rollback, PG18 descartavel
+        env:
+          GITHUB_ACTIONS: 'true'
+          FRCAIXINHA_CI_ISOLATED: '1'
+          PIX_REAL: 'OFF'
+          PAGAMENTOS_REAIS: 'OFF'
+          ATIVACAO_REAL: 'OFF'
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: ci-test-only
+          PGDATABASE: frcaixinha_ci
+        run: |
+          python -B - <<'PY'
+          # Rehearse the structural subset, not the original Termux envelope.
+          # No original backup, credentials, cluster or application data.
+          import hashlib, os, re, subprocess
+          from pathlib import Path
+          expected = dict(GITHUB_ACTIONS="true", FRCAIXINHA_CI_ISOLATED="1",
+                          PGHOST="127.0.0.1", PGPORT="5432", PGUSER="postgres",
+                          PGPASSWORD="ci-test-only", PGDATABASE="frcaixinha_ci",
+                          PIX_REAL="OFF", PAGAMENTOS_REAIS="OFF", ATIVACAO_REAL="OFF")
+          if any(os.getenv(k) != v for k, v in expected.items()):
+              raise SystemExit("M42855_DISPOSABLE_ONLY")
+          def sql(q, failure=None):
+              p = subprocess.run(["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1"],
+                                 input=q, text=True, capture_output=True)
+              if failure is not None:
+                  if p.returncode == 0 or failure not in p.stderr:
+                      raise RuntimeError("M42855_EXPECTED_FAILURE_MISSING")
+              elif p.returncode:
+                  raise RuntimeError(p.stderr)
+              return p.stdout.strip()
+          identity = "SELECT current_database()='frcaixinha_ci' AND session_user='postgres' AND current_user='postgres' AND inet_server_addr()='127.0.0.1'::inet AND inet_server_port()=5432 AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999;"
+          assert sql(identity) == "t"
+          raw = Path("backend/tests/sql/m41320_v23_candidate_ci_only.sql").read_bytes()
+          assert hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()=="243d7fd1ae841f85f9531118855741956151ad75"
+          source=raw.decode()
+          tables=list(re.finditer(r"CREATE TABLE public\.(fr_v23_\w+)\s*\([\s\S]*?\n\);",source))
+          indexes=re.findall(r"CREATE UNIQUE INDEX fr_v23_(?:renewal_open_predecessor|expense_reference)\b[^;]+;",source)
+          names=[m.group(1) for m in tables]
+          assert len(names)==len(set(names))==20 and len(indexes)==2
+          roles=["frcaixinha_app_role","frcaixinha_auth_role","frcaixinha_verifier_role",
+                 "frcaixinha_pg18_app","frcaixinha_pg18_auth","frcaixinha_pg18_verifier"]
+          role_sql=",".join(roles)
+          name_array="ARRAY["+",".join("'"+n+"'" for n in names)+"]"
+          role_array="ARRAY["+",".join("'"+n+"'" for n in roles)+"]"
+          key="ALTER TABLE public.contributions ADD UNIQUE(id,tenant_id,cycle_id);"
+          key_exists="SELECT count(*) FROM pg_constraint WHERE conrelid='public.contributions'::regclass AND pg_get_constraintdef(oid)='UNIQUE (id, tenant_id, cycle_id)';"
+          objects="SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND left(c.relname,7)='fr_v23_';"
+          functions="SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND left(p.proname,7)='fr_v23_';"
+          def unchanged():
+              assert sql(objects)==sql(functions)==sql(key_exists)=="0"
+          unchanged()
+          # CI baseline may lack the composite cycle key already present in
+          # the original catalog M42850. Supply it only inside this rollback.
+          fixture="""DO $f$ BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid='public.cycles'::regclass
+            AND i.indisunique AND i.indisvalid AND i.indpred IS NULL
+            AND i.indexprs IS NULL AND i.indnkeyatts=2
+            AND (SELECT array_agg(a.attname::text ORDER BY k.ord)
+                 FROM unnest(i.indkey) WITH ORDINALITY k(attnum,ord)
+                 JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
+                 WHERE k.ord<=i.indnkeyatts)=ARRAY['id','tenant_id'])
+          THEN ALTER TABLE public.cycles ADD UNIQUE(id,tenant_id); END IF;
+          END $f$;"""
+          body=key+"\n"+"\n".join(m.group() for m in tables)+"\n"+"\n".join(indexes)
+          for n in names:
+              body+=f"\nALTER TABLE public.{n} ENABLE ROW LEVEL SECURITY;\nALTER TABLE public.{n} FORCE ROW LEVEL SECURITY;\nREVOKE ALL ON TABLE public.{n} FROM PUBLIC,{role_sql};"
+          validation=f"""DO $v$ DECLARE t text[]:={name_array}; rnames text[]:={role_array};
+          BEGIN
+          IF (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname='public' AND c.relkind='r' AND c.relname::text=ANY(t)
+             AND c.relrowsecurity AND c.relforcerowsecurity AND c.relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))<>20
+             THEN RAISE EXCEPTION 'M42855_RLS'; END IF;
+          IF (SELECT count(*) FROM pg_roles WHERE rolname::text=ANY(rnames))<>6
+             THEN RAISE EXCEPTION 'M42855_ROLES'; END IF;
+          IF EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname::text=ANY(rnames)
+            AND (r.rolsuper OR r.rolbypassrls OR pg_has_role(r.oid,current_user,'MEMBER')
+            OR EXISTS (SELECT 1 FROM pg_roles p WHERE (p.rolsuper OR p.rolbypassrls)
+              AND pg_has_role(r.oid,p.oid,'MEMBER'))))
+             THEN RAISE EXCEPTION 'M42855_ESCALATION'; END IF;
+          IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN pg_roles r
+             WHERE n.nspname='public' AND c.relname::text=ANY(t) AND r.rolname::text=ANY(rnames)
+             AND (has_table_privilege(r.oid,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+             OR has_any_column_privilege(r.oid,c.oid,'SELECT,INSERT,UPDATE,REFERENCES')))
+             THEN RAISE EXCEPTION 'M42855_PRIVILEGE'; END IF;
+          IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+             CROSS JOIN LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+             WHERE n.nspname='public' AND c.relname::text=ANY(t) AND a.grantee<>c.relowner)
+             THEN RAISE EXCEPTION 'M42855_ACL'; END IF;
+          IF EXISTS (SELECT 1 FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid
+             JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname::text=ANY(t))
+             THEN RAISE EXCEPTION 'M42855_POLICY'; END IF;
+          IF (SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+             JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'
+             AND c.relname IN ('fr_v23_renewal_open_predecessor','fr_v23_expense_reference')
+             AND i.indisunique AND i.indisvalid AND i.indisready)<>2
+             THEN RAISE EXCEPTION 'M42855_INDEX'; END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='public.contributions'::regclass
+             AND convalidated AND pg_get_constraintdef(oid)='UNIQUE (id, tenant_id, cycle_id)')
+             THEN RAISE EXCEPTION 'M42855_KEY'; END IF;
+          IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+             WHERE n.nspname='public' AND left(p.proname,7)='fr_v23_')
+             THEN RAISE EXCEPTION 'M42855_FUNCTION'; END IF;
+          END $v$;"""
+          start="BEGIN;\nSET LOCAL search_path=pg_catalog,pg_temp;\nSET LOCAL lock_timeout='5s';\nSET LOCAL statement_timeout='120s';\n"+fixture+"\n"+body+"\n"
+          sql(start+validation+"\nROLLBACK;")
+          unchanged()
+          print("M42855_STRUCTURAL_20_RLS_2_INDEXES_KEY_ROLLBACK=PASS")
+          sql(start+"GRANT SELECT ON public.fr_v23_receipts TO frcaixinha_app_role;\n"+validation+"\nROLLBACK;", "M42855_PRIVILEGE")
+          unchanged()
+          print("M42855_UNEXPECTED_GRANT_DENIED_ROLLBACK=PASS")
+          sql(start+"ALTER TABLE public.fr_v23_receipts NO FORCE ROW LEVEL SECURITY;\n"+validation+"\nROLLBACK;", "M42855_RLS")
+          unchanged()
+          print("M42855_RLS_DRIFT_DENIED_ROLLBACK=PASS")
+          print("M42855_ORIGINAL_ENVELOPE_AND_INDEPENDENT_REVIEW=NOT_ATTESTED")
+          PY
       - name: M42800 — V2.3 na API principal, pool original e suíte transacional existente
         env:
           ENVIRONMENT: development
