@@ -3,13 +3,14 @@ import asyncio
 import os
 from dataclasses import replace
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 import asyncpg
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from app.annual_consent import CycleConsentDenied
 from app.m42710_cycle_consent_transaction_candidate import (
     ENV,ConsentIntent,intent_message,record_consent_ci,review_operation_ci,change_membership_ci,
+    _db_uuid,_lock,_snapshot,_now,
 )
 
 async def denied(awaitable,reason=None):
@@ -51,8 +52,27 @@ async def main():
         assert await record(b,k,i)=="REPLAY_HISTORICAL_CI"
         await denied(record(a,k,replace(i,decision="REVOKED")),"M42710_REPLAY_CONFLICT")
         await denied(record(a,k,replace(i,request=uuid4())),"M42710_STALE_INTENT")
+        # Regression: real driver-decoded UUIDs must become exact stdlib
+        # UUIDs before passing the strict M42700 domain boundary.
+        raw=await a.fetchval("SELECT $1::uuid",t)
+        assert type(_db_uuid(raw)) is UUID and _db_uuid(raw)==t
+        for invalid in (str(t),None,UUID(int=0),True):
+            try:
+                _db_uuid(invalid)
+            except CycleConsentDenied as e:
+                assert str(e)=="M42710_DB_UUID"
+            else:
+                raise AssertionError("M42710_DB_UUID_ACCEPTED_INVALID")
+        async with a.transaction():
+            locked=await _lock(a,t,c)
+            view=await _snapshot(a,locked,await _now(a))
+            assert all(type(x) is UUID for x in (view.scope.tenant_id,view.scope.cycle_id,
+                view.scope.admin_user_id,view.scope.admin_membership_id))
+            assert all(type(x) is UUID for m in view.members for x in (m.membership_id,m.user_id))
+            assert all(type(x) is UUID for e in view.events for x in (e.membership_id,e.actor_id))
+        print("M42711_DB_UUID_BOUNDARY=PASS")
         outcomes=await asyncio.gather(review_operation_ci(a,t,c,l,"APPROVAL"),review_operation_ci(b,t,c,l,"APPROVAL"))
-        assert {x[0] for x in outcomes}=={"RECORDED_CI_NOT_AUTHORIZED","REPLAY_CURRENT_CI_NOT_AUTHORIZED"}
+        assert {x[0] for x in outcomes}=={"RECORDED_CI_NOT_AUTHORIZED","REPLAY_CURRENT_CI_NOT_AUTHORIZED"},tuple(x[0] for x in outcomes)
         assert outcomes[0][1]==outcomes[1][1]
         assert await a.fetchval("SELECT count(*) FROM public.m42710_receipts WHERE tenant=$1 AND cycle=$2",t,c)==1
         res=await review_operation_ci(a,t,c,l,"RESERVATION")

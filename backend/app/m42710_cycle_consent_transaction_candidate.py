@@ -80,8 +80,26 @@ async def _lock(conn,tenant,cycle):
     return row
 
 
+def _db_uuid(value):
+    """Normalize typed PostgreSQL UUID columns at the trusted read boundary.
+
+    asyncpg can return its own UUID implementation. Do not change the pure
+    domain's exact-type validation or coerce external request identifiers.
+    """
+    try:
+        if not isinstance(value, UUID):
+            raise ValueError("invalid database UUID type")
+        canonical = UUID(str(value))
+        if not _uid(canonical):
+            raise ValueError("invalid database UUID")
+    except (ValueError, TypeError, AttributeError):
+        raise CycleConsentDenied("M42710_DB_UUID") from None
+    return canonical
+
+
 def _scope(row):
-    return CycleScope(row["tenant"],row["cycle"],row["admin_user"],row["admin_member"],
+    return CycleScope(*(_db_uuid(row[k]) for k in
+                        ("tenant","cycle","admin_user","admin_member")),
                       row["terms"],row["starts_at"],row["ends_before"])
 
 
@@ -161,14 +179,15 @@ async def _snapshot(conn,row,now):
     events=await conn.fetch("""SELECT * FROM public.m42710_events
         WHERE tenant=$1 AND cycle=$2 ORDER BY seq""",*args)
     return LockedCycleConsent(scope,row["revision"],
-        tuple(CycleMember(m["member"],m["actor"],m["generation"],m["active_since"]) for m in members),
-        tuple(CycleConsentEvent(scope,e["seq"],e["member"],e["actor"],e["generation"],
+        tuple(CycleMember(_db_uuid(m["member"]),_db_uuid(m["actor"]),m["generation"],m["active_since"]) for m in members),
+        tuple(CycleConsentEvent(scope,e["seq"],_db_uuid(e["member"]),_db_uuid(e["actor"]),e["generation"],
                                  e["decision"],e["occurred_at"],e["evidence"]) for e in events),now)
 
 
 def _receipt(row,op):
-    return ConsentCheckpoint(row["stage"],op["tenant"],op["cycle"],op["loan"],op["member"],
-        op["principal"],row["snapshot"],row["checked_at"],row["previous"],row["digest"])
+    return ConsentCheckpoint(row["stage"],*(_db_uuid(op[k]) for k in
+        ("tenant","cycle","loan","member")),op["principal"],row["snapshot"],
+        row["checked_at"],row["previous"],row["digest"])
 
 
 async def review_operation_ci(conn,tenant,cycle,loan,stage):
