@@ -448,6 +448,8 @@ def issue_approval(intent, *, bearer, password, signature, require_context=False
                 VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING challenge""",
                 (c.request,c.challenge,c.master,intent.nonce,digest,intent_digest,issued,expires)).fetchone()!=(challenge,):
                 raise ApprovalDenied("M42600_REPLAY")
+            if origin is not None:
+                origin(conn,intent,bearer)
             after=db_now(conn)
             if not issued<=after<expires:
                 raise ApprovalDenied("M42600_EXPIRY")
@@ -627,6 +629,8 @@ def obtain_approval_context(intent,*,bearer,password,signature,origin=None):
                 (intent.master,intent.nonce,result.nonce,intent.request,digest,intent_digest,issued,expires)
             ).fetchone()!=(result.nonce,):
                 raise ApprovalDenied("M42610_CONTEXT_REPLAY")
+            if origin is not None:
+                origin(conn,intent,bearer)
             if not issued<=db_now(conn)<expires:
                 raise ApprovalDenied("M42610_EXPIRY")
     return result
@@ -880,6 +884,8 @@ def recover_receipt(c,*,nonce,expires,bearer,signature,origin=None):
                 VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING nonce""",
                 (c.master,nonce,c.request,sha256(payload).hexdigest())).fetchone()!=(nonce,):
                 raise ApprovalDenied("M42620_RECEIPT_REPLAY")
+            if origin is not None:
+                origin(conn,c,bearer)
             if not now<=db_now(conn)<min(expires,row[10]):
                 raise ApprovalDenied("M42620_RECEIPT_EXPIRY")
     return evidence
@@ -1060,6 +1066,8 @@ def recover_pending(intent,*,nonce,expires,bearer,signature,origin=None):
                 VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING nonce""",
                 (intent.master,nonce,intent.request,digest)).fetchone()!=(nonce,):
                 raise ApprovalDenied("M42630_RECOVERY_REPLAY")
+            if origin is not None:
+                origin(conn,intent,bearer)
             if not now<=db_now(conn)<min(expires,result.expires,row[10]):
                 raise ApprovalDenied("M42630_RECOVERY_EXPIRY")
     return result
@@ -1267,6 +1275,9 @@ def recover_historical(c,*,session,nonce,expires,bearer,password,signature,origi
                 VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING nonce""",
                 (c.master,nonce,c.request,digest)).fetchone()!=(nonce,):
                 raise ApprovalDenied("M42640_HISTORY_REPLAY")
+            if origin is not None:
+                origin(conn,current,bearer)
+                origin(conn,c,None,historical=True)
             if not now<=db_now(conn)<min(expires,row[10]):
                 raise ApprovalDenied("M42640_HISTORY_EXPIRY")
     return evidence

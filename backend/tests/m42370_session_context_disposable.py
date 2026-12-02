@@ -2460,7 +2460,7 @@ def test_m42650_credential_change_serializes_session_issuance(http_client,enroll
 # M42660: stricter composition of existing CI-only candidates. No real issuer,
 # signer, registry, production route, or schema. Legacy fixtures remain for
 # regression; this composition requires pinned issuance evidence on all paths.
-def m42660_origin(registry,conn,command,bearer,*,historical=False):
+def m42660_origin(registry,conn,command,bearer,*,historical=False,strict_history=False):
     from app.m42539_master_approval_core import ApprovalDenied
     from app.m42500_issuance_candidate import issuance_digest
     from app.m42430_security_evidence_candidate import EvidenceDenied
@@ -2468,7 +2468,10 @@ def m42660_origin(registry,conn,command,bearer,*,historical=False):
     gate()
     attest(conn)
     lock_identities(conn,command.master)
-    evidence=registry.get(command.session)
+    try:
+        evidence=registry.get(command.session)
+    except EvidenceDenied:
+        raise ApprovalDenied("M42670_ORIGIN_REGISTRY") from None
     if type(evidence) is not LockedEvidence or evidence.pin.session!=command.session:
         raise ApprovalDenied("M42660_ORIGIN_REGISTRY")
     row=conn.execute("""SELECT b.actor,b.nonce,b.role,b.tenant,b.grant_id,b.request_id,
@@ -2502,6 +2505,16 @@ def m42660_origin(registry,conn,command,bearer,*,historical=False):
             if row[24] and not conn.execute("SELECT 1 FROM m42240.session_revocation_event WHERE session_id=%s",
                                            (command.session,)).fetchone():
                 raise ApprovalDenied("M42660_ORIGIN_REVOCATION")
+            if strict_history:
+                revoked=conn.execute("""SELECT e.recorded_at=o.recorded_at
+                    FROM m42240.session_revocation_event e
+                    JOIN m42240.m42500_revocation_outbox o USING(session_id)
+                    WHERE e.session_id=%s""",(command.session,)).fetchone()
+                if (row[24] and revoked!=(True,)) or (not row[24] and revoked is not None):
+                    raise ApprovalDenied("M42670_HISTORY_REVOCATION")
+                keys=(("identity",c.actor),("authenticator_state",c.actor))
+                evidence.verify(keys,command.session,lambda scope:m42430_export(conn,scope),
+                                logout_post=row[24])
             return
         verify_session(conn,c,command.session,bearer)
         _,_,_,keys=context(conn,c,include_keys=True)
@@ -2669,6 +2682,154 @@ def test_m42660_history_requires_two_issued_origins(m42660_master,http_client,is
         registry.pop(first[0])
     result,_,_=m.m42650_history_http(client,data,c,*second)
     if mode=="pinned":
+        assert result.status_code==200 and result.json()["receipt"]["decision"]=="APPROVED"
+    else:
+        m.http_denied(result)
+    assert m.state(c)==before
+
+
+# M42670 strict composition: no optional or client-supplied origin callback.
+def m42670_master_app(registry):
+    from functools import partial
+    from app.m42390_http_session_candidate import create_master_ci_app,gate_master
+    from app.m42490_locked_evidence_candidate import MasterOriginRegistry
+    import m42250_master_security_disposable as master
+    gate_master()
+    if type(registry) is not MasterOriginRegistry:
+        raise RuntimeError("M42670_REGISTRY_REQUIRED")
+    def origin(conn,command,bearer,*,historical=False):
+        return m42660_origin(registry,conn,command,bearer,historical=historical,strict_history=True)
+    return create_master_ci_app(
+        context=partial(master.obtain_approval_context,origin=origin),
+        issue=partial(master.issue_from_context,origin=origin),
+        redeem=partial(master.redeem_approval,origin=origin),
+        revoke=partial(master.revoke_pending,origin=origin),
+        receipt=partial(master.recover_receipt,origin=origin),
+        recover=partial(master.recover_pending,origin=origin),
+        history=partial(master.recover_historical,origin=origin))
+
+
+@pytest.fixture
+def m42670_master():
+    from fastapi.testclient import TestClient
+    from app.m42490_locked_evidence_candidate import MasterOriginRegistry
+    registry=MasterOriginRegistry()
+    with TestClient(m42670_master_app(registry),base_url="https://testserver") as client:
+        yield client,registry
+
+
+def test_m42670_registry_required():
+    with pytest.raises(RuntimeError,match="M42670_REGISTRY_REQUIRED"):
+        m42670_master_app({})
+
+
+@pytest.mark.parametrize("mode",["duplicate","other_session","pin_change","adapter_change","witness_key_change"])
+def test_m42670_registry_pin_integrity(m42670_master,http_client,issuance_sample,mode):
+    from app.m42430_security_evidence_candidate import EvidenceDenied
+    import m42250_master_security_disposable as m
+    client,registry=m42670_master
+    session,authorities=m42660_login(http_client,issuance_sample,registry)
+    data=m42660_rebind(issuance_sample,session)
+    evidence=registry.get(session[0])
+    if mode in ("duplicate","other_session"):
+        with pytest.raises(EvidenceDenied):
+            registry[session[0] if mode=="duplicate" else uuid4()]=evidence
+        assert client.post(m.MASTER_PREFIX+"/context",json=m.context_body(data),
+                           headers=m.master_header(data)).status_code==201
+        return
+    scope,_,_,_,_,_,store=authorities["identity"]
+    if mode=="pin_change":
+        evidence.pin=replace(evidence.pin,deployment=uuid4())
+    elif mode=="adapter_change":
+        store._witness=object()
+    else:
+        store._witness_key=bytes(32)
+    m.http_denied(client.post(m.MASTER_PREFIX+"/context",json=m.context_body(data),
+                             headers=m.master_header(data)))
+    c=data[0][0]
+    assert m.count(c)==0 and m.context_claim_count(c)==0
+    m.unchanged(c)
+
+
+@pytest.mark.parametrize("stage",["context","issue","redeem","revoke","recover_context","recover_issue","receipt","history"])
+def test_m42670_final_witness_failure_rolls_back(m42670_master,http_client,issuance_sample,monkeypatch,stage):
+    import m42250_master_security_disposable as m
+    client,registry=m42670_master
+    first,authorities=m42660_login(http_client,issuance_sample,registry)
+    data=m42660_rebind(issuance_sample,first)
+    c=data[0][0]
+    intent=m.http_context(client,data) if stage!="context" else None
+    if stage in ("redeem","revoke","recover_issue","receipt","history"):
+        c=m.http_issue(client,data,intent)
+    if stage in ("receipt","history"):
+        assert client.post(m.MASTER_PREFIX+"/redeem",json=m.http_redeem_body(data,c),
+                           headers=m.master_header(data)).status_code==200
+    active=first
+    headers=m.master_header(data)
+    if stage=="history":
+        with connect() as conn:
+            conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(first[0],))
+        active,authorities=m42660_login(http_client,issuance_sample,registry)
+        args=m.m42640_history_args(data,c,*active)
+        body={"command":m.master_wire(c),"session":str(active[0]),"nonce":str(args["nonce"]),
+              "expires":args["expires"],"password":args["password"],"signature":args["signature"].hex()}
+        path="/history"
+        headers={"Authorization":"Bearer "+active[1]}
+    elif stage=="context":
+        path,body="/context",m.context_body(data)
+    elif stage=="issue":
+        path,body="/issue",m.http_issue_body(data,intent)
+    elif stage=="redeem":
+        path,body="/redeem",m.http_redeem_body(data,c)
+    elif stage=="revoke":
+        path,body="/revoke",m.revoke_body(data,c)
+    elif stage=="recover_context":
+        path,body="/recover-context",m.pending_recovery_body(data,m.original_context(data))
+    elif stage=="recover_issue":
+        path,body="/recover-issue",m.pending_recovery_body(data,intent)
+    else:
+        path,body="/receipt",m.receipt_body(data,c)
+    before=(m.state(c),m.context_claim_count(c),m.issuance_row(c),m.count(c))
+    with connect() as conn:
+        prior=conn.execute("SELECT count(*) FROM m42240.receipt_claim WHERE request_id=%s",(c.request,)).fetchone()
+        used=conn.execute("SELECT attempts FROM m42240.receipt_budget WHERE actor=%s",(c.master,)).fetchone()
+    calls=[]
+    actual=m42660_origin
+    def fail_final(reg,conn,command,bearer,**kw):
+        if command.session==active[0] and not kw.get("historical"):
+            calls.append(command.session)
+            if len(calls)==3:
+                authorities["identity"][5].mode="down"
+        return actual(reg,conn,command,bearer,**kw)
+    monkeypatch.setitem(globals(),"m42660_origin",fail_final)
+    m.http_denied(client.post(m.MASTER_PREFIX+path,json=body,headers=headers))
+    assert len(calls)==3
+    assert (m.state(c),m.context_claim_count(c),m.issuance_row(c))==before[:3]
+    reading=stage in ("receipt","history","recover_context","recover_issue")
+    assert m.count(c)==before[3]+(0 if reading else 1)
+    with connect() as conn:
+        assert conn.execute("SELECT count(*) FROM m42240.receipt_claim WHERE request_id=%s",(c.request,)).fetchone()==prior
+        after=conn.execute("SELECT attempts FROM m42240.receipt_budget WHERE actor=%s",(c.master,)).fetchone()
+        assert after==(((used[0] if used else 0)+1,) if reading else used)
+
+
+@pytest.mark.parametrize("mode",["available","old_witness_down","old_witness_bad","old_witness_replay"])
+def test_m42670_history_checks_original_witness(m42670_master,http_client,issuance_sample,mode):
+    import m42250_master_security_disposable as m
+    client,registry=m42670_master
+    first,old=m42660_login(http_client,issuance_sample,registry)
+    data=m42660_rebind(issuance_sample,first)
+    c=m.http_issue(client,data,m.http_context(client,data))
+    assert client.post(m.MASTER_PREFIX+"/redeem",json=m.http_redeem_body(data,c),
+                       headers=m.master_header(data)).status_code==200
+    before=m.state(c)
+    with connect() as conn:
+        conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(first[0],))
+    second,_=m42660_login(http_client,issuance_sample,registry)
+    if mode!="available":
+        old["identity"][5].mode=mode.removeprefix("old_witness_")
+    result,_,_=m.m42650_history_http(client,data,c,*second)
+    if mode=="available":
         assert result.status_code==200 and result.json()["receipt"]["decision"]=="APPROVED"
     else:
         m.http_denied(result)

@@ -327,6 +327,8 @@ def approve_candidate(conn, c, *, bearer, password, possession, review, require_
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
         """,(c.request,c.revision+1,c.challenge,c.master,c.reviewer,
              digest,c.previous_hash,event_hash))
+        if origin is not None:
+            origin(conn,c,bearer)
         require_current_deadline(c,row[10],db_now(conn),not_before=before_cas)
     return decision+"_SYNTHETIC_ONLY"
 

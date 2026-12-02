@@ -101,3 +101,56 @@ class LockedEvidence:
             if actual != expected:
                 raise EvidenceDenied("M42490_HISTORY")
         return pin_digest(self.pin)
+
+
+class MasterOriginRegistry:
+    """M42670 CI registry: register a session origin once, never from HTTP.
+
+    Pins and adapter identities are captured at provisioning. This in-process
+    registry is not durable independent storage or a boundary against code
+    execution in the same process. The SQL receipt and fresh witness must
+    still be checked by the trusted executor under its transaction locks.
+    """
+    def __init__(self):
+        from threading import RLock
+        gate()
+        self._lock = RLock()
+        self._entries = {}
+
+    @staticmethod
+    def _capture(evidence):
+        if type(evidence) is not LockedEvidence:
+            raise EvidenceDenied("M42670_REGISTRY_TYPE")
+        digest = pin_digest(evidence.pin)
+        if set(evidence._stores) != {b.scope for b in evidence.pin.bindings}:
+            raise EvidenceDenied("M42670_REGISTRY_SCOPE")
+        adapters = []
+        for binding in evidence.pin.bindings:
+            store = evidence._stores[binding.scope]
+            if type(store) is not JournaledTrustStore or store._scope != binding.scope:
+                raise EvidenceDenied("M42670_REGISTRY_STORE")
+            adapters.append((binding.scope, id(store), store._genesis,
+                             id(store._backend), id(store._witness),
+                             store._witness_key, id(store._clock)))
+        return digest, tuple(adapters)
+
+    def __setitem__(self, session, evidence):
+        gate()
+        captured = self._capture(evidence)
+        if type(session) is not UUID or session != evidence.pin.session:
+            raise EvidenceDenied("M42670_REGISTRY_SESSION")
+        with self._lock:
+            if session in self._entries:
+                raise EvidenceDenied("M42670_REGISTRY_ALREADY_PINNED")
+            self._entries[session] = (evidence, captured)
+
+    def get(self, session):
+        gate()
+        with self._lock:
+            entry = self._entries.get(session)
+            if entry is None:
+                return None
+            evidence, captured = entry
+            if self._capture(evidence) != captured:
+                raise EvidenceDenied("M42670_REGISTRY_CHANGED")
+            return evidence
