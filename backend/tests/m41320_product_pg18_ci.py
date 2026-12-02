@@ -5,21 +5,29 @@ from datetime import date,datetime,timedelta,timezone
 from uuid import UUID,uuid4
 import asyncpg
 import httpx
-from fastapi import FastAPI
 from app.routers import product_v23
+from app.config import settings
+from app.database import get_db_pool, close_db_pool
+from app.v23_transaction import require_v23_runtime_release
 
 async def main():
     expected={"GITHUB_ACTIONS":"true","FRCAIXINHA_CI_ISOLATED":"1","PGHOST":"127.0.0.1","PGPORT":"5432","PGUSER":"postgres","PGPASSWORD":"ci-test-only","PGDATABASE":"frcaixinha_ci","PIX_REAL":"OFF","PAGAMENTOS_REAIS":"OFF","ATIVACAO_REAL":"OFF"}
     if any(os.getenv(k)!=v for k,v in expected.items()): raise RuntimeError("M41320_DISPOSABLE_ONLY")
     owner=await asyncpg.connect(host="127.0.0.1",port=5432,database="frcaixinha_ci",user="postgres",password="ci-test-only")
     assert await owner.fetchval("SELECT current_setting('server_version_num')::int BETWEEN 180000 AND 189999")
-    pool=await asyncpg.create_pool(host="127.0.0.1",port=5432,database="frcaixinha_ci",user="frcaixinha_pg18_app",password="ci-test-only",min_size=1,max_size=4)
-    app=FastAPI()
-    app.include_router(product_v23.router)
-    async def transaction():
-        async with pool.acquire() as conn:
-            async with conn.transaction(): yield conn
-    app.dependency_overrides[product_v23.unreleased_transaction]=transaction
+    # Exercise the existing application, middleware, /api/v1 URLs and its
+    # original pool/transaction implementation, not a second FastAPI app.
+    expected_dsn="postgresql://frcaixinha_pg18_app:ci-test-only@127.0.0.1:5432/frcaixinha_ci"
+    if os.getenv("ENVIRONMENT")!="development" or settings.DATABASE_URL!=expected_dsn or os.getenv("DATABASE_URL")!=expected_dsn:
+        raise RuntimeError("M42800_ORIGINAL_CI_DSN")
+    from app.main import app
+    pool=await get_db_pool()
+    async def isolated_ci_release():
+        # In-process test override of the release gate only. The real
+        # transaction implementation and original routes are NOT overridden.
+        return None
+    assert product_v23.unreleased_transaction not in app.dependency_overrides
+    app.dependency_overrides[require_v23_runtime_release]=isolated_ci_release
     async def user():
         u=uuid4()
         await owner.execute("INSERT INTO public.users(id,email,full_name,cpf,phone,status) VALUES($1,$2,'CI V23',$3,'+550000000000','ACTIVE')",u,f"ci-v23-{u}@example.invalid",u.hex[:14])
@@ -52,7 +60,7 @@ async def main():
             pay=await owner.fetchval("INSERT INTO public.saas_payment_intents(preparation_id,tenant_id,admin_user_id,price_version_id,expected_amount_cents,external_reference,idempotency_key,provider_payment_id,platform_collector_id,live_mode,status,paid_at,reconciled_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'123',false,'APPROVED',now(),now()) RETURNING id",prep,tenant_id,actor,price,amount,"CI-"+uuid4().hex,uuid4().hex,str(uuid4().int)[:38])
             ent=await owner.fetchval("INSERT INTO public.saas_license_entitlements(preparation_id,payment_intent_id,tenant_id,plan_tier,valid_from,valid_until) VALUES($1,$2,$3,'ESSENCIAL',now()-interval '1 day',now()+interval '30 days') RETURNING id",prep,pay,tenant_id)
             return ent,pay
-        prefix=f"/tenants/{t}/v23"
+        prefix=f"{settings.API_V1_STR}/tenants/{t}/v23"
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://ci.invalid") as client:
             cycle=dict(request_id=str(uuid4()),start="2026-12-10",first_due="2026-12-10",last_due="2027-11-10",closing="2027-12-20",quota_cents=5000,admin_bps=1300,late_days=75,late_competences=2,mode="MANUAL",document_id=str(doc))
             async def post(path,body,headers=h,status=200):
@@ -726,7 +734,7 @@ async def main():
             doc_b=await owner.fetchval("INSERT INTO public.contract_documents(document_kind,version_label,sha256,source_reference,published_at) VALUES('TENANT_MEMBERSHIP',$1,$2,'CI_M41430_B',now()) RETURNING id","CI-"+uuid4().hex,b_hash)
             admin_results=await asyncio.to_thread(exercise_admin,other_admin,other,ho["Authorization"].split()[1],doc_a,price,doc_b,a_hash,b_hash)
             for index,(new_admin,new_tenant,admin_raw) in enumerate(admin_results):
-                ap=f"/tenants/{new_tenant}/v23"
+                ap=f"{settings.API_V1_STR}/tenants/{new_tenant}/v23"
                 ah={"Authorization":"Bearer "+admin_raw}
                 form={**cycle,"request_id":str(uuid4()),"document_id":str(doc_b)}
                 denied=await client.post(ap+"/policies/preview",json=form,headers=ah)
@@ -769,7 +777,7 @@ async def main():
             race_headers=await token(race_tenant,race_admin,"TENANT_ADMIN")
             await seed_license(race_tenant,race_admin,"MONTHLY",8990)
             await owner.execute("INSERT INTO public.contract_acceptances(document_id,document_kind,user_id,tenant_id,evidence_hash,evidence_method) VALUES($1,'TENANT_MEMBERSHIP',$2,$3,$4,'CI_VERIFIED_IDENTITY')",doc,race_admin,race_tenant,"b"*64)
-            race_prefix=f"/tenants/{race_tenant}/v23"
+            race_prefix=f"{settings.API_V1_STR}/tenants/{race_tenant}/v23"
             race_form={**cycle,"request_id":str(uuid4())}
             race_preview=await client.post(race_prefix+"/policies/preview",json=race_form,headers=race_headers)
             assert race_preview.status_code==200,race_preview.text
@@ -782,6 +790,13 @@ async def main():
             await owner.execute("UPDATE public.sessions SET revoked_at=now() WHERE token_hash=encode(public.digest($1,'sha256'),'hex')",h["Authorization"].split()[1])
             await post("/manual-receipts",selected,h,403)
             await get("/form-options",h,403)
+        # The existing suite exercised the original application routes, not
+        # an alternate router or transaction override. Restore the default gate.
+        app.dependency_overrides.pop(require_v23_runtime_release,None)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://ci.invalid") as client:
+            blocked=await client.get(prefix+"/cycles",headers=h)
+            assert blocked.status_code==503 and blocked.headers["cache-control"]=="no-store"
+        print("M42800_ORIGINAL_FASTAPI_POOL_AND_TRANSACTION=PASS")
         print("M41800_CONTRIBUTION_POSITION_SCOPE_PARTIAL_REVERSE_DISTINCT_THRESHOLDS=PASS")
         print("M41700_MEMBER_PASSWORD_PROOF_SESSION_ADMISSION_SCOPE_LOGOUT=PASS")
         print("M41660_ANDROID_SELECTED_RECEIPT_CONFIRM_HTTP_PG18_DISPOSABLE=PASS")
@@ -795,7 +810,8 @@ async def main():
         print("M41400_NEW_IDENTITY_REISSUE_DUAL_PROOF_ATOMIC_CONSENT_RACE=PASS")
         print("M41410_PRELIMINARY_ADMIN_A_INDEPENDENT_SAAS_PERIODS_DRAFT_GATE_B=PASS")
     finally:
-        await pool.close()
+        app.dependency_overrides.pop(require_v23_runtime_release,None)
+        await close_db_pool()
         await owner.close()
 
 if __name__=="__main__": asyncio.run(main())

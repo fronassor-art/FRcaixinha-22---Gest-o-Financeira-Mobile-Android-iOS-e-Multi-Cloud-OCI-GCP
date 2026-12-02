@@ -1425,8 +1425,10 @@ jobs:
           cache: npm
       - name: Dependências TypeScript fixadas para ponte de formulários CI
         run: npm ci
-      - name: M41320–M41460 — V2.3 transacional, identidade, SaaS e reautenticação segregada no PG18 descartável
+      - name: M42800 — V2.3 na API principal, pool original e suíte transacional existente
         env:
+          ENVIRONMENT: development
+          DATABASE_URL: postgresql://frcaixinha_pg18_app:ci-test-only@127.0.0.1:5432/frcaixinha_ci
           GITHUB_ACTIONS: 'true'
           FRCAIXINHA_CI_ISOLATED: '1'
           PIX_REAL: 'OFF'

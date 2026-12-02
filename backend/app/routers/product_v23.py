@@ -11,6 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field
 from ..dependencies import bearer_token
+from ..v23_transaction import V23Transaction, require_v23_runtime_release
 
 class PrivateProductRoute(APIRoute):
     """Do not echo evidence references or cache private V2.3 responses."""
@@ -34,8 +35,10 @@ class PrivateProductRoute(APIRoute):
 router=APIRouter(prefix="/tenants/{tenant_id}/v23",tags=["FR Finance V2.3"],
                  route_class=PrivateProductRoute)
 
-async def unreleased_transaction():
-    raise HTTPException(503,"Integração V2.3 aguardando autorização transacional e migração revisada.")
+async def unreleased_transaction(_release=Depends(require_v23_runtime_release)):
+    # The original application owns the pool and commits each SQL operation.
+    # No pool is acquired while the release gate denies execution.
+    return V23Transaction()
 
 class Strict(BaseModel):
     model_config=ConfigDict(extra="forbid")
