@@ -130,3 +130,109 @@ async def test_m42852_original_contract_and_saas_readback_scope():
                 await endpoint(str(tenant), principal(role, scope), conn)
             assert exc.value.status_code == 403
         assert not conn.calls
+
+
+# M42854: transaction-level acknowledgement, rollback, no implicit retry.
+@pytest.mark.asyncio
+async def test_m42854_financial_acknowledgement_before_commit(monkeypatch):
+    import asyncio
+    from datetime import date
+    from uuid import UUID
+    actor, tenant, request, receipt, cycle = (uuid4() for _ in range(5))
+    token = "a"*64
+    sql = {q.split("fr_v23_", 1)[1].split("(", 1)[0]: q for q in PRODUCT_SQL}
+    class Context:
+        def __init__(self, connection, transaction=False):
+            self.connection = connection
+            self.transaction = transaction
+        async def __aenter__(self):
+            if self.transaction:
+                self.connection.open = True
+            return self.connection
+        async def __aexit__(self, exc_type, exc, tb):
+            if self.transaction:
+                self.connection.open = False
+                if exc_type is not None:
+                    self.connection.rollbacks += 1
+                else:
+                    self.connection.commits += 1
+                    if self.connection.lost_commit:
+                        raise TimeoutError("private commit outcome")
+    class Connection:
+        def __init__(self, result, *, lost_commit=False):
+            self.result = result
+            self.lost_commit = lost_commit
+            self.calls = self.commits = self.rollbacks = 0
+            self.open = False
+        def acquire(self):
+            return Context(self)
+        def transaction(self, **kwargs):
+            assert kwargs == {"isolation": "read_committed"}
+            return Context(self, True)
+        async def fetchval(self, query):
+            assert self.open and "rolbypassrls" in query
+            return True
+        async def fetchrow(self, query, *args):
+            assert self.open
+            self.calls += 1
+            await asyncio.sleep(0)
+            return self.result
+    day = date(2027, 1, 10)
+    record_args = (token, tenant, request, actor, 15000, "DINHEIRO", day, "CI-REF", "CI-EVIDENCE")
+    receipt_row = dict(receipt_id=receipt, contribution_id=actor, cycle_id=cycle,
+                       amount_cents=15000, method="DINHEIRO", occurred=day, state="PENDING",
+                       origin="MANUAL", bank_reconciled=False)
+    cases = [
+        ("record", record_args, {"receipt_id": receipt},
+         [None, {"receipt_id": UUID(int=0)}, {"receipt_id": str(receipt)},
+          {"receipt_id": receipt, "bank_reconciled": True}]),
+        ("admit", (token,tenant,cycle,actor,day,1), {"obligations": 12},
+         [{"obligations": True},{"obligations":0},{"obligations":121}]),
+        ("expense_event", (token,tenant,cycle,request,"RECORD",None,100,day,"CI-REF","CI-EVIDENCE"),
+         {"event_id": receipt}, [{"event_id": None},{"event_id": receipt,"payout_authorized":True}]),
+        ("reserve_event", (token,tenant,cycle,request,"HOLD",100,None,"CI reason"),
+         {"event_id": receipt}, [{"event_id": 123},{"event_id": UUID(int=0)}]),
+        ("review", (token,tenant,receipt,"CONFIRM",request,day,"CI-EVIDENCE"),
+         {"state":"REVERSED"}, [{"state":"PENDING"},{"state":"PAID"},{"state":True}]),
+        ("review", (token,tenant,receipt,"CONTEST",request,day,"CI-EVIDENCE"),
+         {"state":"CONTESTED"}, [{"state":"CONFIRMED"},{"state":"PENDING"}]),
+        ("review", (token,tenant,receipt,"REVERSE",request,day,"CI-EVIDENCE"),
+         {"state":"REVERSED"}, [{"state":"CONTESTED"},{"state":"CONFIRMED"}]),
+        ("receipt", (token,tenant,receipt), receipt_row,
+         [{**receipt_row,"receipt_id":uuid4()},{**receipt_row,"bank_reconciled":True},
+          {**receipt_row,"amount_cents":True},{**receipt_row,"origin":"MERCADO_PAGO"}]),
+    ]
+    for name, args, valid, invalid in cases:
+        for row in [valid,*invalid]:
+            conn = Connection(row)
+            async def pool():
+                return conn
+            monkeypatch.setattr(v23_transaction, "get_db_pool", pool)
+            executor = v23_transaction.V23Transaction()
+            if row is valid:
+                assert await executor.fetchrow(sql[name], *args) == row
+                assert (conn.commits,conn.rollbacks) == (1,0)
+            else:
+                with pytest.raises(HTTPException) as exc:
+                    await executor.fetchrow(sql[name], *args)
+                assert exc.value.status_code == 503
+                assert (conn.commits,conn.rollbacks) == (0,1)
+            with pytest.raises(HTTPException):
+                await executor.fetchrow(sql[name], *args)
+            assert conn.calls == 1
+    # Concurrent use of one request executor must not issue a second SQL call.
+    conn = Connection({"receipt_id": receipt})
+    executor = v23_transaction.V23Transaction()
+    outcomes = await asyncio.gather(executor.fetchrow(sql["record"], *record_args),
+                                    executor.fetchrow(sql["record"], *record_args),
+                                    return_exceptions=True)
+    assert sum(isinstance(x, HTTPException) for x in outcomes) == 1
+    assert (conn.calls,conn.commits,conn.rollbacks) == (1,1,0)
+    # A lost response after commit remains ambiguous; no rollback claim or retry.
+    conn = Connection({"receipt_id": receipt}, lost_commit=True)
+    executor = v23_transaction.V23Transaction()
+    with pytest.raises(TimeoutError):
+        await executor.fetchrow(sql["record"], *record_args)
+    with pytest.raises(HTTPException):
+        await executor.fetchrow(sql["record"], *record_args)
+    assert (conn.calls,conn.commits,conn.rollbacks) == (1,1,0)

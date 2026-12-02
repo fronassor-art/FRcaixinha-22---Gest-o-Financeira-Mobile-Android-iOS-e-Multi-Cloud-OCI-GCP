@@ -318,6 +318,13 @@ async def main():
             assert (await capital_days("2027-01-12"))["current_contested_cents"]==6000
             rev={**review,"request_id":str(uuid4()),"occurred":"2027-01-11"}
             assert (await post(f"/manual-receipts/{rid}/REVERSE",rev))["state"]=="REVERSED"
+            # M42854: exact confirmation replay returns current REVERSED state.
+            # It must never restore payment or create another journal entry.
+            assert (await post(f"/manual-receipts/{rid}/CONFIRM",review))["state"]=="REVERSED"
+            assert (await post(f"/manual-receipts/{rid}/REVERSE",rev))["state"]=="REVERSED"
+            assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==0
+            assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",t)==2
+            print("M42854_FINANCIAL_REPLAY_CURRENT_STATE_NO_DUPLICATE_JOURNAL=PASS")
             reversed_capital=await capital_days("2027-01-12")
             assert reversed_capital["capital_at_cutoff_cents"]==0 and reversed_capital["capital_days_cents"]=="6000"
             assert reversed_capital["current_contested_cents"]==0
