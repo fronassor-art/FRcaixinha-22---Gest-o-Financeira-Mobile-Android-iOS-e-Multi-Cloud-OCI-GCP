@@ -5,9 +5,11 @@ No legacy custom-GUC context, separate pool, database, startup task or retry.
 The release dependency is deliberately denied until the authoritative schema,
 executor privileges and custody have been independently accepted.
 """
+from uuid import UUID
 import asyncpg
 from fastapi import HTTPException
 from .database import get_db_pool
+from .v23_sql_contract import PRODUCT_SQL
 
 
 async def require_v23_runtime_release():
@@ -27,6 +29,11 @@ class V23Transaction:
         if self._used:
             raise HTTPException(503, "Resultado transacional não confirmado.")
         self._used = True
+        if (type(statement) is not str or statement not in PRODUCT_SQL
+                or len(args) != PRODUCT_SQL[statement]
+                or type(args[0]) is not str or not 32 <= len(args[0]) <= 512
+                or not isinstance(args[1], UUID) or args[1].int == 0):
+            raise HTTPException(503, "Operação transacional não registrada.")
         try:
             pool = await get_db_pool()
             async with pool.acquire() as conn:
