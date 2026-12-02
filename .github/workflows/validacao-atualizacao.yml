@@ -1651,6 +1651,63 @@ jobs:
           print("M42863_3_INVOKER_FUNCTIONS_36_TRIGGERS_18_TABLES_ROLLBACK=PASS")
           print("M42863_ACCEPT_ONCE_AND_9_NEGATIVE_SCENARIOS=PASS")
           print("M42863_ORIGINAL_INSTALL=NOT_AUTHORIZED_NOT_EXECUTED")
+          # M42867: private capacity helper and tenant-bound event journal FK.
+          # Reuse the original structural baseline and the existing CI rollback.
+          cap=re.findall(r"CREATE FUNCTION public\.fr_v23_capacity_usage\(p_tenant uuid\)[\s\S]*?\n\$\$;",source)
+          assert len(cap)==1
+          cap_sql=cap[0].replace("SET search_path=pg_catalog,public,pg_temp","SET search_path=pg_catalog,pg_temp",1)
+          assert "SECURITY INVOKER" in cap_sql and "SECURITY DEFINER" not in cap_sql
+          cap_sql+=f"\nREVOKE ALL ON FUNCTION public.fr_v23_capacity_usage(uuid) FROM PUBLIC,{role_sql};"
+          fk="ALTER TABLE public.fr_v23_events ADD CONSTRAINT fr_v23_event_ledger_tenant_fk FOREIGN KEY(ledger_id,tenant_id) REFERENCES public.ledger_transactions(id,tenant_id);"
+          check=f"""DO $cap$
+          BEGIN
+           IF NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+             WHERE n.nspname='public' AND p.oid='public.fr_v23_capacity_usage(uuid)'::regprocedure
+             AND NOT p.prosecdef AND p.provolatile='s' AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+             AND p.proowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))
+           THEN RAISE EXCEPTION 'M42867_CAPACITY_SECURITY'; END IF;
+           IF EXISTS (SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+             WHERE p.oid='public.fr_v23_capacity_usage(uuid)'::regprocedure AND a.grantee<>p.proowner)
+           OR EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname::text=ANY({role_array})
+             AND has_function_privilege(r.oid,'public.fr_v23_capacity_usage(uuid)'::regprocedure,'EXECUTE'))
+           THEN RAISE EXCEPTION 'M42867_CAPACITY_ACL'; END IF;
+           IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='public.fr_v23_events'::regclass
+             AND conname='fr_v23_event_ledger_tenant_fk' AND contype='f' AND convalidated
+             AND confrelid='public.ledger_transactions'::regclass
+             AND pg_get_constraintdef(oid)='FOREIGN KEY (ledger_id, tenant_id) REFERENCES ledger_transactions(id, tenant_id)')
+           THEN RAISE EXCEPTION 'M42867_EVENT_FK'; END IF;
+          END $cap$;"""
+          # pg_get_constraintdef may schema-qualify the referenced table with
+          # the restricted search_path, so accept only the two exact spellings.
+          check=check.replace("pg_get_constraintdef(oid)='FOREIGN KEY (ledger_id, tenant_id) REFERENCES ledger_transactions(id, tenant_id)'",
+              "pg_get_constraintdef(oid) IN ('FOREIGN KEY (ledger_id, tenant_id) REFERENCES ledger_transactions(id, tenant_id)','FOREIGN KEY (ledger_id, tenant_id) REFERENCES public.ledger_transactions(id, tenant_id)')")
+          cap_start=protected+cap_sql+"\n"+fk+"\n"+check+"\n"
+          cap_fixture="""DO $captest$ DECLARE u uuid:=gen_random_uuid(); m uuid:=gen_random_uuid(); a uuid:=gen_random_uuid(); b uuid:=gen_random_uuid(); v record;
+          BEGIN
+           INSERT INTO public.users(id,email,full_name,cpf,phone,status)
+             VALUES(u,'ci-m42867-'||u||'@example.invalid','CI capacity',left(replace(u::text,'-',''),14),'+550000000000','ACTIVE'),
+                   (m,'ci-m42867-'||m||'@example.invalid','CI capacity member',left(replace(m::text,'-',''),14),'+550000000000','ACTIVE');
+           INSERT INTO public.tenants(id,display_name,contracting_party_id,admin_user_id,status)
+             VALUES(a,'CI capacity A',a::text,u,'ATIVO'),(b,'CI capacity B',b::text,u,'ATIVO');
+           INSERT INTO public.memberships(tenant_id,user_id,role,status,joined_at)
+             VALUES(a,m,'TENANT_MEMBER','ATIVA','2026-12-10');
+           SELECT * INTO STRICT v FROM public.fr_v23_capacity_usage(a);
+           IF (v.members_used,v.quotas_used) IS DISTINCT FROM (1::bigint,0::bigint)
+           THEN RAISE EXCEPTION 'M42867_CAPACITY_A'; END IF;
+           SELECT * INTO STRICT v FROM public.fr_v23_capacity_usage(b);
+           IF (v.members_used,v.quotas_used) IS DISTINCT FROM (0::bigint,0::bigint)
+           THEN RAISE EXCEPTION 'M42867_CAPACITY_B'; END IF;
+           UPDATE public.memberships SET status='SUSPENSA' WHERE tenant_id=a AND user_id=m;
+           SELECT * INTO STRICT v FROM public.fr_v23_capacity_usage(a);
+           IF v.members_used<>1 THEN RAISE EXCEPTION 'M42867_SUSPENDED_SEAT'; END IF;
+          END $captest$;"""
+          sql(cap_start+cap_fixture+"\nROLLBACK;")
+          unchanged()
+          sql(cap_start+"GRANT EXECUTE ON FUNCTION public.fr_v23_capacity_usage(uuid) TO frcaixinha_app_role;\n"+check+"\nROLLBACK;","M42867_CAPACITY_ACL")
+          unchanged()
+          sql(cap_start+"ALTER TABLE public.fr_v23_events DROP CONSTRAINT fr_v23_event_ledger_tenant_fk;\n"+check+"\nROLLBACK;","M42867_EVENT_FK")
+          unchanged()
+          print("M42867_PRIVATE_CAPACITY_AND_EVENT_FK_ROLLBACK=PASS")
           PY
       - name: M42800 — V2.3 na API principal, pool original e suíte transacional existente
         env:

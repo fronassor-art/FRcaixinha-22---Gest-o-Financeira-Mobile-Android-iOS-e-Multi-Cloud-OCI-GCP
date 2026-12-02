@@ -44,6 +44,9 @@ async def main():
         await owner.execute("INSERT INTO public.sessions(token_hash,user_id,active_role,active_tenant_id,expires_at) VALUES(encode(public.digest($1,'sha256'),'hex'),$2,$3,$4,now()+interval '30 minutes')",raw,u,role,t)
         return {"Authorization":"Bearer "+raw}
     try:
+        # M42867: additional tenant-bound FK on the new event table only.
+        # This suite is already fenced to the original disposable CI service.
+        await owner.execute("ALTER TABLE public.fr_v23_events ADD CONSTRAINT fr_v23_event_ledger_tenant_fk FOREIGN KEY(ledger_id,tenant_id) REFERENCES public.ledger_transactions(id,tenant_id)")
         admin,member_a,member_b,other_admin=await user(),await user(),await user(),await user()
         t,other=await tenant(admin),await tenant(other_admin)
         ma,mb=await member(t,member_a),await member(t,member_b)
@@ -282,6 +285,24 @@ async def main():
             pending_capital=await capital_days("2027-01-12",ha)
             assert pending_capital["capital_days_cents"]=="0" and pending_capital["current_pending_cents"]==6000
             assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",t)==0
+            # A real foreign-tenant ledger row, not a nonexistent UUID, must
+            # be rejected by the new composite FK even for an owner writer.
+            outer=owner.transaction()
+            await outer.start()
+            try:
+                foreign_tx=await owner.fetchval("INSERT INTO public.ledger_transactions(tenant_id,transaction_date,description,reference_id) VALUES($1,now(),'CI cross tenant journal',$2) RETURNING id",other,"CI-M42867-"+uuid4().hex)
+                try:
+                    async with owner.transaction():
+                        await owner.execute("INSERT INTO public.fr_v23_events(receipt_id,tenant_id,request_id,actor,action,occurred,evidence,ledger_id) VALUES($1,$2,$3,$4,'CONFIRM','2027-01-10','CI scope',$5)",UUID(rid),t,uuid4(),admin,foreign_tx)
+                except asyncpg.ForeignKeyViolationError as exc:
+                    assert exc.constraint_name=="fr_v23_event_ledger_tenant_fk"
+                else:
+                    raise AssertionError("M42867 cross tenant ledger accepted")
+            finally:
+                await outer.rollback()
+            assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_events WHERE receipt_id=$1",UUID(rid))==0
+            assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",t)==0
+            print("M42867_CROSS_TENANT_JOURNAL_DENIED=PASS")
             review=dict(request_id=str(uuid4()),occurred="2027-01-10",evidence_ref="CI-CONFERENCIA")
             prepared_review=await mobile_form("CONFIRM",dict(receipt_id=rid,occurred=review["occurred"],
                 evidence_ref=review["evidence_ref"]),review["request_id"],admin_scope,h,"CONFIRM")
