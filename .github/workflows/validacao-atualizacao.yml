@@ -1708,6 +1708,70 @@ jobs:
           sql(cap_start+"ALTER TABLE public.fr_v23_events DROP CONSTRAINT fr_v23_event_ledger_tenant_fk;\n"+check+"\nROLLBACK;","M42867_EVENT_FK")
           unchanged()
           print("M42867_PRIVATE_CAPACITY_AND_EVENT_FK_ROLLBACK=PASS")
+          # M42871: integrate three already developed INVOKER functions
+          # and their ten legacy columns / nine triggers as one additive unit.
+          # Preserve all old constraints and the already installed four guards.
+          import runpy
+          bundle=runpy.run_path("backend/scripts/frfinance_m42871_existing_dependency_bundle.py")
+          dep=bundle["build_body"](raw,bundle["CI_ROLES"])
+          assert bundle["review_draft"](raw).endswith("ROLLBACK;\n")
+          assert "M42871_REVIEW_ONLY_NOT_AUTHORIZED" in bundle["review_draft"](raw)
+          for bad_raw,bad_roles in [(raw+b"\n",bundle["CI_ROLES"]),(raw,("postgres",))]:
+              try: bundle["build_body"](bad_raw,bad_roles)
+              except ValueError: pass
+              else: raise AssertionError("M42871 unpinned input accepted")
+          depcheck=f"""DO $dep$ BEGIN
+            IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+              WHERE n.nspname='public' AND p.proname IN ('fr_v23_ledger_scope_immutable','fr_v23_approval_source_version','fr_v23_approval_authority_hash')
+              AND NOT p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp'])<>3
+            THEN RAISE EXCEPTION 'M42871_INVOKER_DRIFT'; END IF;
+            IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+              CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+              WHERE n.nspname='public' AND p.proname IN ('fr_v23_ledger_scope_immutable','fr_v23_approval_source_version','fr_v23_approval_authority_hash')
+              AND a.grantee<>p.proowner)
+            THEN RAISE EXCEPTION 'M42871_ACL_DRIFT'; END IF;
+            IF (SELECT count(*) FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+              WHERE p.proname IN ('fr_v23_ledger_scope_immutable','fr_v23_approval_source_version')
+              AND NOT t.tgisinternal AND t.tgenabled='O')<>9
+            THEN RAISE EXCEPTION 'M42871_TRIGGER_DRIFT'; END IF;
+            IF (SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+              WHERE n.nspname='public' AND NOT a.attisdropped AND a.attnotnull
+              AND a.attname='fr_v23_approval_version'
+              AND c.relname IN ('sessions','users','tenants','memberships','saas_license_entitlements','saas_subscription_preparations','saas_payment_intents'))<>7
+            THEN RAISE EXCEPTION 'M42871_VERSION_COLUMNS'; END IF;
+            IF EXISTS (SELECT 1 FROM pg_roles r JOIN pg_proc p ON true JOIN pg_namespace n ON n.oid=p.pronamespace
+              WHERE r.rolname::text=ANY({role_array}) AND n.nspname='public'
+              AND p.proname IN ('fr_v23_ledger_scope_immutable','fr_v23_approval_source_version','fr_v23_approval_authority_hash')
+              AND has_function_privilege(r.oid,p.oid,'EXECUTE'))
+            THEN RAISE EXCEPTION 'M42871_ACL_DRIFT'; END IF;
+          END $dep$;"""
+          # Existing data writers remain operational; a version cannot be
+          # restored by an ordinary write. No fabricated license is required.
+          depfixture="""DO $test$ DECLARE u uuid:=gen_random_uuid(); a uuid:=gen_random_uuid(); b uuid; v uuid; oldv uuid;
+          BEGIN
+            INSERT INTO public.users(id,email,full_name,cpf,phone,status)
+              VALUES(u,'ci-m42871-'||u||'@example.invalid','CI old writer',left(replace(u::text,'-',''),14),'+550000000000','ACTIVE')
+              RETURNING fr_v23_approval_version INTO oldv;
+            UPDATE public.users SET full_name='CI changed' WHERE id=u RETURNING fr_v23_approval_version INTO v;
+            IF v=oldv OR v IS NULL THEN RAISE EXCEPTION 'M42871_VERSION_NOT_ROTATED'; END IF;
+            UPDATE public.users SET fr_v23_approval_version=oldv WHERE id=u RETURNING fr_v23_approval_version INTO b;
+            IF b=oldv OR b=v OR b IS NULL THEN RAISE EXCEPTION 'M42871_VERSION_REPLAY'; END IF;
+            INSERT INTO public.tenants(id,display_name,contracting_party_id,admin_user_id,status)
+              VALUES(a,'CI old writer',a::text,u,'ATIVO');
+            IF NOT EXISTS(SELECT 1 FROM public.ledger_accounts WHERE tenant_id=a AND cycle_id IS NULL AND cycle_account_kind IS NULL)
+            THEN RAISE EXCEPTION 'M42871_LEGACY_LEDGER_WRITER'; END IF;
+            IF public.fr_v23_approval_authority_hash(gen_random_uuid(),a,u) IS NOT NULL
+            THEN RAISE EXCEPTION 'M42871_UNKNOWN_AUTHORITY'; END IF;
+          END $test$;"""
+          dep_start=cap_start+dep+"\n"+depcheck+"\n"
+          sql(dep_start+depfixture+"\nROLLBACK;")
+          unchanged()
+          sql(dep_start+"GRANT EXECUTE ON FUNCTION public.fr_v23_approval_authority_hash(uuid,uuid,uuid) TO frcaixinha_app_role;\n"+depcheck+"\nROLLBACK;","M42871_ACL_DRIFT")
+          unchanged()
+          sql(dep_start+"ALTER TABLE public.users DISABLE TRIGGER fr_v23_approval_source_version;\n"+depcheck+"\nROLLBACK;","M42871_TRIGGER_DRIFT")
+          unchanged()
+          print("M42871_THREE_EXISTING_FUNCTIONS_NINE_TRIGGERS_TEN_COLUMNS_ROLLBACK=PASS")
+          print("M42871_LEGACY_WRITER_VERSION_REPLAY_AND_ACL=PASS")
           PY
       - name: M42800 — V2.3 na API principal, pool original e suíte transacional existente
         env:
