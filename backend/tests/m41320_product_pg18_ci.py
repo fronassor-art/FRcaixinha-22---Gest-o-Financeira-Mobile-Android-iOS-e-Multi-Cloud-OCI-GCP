@@ -792,10 +792,16 @@ async def main():
             await get("/form-options",h,403)
         # The existing suite exercised the original application routes, not
         # an alternate router or transaction override. Restore the default gate.
+        from app.v23_onboarding_execution import require_onboarding_executor
+        app.dependency_overrides.pop(require_onboarding_executor,None)
         app.dependency_overrides.pop(require_v23_runtime_release,None)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://ci.invalid") as client:
             blocked=await client.get(prefix+"/cycles",headers=h)
             assert blocked.status_code==503 and blocked.headers["cache-control"]=="no-store"
+            blocked_onboarding=await client.post(settings.API_V1_STR+"/v23/onboarding/admin/preliminary-login",
+                json={"email":"ci@example.invalid","password":"CI-Only-Password!"})
+            assert blocked_onboarding.status_code==503 and blocked_onboarding.headers["cache-control"]=="no-store"
+        print("M42810_ORIGINAL_ONBOARDING_HTTP_AND_SAAS=PASS")
         print("M42800_ORIGINAL_FASTAPI_POOL_AND_TRANSACTION=PASS")
         print("M41800_CONTRIBUTION_POSITION_SCOPE_PARTIAL_REVERSE_DISTINCT_THRESHOLDS=PASS")
         print("M41700_MEMBER_PASSWORD_PROOF_SESSION_ADMISSION_SCOPE_LOGOUT=PASS")

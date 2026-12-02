@@ -1,4 +1,4 @@
-"""M41420 HTTP contract. No runtime executor; isolated tests inject one explicitly."""
+"""V2.3 onboarding on the original API; release gate remains closed."""
 from datetime import date
 from typing import Literal
 from uuid import UUID
@@ -8,6 +8,7 @@ from fastapi.routing import APIRoute
 from pydantic import Field
 from ..dependencies import bearer_token
 from .product_v23 import Strict, Accepted
+from ..v23_onboarding_execution import OnboardingExecution, require_onboarding_executor
 
 class PrivateValidationRoute(APIRoute):
     def get_route_handler(self):
@@ -27,9 +28,8 @@ class PrivateValidationRoute(APIRoute):
 
 router=APIRouter(prefix="/v23/onboarding",tags=["FR Finance V2.3 onboarding"],route_class=PrivateValidationRoute)
 
-def unreleased_onboarding():
-    # No environment flag, DB connection, reviewer token or provider activates this.
-    raise HTTPException(503,"Contratação V2.3 bloqueada.",headers={"Cache-Control":"no-store"})
+def unreleased_onboarding(executor=Depends(require_onboarding_executor)):
+    return OnboardingExecution(executor)
 
 class DocumentInput(Strict):
     document_id: UUID
