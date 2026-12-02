@@ -1772,6 +1772,93 @@ jobs:
           unchanged()
           print("M42871_THREE_EXISTING_FUNCTIONS_NINE_TRIGGERS_TEN_COLUMNS_ROLLBACK=PASS")
           print("M42871_LEGACY_WRITER_VERSION_REPLAY_AND_ACL=PASS")
+          # M42873: complete incremental assembly of the EXISTING 49
+          # functions in this disposable transaction. No original database,
+          # new product functions, role provisioning, or runtime grants.
+          done={"fr_v23_plan_change_immutable","fr_v23_upgrade_review_immutable",
+                "fr_v23_immutable","fr_v23_capacity_usage",*bundle["FUNCTIONS"]}
+          definitions=list(re.finditer(
+              r"(?m)^CREATE FUNCTION public\.(fr_v23_\w+)\s*\(([\s\S]*?)\)\s*RETURNS\s+([\s\S]*?)\bAS\s+\$\$([\s\S]*?)\$\$;",source))
+          assert len(definitions)==len({m[1] for m in definitions})==49 and len(done)==7
+          assert done <= {m[1] for m in definitions}
+          remaining=[m for m in definitions if m[1] not in done]
+          assert len(remaining)==42 and sum("SECURITY DEFINER" in m[3] for m in remaining)==41
+          type_map={"int":"integer","timestamptz":"timestamp with time zone"}
+          expected_rows=[]
+          parts=[]
+          signatures={}
+          for m in definitions:
+              name,args,header,body_src=m.groups()
+              types=[a.strip().split()[-1] for a in args.split(",")] if args.strip() else []
+              assert all(t in ("uuid","text","boolean","date","bigint","int","timestamptz") for t in types)
+              signature="public."+name+"("+",".join(types)+")"
+              signatures[name]=signature
+              type_list=", ".join(type_map.get(t,t) for t in types)
+              digest=hashlib.md5(body_src.encode()).hexdigest()
+              expected_rows.append("('%s','%s','%s',%s)"%(name,type_list,digest,"true" if "SECURITY DEFINER" in header else "false"))
+              if name in done:
+                  continue
+              ddl=m[0].replace("SET search_path=pg_catalog,public,pg_temp","SET search_path=pg_catalog,pg_temp",1)
+              assert ddl!=m[0] and ddl.endswith("$;")
+              parts.extend((ddl,"REVOKE ALL ON FUNCTION "+signature+" FROM PUBLIC,"+role_sql+";"))
+          remaining_names={m[1] for m in remaining}
+          new_triggers=[m[0] for m in re.finditer(
+              r"(?m)^CREATE (?:CONSTRAINT )?TRIGGER (\w+)[\s\S]*?EXECUTE FUNCTION public\.(fr_v23_\w+)\(\);",source)
+              if m[2] in remaining_names]
+          assert len(new_triggers)==9
+          # Reuse the candidate's existing trigger declarations only in CI.
+          # No legacy constraint removals, pricing edits, or provider backfill
+          # are required to verify the complete catalog and private boundary.
+          all_start=dep_start+"SET LOCAL check_function_bodies=on;\n"+"\n".join(parts+new_triggers)+"\n"
+          rows=",".join(expected_rows)
+          fullcheck=f"""DO $all49$
+          BEGIN
+           IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+              WHERE n.nspname='public' AND left(p.proname,7)='fr_v23_')<>49
+            OR (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+              JOIN (VALUES {rows}) AS e(name,argtypes,digest,definer) ON e.name=p.proname::text
+              WHERE n.nspname='public' AND oidvectortypes(p.proargtypes)=e.argtypes
+              AND md5(p.prosrc)=e.digest AND p.prosecdef=e.definer
+              AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+              AND p.proowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))<>49
+           THEN RAISE EXCEPTION 'M42873_FULL_CATALOG_DRIFT'; END IF;
+           IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+             CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+             WHERE n.nspname='public' AND left(p.proname,7)='fr_v23_' AND a.grantee<>p.proowner)
+           OR EXISTS (SELECT 1 FROM pg_roles r CROSS JOIN pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+             WHERE r.rolname::text=ANY({role_array}) AND n.nspname='public'
+             AND left(p.proname,7)='fr_v23_' AND has_function_privilege(r.oid,p.oid,'EXECUTE'))
+           THEN RAISE EXCEPTION 'M42873_PRIVATE_ACL_DRIFT'; END IF;
+           IF (SELECT count(*) FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+              JOIN pg_namespace n ON n.oid=p.pronamespace
+              WHERE n.nspname='public' AND left(p.proname,7)='fr_v23_' AND NOT t.tgisinternal AND t.tgenabled='O')<>54
+           THEN RAISE EXCEPTION 'M42873_TRIGGER_COUNT'; END IF;
+           IF (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname='public' AND c.relname::text=ANY({name_array}) AND c.relkind='r'
+             AND c.relrowsecurity AND c.relforcerowsecurity)<>20
+           THEN RAISE EXCEPTION 'M42873_RLS_DRIFT'; END IF;
+          END $all49$;"""
+          # Existing FastAPI's 25 public SQL entries must resolve to the
+          # assembled functions. This check does not give them EXECUTE.
+          contract=runpy.run_path("backend/app/v23_sql_contract.py")["PRODUCT_SQL"]
+          public_names={re.search(r"public\.(fr_v23_\w+)\(",q)[1] for q in contract}
+          assert len(contract)==26 and len(public_names)==25 and public_names<=remaining_names
+          public_regs=",".join("'"+signatures[n]+"'" for n in sorted(public_names))
+          routecheck=f"""DO $routes$ BEGIN
+           IF (SELECT count(*) FROM unnest(ARRAY[{public_regs}]) AS q(sig)
+             WHERE to_regprocedure(q.sig) IS NOT NULL)<>25
+           THEN RAISE EXCEPTION 'M42873_ROUTE_SIGNATURE'; END IF;
+          END $routes$;"""
+          sql(all_start+fullcheck+"\n"+routecheck+"\nROLLBACK;")
+          unchanged()
+          sql(all_start+"GRANT EXECUTE ON FUNCTION public.fr_v23_actor(text,uuid,boolean) TO frcaixinha_pg18_app;\n"+fullcheck+"\nROLLBACK;","M42873_PRIVATE_ACL_DRIFT")
+          unchanged()
+          sql(all_start+"SET LOCAL ROLE frcaixinha_pg18_app;\nSELECT public.fr_v23_actor('invalid',gen_random_uuid(),true);\nROLLBACK;","permission denied for function fr_v23_actor")
+          unchanged()
+          sql(all_start+"ALTER FUNCTION public.fr_v23_actor(text,uuid,boolean) SECURITY INVOKER;\n"+fullcheck+"\nROLLBACK;","M42873_FULL_CATALOG_DRIFT")
+          unchanged()
+          print("M42873_49_EXISTING_FUNCTIONS_54_TRIGGERS_25_API_SIGNATURES_PRIVATE_ROLLBACK=PASS")
+          print("M42873_ORIGINAL_OWNERSHIP_AND_EXECUTION_NOT_AUTHORIZED=CONFIRMED")
           PY
       - name: M42800 — V2.3 na API principal, pool original e suíte transacional existente
         env:
