@@ -14,6 +14,7 @@ from uuid import UUID
 import re
 
 from .pix_automation_contract import FinancialOperationBlocked
+from .annual_consent import CycleConsentDenied, review_cycle_consent
 
 CONTRACT="AI_STUDIO_M6200_TENANT_LOAN_LIQUIDITY_PREFLIGHT_V1"
 _MAX=999999999999
@@ -68,11 +69,13 @@ class LoanLiquidityPreview:
     payout_authorized:bool=False
     money_transferred:bool=False
     ledger_written:bool=False
+    consent_checkpoint_sha256:str|None=None
 
 
 def credit_liquidity_preflight(
     *,request:LoanReservationRequest,snapshot:AuthenticatedCashSnapshot,
     checked_at:datetime,
+    collective_snapshot=None, approval_checkpoint=None,
 )->LoanLiquidityPreview:
     if (type(request) is not LoanReservationRequest
             or type(snapshot) is not AuthenticatedCashSnapshot
@@ -118,6 +121,22 @@ def credit_liquidity_preflight(
                 and request.collective_self_loan_consent_verified is not True)
             or request.existing_payout_attempts!=0):
         raise FinancialOperationBlocked("Reserva de crédito não autorizada")
+    consent_checkpoint=None
+    if request.is_admin_self_loan:
+        # The legacy boolean is necessary but is never sufficient.
+        # Only trusted locked candidate inputs may reach this pure preview.
+        try:
+            proof=review_cycle_consent(
+                snapshot=collective_snapshot,tenant_id=request.tenant_id,
+                cycle_id=request.cycle_id,loan_id=request.loan_id,
+                admin_membership_id=request.member_id,
+                principal_cents=request.principal_cents,stage="RESERVATION",
+                checked_at=checked_at,previous=approval_checkpoint)
+        except CycleConsentDenied:
+            raise FinancialOperationBlocked("Consentimento coletivo do ciclo não comprovado") from None
+        consent_checkpoint=proof.digest
+    elif collective_snapshot is not None or approval_checkpoint is not None:
+        raise FinancialOperationBlocked("Evidência coletiva fora do escopo")
     committed=sum((
         snapshot.existing_credit_reservations_cents,
         snapshot.pending_payouts_cents,
@@ -133,4 +152,5 @@ def credit_liquidity_preflight(
         free_cash_cents=free,requested_cents=request.principal_cents,
         eligible_for_atomic_reservation_attempt=True,
         bank_balance_is_authenticated=True,
+        consent_checkpoint_sha256=consent_checkpoint,
     )

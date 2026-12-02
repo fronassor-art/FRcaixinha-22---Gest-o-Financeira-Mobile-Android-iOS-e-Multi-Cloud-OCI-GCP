@@ -104,10 +104,10 @@ def test_wrong_credit_or_reused_loan_denied(bad):
 def test_admin_self_loan_requires_distinct_collective_approval():
     with pytest.raises(FinancialOperationBlocked):
         preflight(r=request(is_admin_self_loan=True))
-    p=preflight(r=request(is_admin_self_loan=True,
-        collective_self_loan_consent_verified=True))
-    assert p.eligible_for_atomic_reservation_attempt
-    assert not p.reserve_written
+    # A boolean alone does not establish the versioned cycle authorization.
+    with pytest.raises(FinancialOperationBlocked):
+        preflight(r=request(is_admin_self_loan=True,
+            collective_self_loan_consent_verified=True))
 
 
 def test_verified_bank_snapshot_at_exact_five_minutes_is_allowed():
@@ -125,3 +125,30 @@ def test_preview_is_not_a_statement_of_funds_held_by_app():
     p=preflight()
     assert not p.money_transferred
     assert not p.ledger_written
+
+
+def test_m42700_liquidity_requires_cycle_bound_approval_and_fresh_unanimity():
+    from app.annual_consent import (
+        CycleScope,CycleMember,CycleConsentEvent,LockedCycleConsent,review_cycle_consent,
+    )
+    start=NOW-timedelta(days=31)
+    scope=CycleScope(T,C,OTHER,M,"b"*64,start,NOW+timedelta(days=300))
+    voter=CycleMember(UUID(int=101),UUID(int=102),1,start)
+    admin=CycleMember(M,OTHER,1,start)
+    signed=CycleConsentEvent(scope,1,voter.membership_id,voter.user_id,1,"SIGNED",start,"c"*64)
+    state=LockedCycleConsent(scope,1,(admin,voter),(signed,),NOW)
+    args=dict(tenant_id=T,cycle_id=C,loan_id=L,admin_membership_id=M,principal_cents=500000)
+    approval=review_cycle_consent(snapshot=state,stage="APPROVAL",checked_at=NOW,**args)
+    req=request(is_admin_self_loan=True,collective_self_loan_consent_verified=True)
+    p=credit_liquidity_preflight(request=req,snapshot=snapshot(),checked_at=NOW,
+                                 collective_snapshot=state,approval_checkpoint=approval)
+    assert p.eligible_for_atomic_reservation_attempt and len(p.consent_checkpoint_sha256)==64
+    assert not p.reserve_written and not p.payout_authorized and not p.money_transferred
+    revoked=replace(state,events=(signed,replace(signed,sequence=2,decision="REVOKED",occurred_at=NOW)))
+    for current,prior in ((revoked,approval),(state,None),(state,replace(approval,principal_cents=1))):
+        with pytest.raises(FinancialOperationBlocked):
+            credit_liquidity_preflight(request=req,snapshot=snapshot(),checked_at=NOW,
+                                       collective_snapshot=current,approval_checkpoint=prior)
+    with pytest.raises(FinancialOperationBlocked):
+        credit_liquidity_preflight(request=request(),snapshot=snapshot(),checked_at=NOW,
+                                   collective_snapshot=state,approval_checkpoint=approval)

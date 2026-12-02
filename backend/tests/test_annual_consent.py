@@ -59,3 +59,137 @@ async def test_legacy_vote_cannot_claim_annual_authorization():
         await vote_admin_self_loan_consent(
             'tenant-a', AdminConsentVotePayload(decision='FAVORAVEL'), 'loan', session)
     assert error.value.status_code == 503
+
+
+# M42700: explicit cycle dates, membership generations and three-stage evidence.
+from dataclasses import replace
+from uuid import UUID
+from app.annual_consent import (
+    CycleScope,CycleMember,CycleConsentEvent,LockedCycleConsent,
+    CycleConsentDenied,review_cycle_consent,
+)
+
+def cycle_uid(n):
+    return UUID(int=n)
+
+def cycle_fixture(*,at=None):
+    start=datetime(2026,12,10,tzinfo=timezone.utc)
+    end=datetime(2027,12,21,tzinfo=timezone.utc)
+    now=at or datetime(2027,1,10,tzinfo=timezone.utc)
+    scope=CycleScope(cycle_uid(1),cycle_uid(2),cycle_uid(3),cycle_uid(4),"a"*64,start,end)
+    admin=CycleMember(cycle_uid(4),cycle_uid(3),1,start)
+    one=CycleMember(cycle_uid(5),cycle_uid(6),1,start)
+    two=CycleMember(cycle_uid(7),cycle_uid(8),1,start)
+    events=tuple(CycleConsentEvent(scope,i,m.membership_id,m.user_id,1,"SIGNED",
+                                   start+timedelta(hours=i),str(i)*64)
+                 for i,m in enumerate((one,two),1))
+    return LockedCycleConsent(scope,1,(admin,one,two),events,now)
+
+def cycle_review(snapshot,stage="APPROVAL",previous=None,**kw):
+    args=dict(snapshot=snapshot,tenant_id=snapshot.scope.tenant_id,
+              cycle_id=snapshot.scope.cycle_id,loan_id=cycle_uid(9),
+              admin_membership_id=snapshot.scope.admin_membership_id,
+              principal_cents=15000,stage=stage,checked_at=snapshot.observed_at,previous=previous)
+    args.update(kw)
+    return review_cycle_consent(**args)
+
+def test_m42700_cross_year_and_three_stages():
+    s=cycle_fixture()
+    a=cycle_review(s)
+    r=cycle_review(replace(s,observed_at=s.observed_at+timedelta(hours=1)),"RESERVATION",a)
+    p=cycle_review(replace(s,observed_at=s.observed_at+timedelta(hours=2)),"PAYOUT",r)
+    assert a.snapshot_sha256==r.snapshot_sha256==p.snapshot_sha256
+    assert p.previous_sha256==r.digest and r.previous_sha256==a.digest
+    assert len({a.digest,r.digest,p.digest})==3
+
+@pytest.mark.parametrize("field,value",[
+    ("tenant_id",cycle_uid(99)),("cycle_id",cycle_uid(99)),("loan_id",cycle_uid(99)),
+    ("admin_membership_id",cycle_uid(99)),("principal_cents",15001),
+])
+def test_m42700_cross_operation_denied(field,value):
+    s=cycle_fixture()
+    a=cycle_review(s)
+    with pytest.raises(CycleConsentDenied):
+        cycle_review(s,"RESERVATION",a,**{field:value})
+
+def test_m42700_no_skip_or_forged_checkpoint():
+    s=cycle_fixture()
+    a=cycle_review(s)
+    for stage,previous in (("RESERVATION",None),("PAYOUT",a),
+                           ("RESERVATION",replace(a,digest="f"*64))):
+        with pytest.raises(CycleConsentDenied):
+            cycle_review(s,stage,previous)
+
+def test_m42700_revocation_and_resign_cannot_revive_old_approval():
+    s=cycle_fixture()
+    a=cycle_review(s)
+    revoke=replace(s.events[0],sequence=3,decision="REVOKED",occurred_at=s.observed_at)
+    revoked=replace(s,events=s.events+(revoke,))
+    with pytest.raises(CycleConsentDenied,match="UNANIMITY"):
+        cycle_review(revoked,"RESERVATION",a)
+    stamp=s.observed_at+timedelta(seconds=1)
+    resign=replace(revoke,sequence=4,decision="SIGNED",occurred_at=stamp)
+    resigned=replace(revoked,events=revoked.events+(resign,),observed_at=stamp)
+    assert cycle_review(resigned).stage=="APPROVAL"
+    with pytest.raises(CycleConsentDenied,match="PREVIOUS"):
+        cycle_review(resigned,"RESERVATION",a)
+    tied=replace(resigned,events=revoked.events+(replace(resign,occurred_at=s.observed_at),))
+    with pytest.raises(CycleConsentDenied,match="UNANIMITY"):
+        cycle_review(tied)
+
+def test_m42700_ingress_exit_and_reentry():
+    s=cycle_fixture()
+    a=cycle_review(s)
+    new=CycleMember(cycle_uid(20),cycle_uid(21),1,s.observed_at)
+    with pytest.raises(CycleConsentDenied,match="UNANIMITY"):
+        cycle_review(replace(s,members=s.members+(new,),membership_revision=2))
+    with pytest.raises(CycleConsentDenied,match="PREVIOUS"):
+        cycle_review(replace(s,members=s.members[:2],membership_revision=2),"RESERVATION",a)
+    rejoined=replace(s.members[1],generation=2,active_since=s.observed_at)
+    with pytest.raises(CycleConsentDenied,match="UNANIMITY"):
+        cycle_review(replace(s,members=(s.members[0],rejoined,s.members[2]),membership_revision=3))
+
+@pytest.mark.parametrize("change",["wrong_actor","wrong_terms","future","gap","duplicate_user","no_other","stale","end"])
+def test_m42700_invalid_snapshot_denied(change):
+    s=cycle_fixture()
+    e=s.events[0]
+    changes={
+        "wrong_actor":replace(s,events=(replace(e,actor_id=cycle_uid(99)),s.events[1])),
+        "wrong_terms":replace(s,scope=replace(s.scope,terms_sha256="b"*64)),
+        "future":replace(s,events=(e,replace(s.events[1],occurred_at=s.observed_at+timedelta(days=1)))),
+        "gap":replace(s,events=(e,replace(s.events[1],sequence=3))),
+        "duplicate_user":replace(s,members=(s.members[0],s.members[1],replace(s.members[2],user_id=s.members[1].user_id))),
+        "no_other":replace(s,members=s.members[:1]),
+        "stale":s,
+        "end":replace(s,observed_at=s.scope.ends_before),
+    }
+    with pytest.raises(CycleConsentDenied):
+        cycle_review(changes[change],**({"checked_at":s.observed_at+timedelta(seconds=1)} if change=="stale" else {}))
+
+
+def test_m42700_backdated_checkpoint_cannot_claim_later_signatures():
+    from app.annual_consent import _checkpoint_digest
+    s=cycle_fixture()
+    a=cycle_review(s)
+    earlier=s.scope.starts_at
+    forged=replace(a,checked_at=earlier,digest=_checkpoint_digest(
+        a.stage,a.tenant_id,a.cycle_id,a.loan_id,a.admin_membership_id,
+        a.principal_cents,a.snapshot_sha256,earlier,a.previous_sha256))
+    with pytest.raises(CycleConsentDenied,match="EVENT_ORDER"):
+        cycle_review(s,"RESERVATION",forged)
+
+def test_m42700_concurrent_pure_reviews_are_deterministic_and_revocation_denies():
+    from concurrent.futures import ThreadPoolExecutor
+    s=cycle_fixture()
+    a=cycle_review(s)
+    revoke=replace(s.events[0],sequence=3,decision="REVOKED",occurred_at=s.observed_at)
+    changed=replace(s,events=s.events+(revoke,))
+    def evaluate(current):
+        try:
+            return cycle_review(current,"RESERVATION",a).digest
+        except CycleConsentDenied:
+            return None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        values=list(pool.map(evaluate,[s,changed]*8))
+    assert len(set(values[::2]))==1 and values[0] is not None
+    assert values[1::2]==[None]*8
