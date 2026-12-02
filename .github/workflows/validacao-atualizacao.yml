@@ -1442,6 +1442,23 @@ jobs:
           PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/tests/sql/m41320_v23_candidate_ci_only.sql
           PYTHONPATH=backend python -B backend/tests/m41320_product_pg18_ci.py
 
+      - name: M42710 — consentimento coletivo transacional, locks e revogacao PG18 descartavel
+        env:
+          GITHUB_ACTIONS: 'true'
+          FRCAIXINHA_CI_ISOLATED: '1'
+          PIX_REAL: 'OFF'
+          PAGAMENTOS_REAIS: 'OFF'
+          ATIVACAO_REAL: 'OFF'
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: ci-test-only
+          PGDATABASE: frcaixinha_ci
+        run: |
+          set -euo pipefail
+          PGOPTIONS='-c frfinance.m42710_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/tests/sql/m42710_cycle_consent_ci_only.sql
+          PYTHONPATH=backend python -B backend/tests/m42710_cycle_consent_pg18_ci.py
+
   m37500-sql-disposable:
     name: M37500 SQL 066-068 PostgreSQL 18 descartavel
     runs-on: ubuntu-latest
