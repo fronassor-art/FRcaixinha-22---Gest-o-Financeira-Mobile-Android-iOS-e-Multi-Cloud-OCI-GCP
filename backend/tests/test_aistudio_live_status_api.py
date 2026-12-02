@@ -19,12 +19,12 @@ class FakeSaasConnection:
     def __init__(self):self.queries=[]
     async def fetch(self,sql,*args):
         self.queries.append((sql,args))
-        if "saas_payment_intents" in sql:
-            return [dict(id=uuid4(),tenant_id=UUID(A),status="PENDING",
-                         expected_amount_cents=8990,currency="BRL",created_at=NOW)]
-        if "saas_license_entitlements" in sql:
+        if "FROM public.saas_license_entitlements" in sql:
             return [dict(id=uuid4(),tenant_id=UUID(A),plan_tier="ESSENCIAL",
                          status="ACTIVE",effective_status="EXPIRED",valid_from=NOW,valid_until=NOW)]
+        if "FROM public.saas_payment_intents" in sql:
+            return [dict(id=uuid4(),tenant_id=UUID(A),status="PENDING",
+                         expected_amount_cents=8990,currency="BRL",created_at=NOW)]
         raise AssertionError("Unexpected query")
 
 
@@ -78,7 +78,16 @@ def test_admin_status_scoped_to_tenant_and_member_denied(db):
     assert allowed.json()["tenant_id"]==A
     assert allowed.json()["licenses"][0]["effective_status"]=="EXPIRED"
     assert len(db.queries)==2
-    assert all(q[1]==(UUID(A),) for q in db.queries)
+    assert all(q[1]==(UUID(A),UUID(ADM)) for q in db.queries)
+    payment_sql, license_sql = (q[0] for q in db.queries)
+    assert "tenant_id=$1 AND admin_user_id=$2" in payment_sql
+    assert "sp.admin_user_id=$2 AND pi.admin_user_id=$2" in license_sql
+    assert "pi.preparation_id=sp.id" in license_sql
+    assert "pi.tenant_id=e.tenant_id" in license_sql
+    assert "sp.tenant_id=e.tenant_id" in license_sql
+    assert "sp.plan_tier=e.plan_tier" in license_sql
+    assert allowed.json()["payments"][0]["expected_amount_cents"]==8990
+    assert allowed.json()["licenses"][0]["plan_tier"]=="ESSENCIAL"
     app.dependency_overrides[get_current_session]=lambda:actor(MEM,"TENANT_MEMBER",A)
     with TestClient(app) as client:
         member=client.get(f"/api/v1/tenants/{A}/saas-payment-status")

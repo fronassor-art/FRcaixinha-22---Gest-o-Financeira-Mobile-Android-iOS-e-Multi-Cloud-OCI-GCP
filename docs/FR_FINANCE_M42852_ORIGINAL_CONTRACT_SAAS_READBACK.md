@@ -8,3 +8,6 @@ Teste específico no arquivo de integração existente: bindings do ator/tenant/
 
 ## M42852A — correção da regressão de contrato de consulta
 Run 46948724874, job 143703994269: 9/9 testes específicos passaram, mas a suíte geral falhou em duas asserções de parâmetros legados de test_aistudio_governance_api.py (licença sem ator e aceite sem papel). APK skipped. Atualizar as duas expectativas para os binds completos, manter os testes de autorização e acrescentar a regressão HTTP da mesma identidade no contexto Admin/Membro. Sem relaxar filtros, sem alterar runtime ou omitir testes. Reexecutar CI integral no novo SHA antes do sync.
+
+## M42852B — regressão de mock de status SaaS
+Run push 46949885163, job 143707881676: governança API 6/6 PASS; test_aistudio_live_status_api.py falhou 1/9 (KeyError plan_tier). Mock antigo reconhecia a mera presença de saas_payment_intents antes de saas_license_entitlements e devolvia linha de pagamento para consulta de licença com JOIN. Classificar pela relação FROM, preservar respostas e exigir binds completos de tenant/ator e junções de preparação/pagamento/plano. Sem alteração das consultas produtivas ou supressão de testes. Nova CI integral necessária.
