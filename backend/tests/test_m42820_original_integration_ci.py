@@ -58,3 +58,26 @@ def test_review_draft_reuses_exact_source_and_never_grants_or_commits():
     assert result == review.report(raw)
     with pytest.raises(review.DraftDenied):
         review.build_draft(raw+b" ")
+
+
+def test_m42851_catalog_review_preserves_existing_keys_and_orders_replacements():
+    from backend.scripts import frfinance_m42851_catalog_compatibility as compat
+    raw = (ROOT / review.SOURCE).read_bytes()
+    draft = compat.compatibility_review(raw)
+    old = review.build_draft(raw)
+    assert "ALTER TABLE public.cycles ADD UNIQUE(id,tenant_id);" in old
+    assert "ALTER TABLE public.cycles ADD UNIQUE(id,tenant_id);" not in draft
+    assert "cycles_id_tenant_uq" in draft
+    assert draft.index("ADD UNIQUE(tenant_id,cycle_id,membership_id,competence)") < draft.index("DROP CONSTRAINT uq_membership_competence")
+    assert draft.index("CREATE UNIQUE INDEX fr_v23_initial_preparation_unique") < draft.index("DROP CONSTRAINT saas_subscription_preparation_tenant_id_admin_user_id_contr_key")
+    assert "DROP EXPRESSION IF EXISTS" not in draft
+    assert "M42820_REVIEW_ONLY_NOT_AUTHORIZED" in draft.split("CREATE TABLE", 1)[0]
+    assert draft.endswith("ROLLBACK;\n")
+    result = compat.report(raw)
+    assert result["migration_authorized"] is False
+    assert result["observed"]["owner_superuser"] is True
+    assert result["observed"]["v23_tables"] == result["observed"]["v23_functions"] == 0
+    assert result == compat.report(raw)
+    assert review.report(raw)["review_draft_sha256"] == compat.CATALOG_DRAFT_SHA
+    with pytest.raises(review.DraftDenied):
+        compat.compatibility_review(raw+b" ")
