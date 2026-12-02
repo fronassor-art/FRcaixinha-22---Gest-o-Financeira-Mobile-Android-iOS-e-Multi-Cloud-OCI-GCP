@@ -88,15 +88,22 @@ def _check(tenant_id: UUID, year: int, as_of: date,
 
 
 async def _snapshot(tenant_id: UUID, year: int, membership_id: UUID,
-                    as_of: date, session: AuthenticatedSession, conn):
+                    as_of: date, session: AuthenticatedSession, conn,
+                    selected_cycle_id: UUID | None = None):
     _check(tenant_id, year, as_of, session)
     cycle = await conn.fetchrow(
-        "SELECT c.id FROM public.cycles c WHERE c.tenant_id=$1 AND c.year=$2",
-        tenant_id, year,
+        "SELECT c.id, count(*) OVER () AS matched_cycles "
+        "FROM public.cycles c WHERE c.tenant_id=$1 AND c.year=$2 "
+        "AND ($3::uuid IS NULL OR c.id=$3) ORDER BY c.id LIMIT 1",
+        tenant_id, year, selected_cycle_id,
     )
     if cycle is None:
         raise HTTPException(404, detail="Ciclo não encontrado.")
+    if cycle["matched_cycles"] != 1:
+        raise HTTPException(409, detail="Informe o identificador do ciclo; ano ambíguo.")
     cycle_id = UUID(str(cycle["id"]))
+    if selected_cycle_id is not None and cycle_id != selected_cycle_id:
+        raise HTTPException(404, detail="Ciclo não encontrado.")
     if session.role == "TENANT_MEMBER":
         own = await conn.fetchrow(
             "SELECT m.id FROM public.memberships m "
@@ -200,6 +207,7 @@ async def get_my_member_obligations(
     tenant_id: UUID,year: int,as_of: date | None=Query(default=None),
     session: AuthenticatedSession=Depends(get_current_session),
     conn=Depends(get_rls_db_connection),
+    cycle_id: UUID | None = None,
 ):
     target=as_of or datetime.now(BELEM).date()
     _check(tenant_id,year,target,session,role="TENANT_MEMBER")
@@ -210,7 +218,7 @@ async def get_my_member_obligations(
     )
     if own is None:
         raise HTTPException(404, detail="Vínculo do membro inacessível.")
-    return await _snapshot(tenant_id,year,UUID(str(own["id"])),target,session,conn)
+    return await _snapshot(tenant_id,year,UUID(str(own["id"])),target,session,conn,cycle_id)
 
 
 @router.get("/members/{membership_id}", response_model=MemberObligationPreviewResponse)
@@ -219,7 +227,8 @@ async def get_admin_member_obligations(
     as_of: date | None=Query(default=None),
     session: AuthenticatedSession=Depends(get_current_session),
     conn=Depends(get_rls_db_connection),
+    cycle_id: UUID | None = None,
 ):
     target=as_of or datetime.now(BELEM).date()
     _check(tenant_id,year,target,session,role="TENANT_ADMIN")
-    return await _snapshot(tenant_id,year,membership_id,target,session,conn)
+    return await _snapshot(tenant_id,year,membership_id,target,session,conn,cycle_id)

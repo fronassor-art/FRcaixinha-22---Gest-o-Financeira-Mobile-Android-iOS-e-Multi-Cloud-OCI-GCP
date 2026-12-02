@@ -162,3 +162,43 @@ async def test_admin_member_cannot_hide_self_loan_by_choosing_member_link(monkey
         await loans.approve_loan(str(tenant_id), str(uuid.uuid4()), admin_context, blocked)
     assert error.value.status_code == 503
     assert blocked.writes == []
+
+
+@pytest.mark.asyncio
+async def test_m42830_request_ambiguous_cycle_never_inserts_and_explicit_cycle_is_bound(monkeypatch):
+    import uuid
+    from fastapi import HTTPException
+    from app.dependencies import AuthenticatedSession
+    from app.models import LoanRequestPayload
+    from app.routers import loans
+    tenant,user,cycle,member,policy=[uuid.uuid4() for _ in range(5)]
+    class Connection:
+        def __init__(self):
+            self.writes=[]
+        async def fetchrow(self,query,*args):
+            if "FROM memberships" in query:
+                return {"id":member,"role":"TENANT_MEMBER","status":"ATIVA"}
+            if "FROM cycles" in query:
+                assert "count(*) FROM public.cycles" in query
+                assert args[0]==tenant
+                return {"id":cycle} if args[1]==cycle else None
+            if "FROM policies" in query:
+                assert args==(tenant,cycle)
+                return {"id":policy,"monthly_interest_rate":Decimal("0.15"),"max_installments":6}
+            raise AssertionError(query)
+        async def fetchval(self,*args):
+            return uuid.uuid4()
+        async def execute(self,query,*args):
+            self.writes.append((query,args))
+    conn=Connection()
+    actor=AuthenticatedSession(str(user),"TENANT_MEMBER",str(tenant),"synthetic@example.invalid","CI",False)
+    for selected in (None,uuid.uuid4()):
+        with pytest.raises(HTTPException) as exc:
+            await loans.request_loan(str(tenant),LoanRequestPayload(principal=500,term_months=5,cycle_id=selected),actor,conn)
+        assert exc.value.status_code==409 and not conn.writes
+    async def readback(*args):
+        return "CI"
+    monkeypatch.setattr(loans,"_read_loan_result",readback)
+    assert await loans.request_loan(str(tenant),LoanRequestPayload(principal=500,term_months=5,cycle_id=cycle),actor,conn)=="CI"
+    inserted=next(args for query,args in conn.writes if "INSERT INTO loans" in query)
+    assert inserted[1:5]==(tenant,cycle,member,policy)

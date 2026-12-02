@@ -231,6 +231,7 @@ class ContributionPayResponse(BaseModel):
 # --- Schemas de Empréstimos e Tabela Price ---
 
 class LoanSimulateRequest(BaseModel):
+    cycle_id: Optional[UUID] = Field(default=None, description="Ciclo explícito; obrigatório quando houver mais de um ciclo aberto.")
     principal: Decimal = Field(..., gt=0, le=50000.00, description="Valor principal do empréstimo")
     term_months: int = Field(..., ge=1, le=6, description="Prazo em meses (máx 6 meses)")
     monthly_rate: Optional[Decimal] = Field(
@@ -264,6 +265,7 @@ class LoanSimulateResponse(BaseModel):
     schedule: List[InstallmentScheduleItem]
 
 class LoanRequestPayload(BaseModel):
+    cycle_id: Optional[UUID] = Field(default=None, description="Ciclo explícito; obrigatório quando houver mais de um ciclo aberto.")
     principal: Decimal = Field(..., gt=0, le=50000.00)
     term_months: int = Field(..., ge=1, le=6)
     is_admin_loan: bool = False

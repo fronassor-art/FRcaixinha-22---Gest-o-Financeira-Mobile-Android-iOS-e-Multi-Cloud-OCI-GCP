@@ -21,13 +21,18 @@ class FakePolicyConnection:
         self.start = start
         self.end = end
         self.queries = []
+        self.cycle_id = uuid.uuid4()
+        self.other_cycle = False
 
     async def fetchrow(self, sql, *args):
         self.queries.append((sql, args))
         if "FROM public.cycles" in sql:
-            return {
-                "id": uuid.uuid4(), "start_date": self.start, "end_date": self.end
-            } if self.cycle else None
+            assert len(args)==2 and "count(*) FROM public.cycles" in sql
+            if not self.cycle or (args[1] is None and self.other_cycle) or (
+                args[1] is not None and args[1] != self.cycle_id
+            ):
+                return None
+            return {"id":self.cycle_id,"start_date":self.start,"end_date":self.end}
         if "FROM public.policies" in sql:
             return {
                 "id": uuid.uuid4(), "monthly_interest_rate": Decimal(self.interest),
@@ -137,3 +142,18 @@ async def test_irregular_disbursement_cannot_leave_tenant_cycle():
         )
     assert err.value.status_code == 422
     assert len(conn.queries) == 2
+
+
+@pytest.mark.asyncio
+async def test_m42830_simulation_never_defaults_to_one_of_multiple_cycles():
+    conn = FakePolicyConnection()
+    conn.other_cycle = True
+    with pytest.raises(HTTPException) as err:
+        await simulate_loan_price(TENANT, LoanSimulateRequest(principal="500",term_months=5),member(),conn)
+    assert err.value.status_code==409 and len(conn.queries)==1
+    with pytest.raises(HTTPException) as err:
+        await simulate_loan_price(TENANT, LoanSimulateRequest(principal="500",term_months=5,cycle_id=uuid.uuid4()),member(),conn)
+    assert err.value.status_code==409
+    result=await simulate_loan_price(TENANT,LoanSimulateRequest(principal="500",term_months=5,cycle_id=conn.cycle_id),member(),conn)
+    assert result.monthly_rate==Decimal("0.20")
+    assert conn.queries[-1][1]==(uuid.UUID(TENANT),conn.cycle_id)

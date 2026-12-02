@@ -35,7 +35,10 @@ class ReadOnlyDB:
     async def fetchrow(self,sql,*args):
         self.calls.append(("fetchrow",sql,args))
         if "FROM public.cycles" in sql:
-            return {"id":C}
+            assert "count(*) OVER ()" in sql and args[:2]==(T,2027)
+            if args[2] not in (None,C):
+                return None
+            return {"id":C,"matched_cycles":1}
         if "FROM public.memberships" in sql:
             return {"id":M}
         raise AssertionError("Unexpected fetchrow: "+sql)
@@ -235,3 +238,23 @@ def test_route_registration_get_only():
     assert {r.name for r in routes}=={
         "get_my_member_obligations","get_admin_member_obligations"
     }
+
+
+@pytest.mark.asyncio
+async def test_m42830_ambiguous_year_denied_before_financial_rows_and_explicit_cycle():
+    class Multiple(ReadOnlyDB):
+        async def fetchrow(self,sql,*args):
+            row=await super().fetchrow(sql,*args)
+            if "FROM public.cycles" in sql and row and args[2] is None:
+                return {**row,"matched_cycles":2}
+            return row
+    db=Multiple()
+    with pytest.raises(HTTPException) as err:
+        await get_my_member_obligations(T,2027,date(2027,2,11),session(),db)
+    assert err.value.status_code==409
+    assert not any(call[0]=="fetch" for call in db.calls)
+    with pytest.raises(HTTPException) as err:
+        await get_my_member_obligations(T,2027,date(2027,2,11),session(),db,cycle_id=B)
+    assert err.value.status_code==404
+    result=await get_my_member_obligations(T,2027,date(2027,2,11),session(),db,cycle_id=C)
+    assert result.cycle_id==str(C)

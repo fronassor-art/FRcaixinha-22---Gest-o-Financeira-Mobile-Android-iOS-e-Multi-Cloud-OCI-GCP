@@ -156,13 +156,17 @@ async def simulate_loan_price(
     cycle = await conn.fetchrow(
         "SELECT id,start_date,end_date FROM public.cycles "
         "WHERE tenant_id=$1 AND status='ABERTO' "
-        "ORDER BY start_date DESC,id DESC LIMIT 1",
-        tenant,
+        "AND ($2::uuid IS NOT NULL AND id=$2 OR $2::uuid IS NULL AND "
+        "(SELECT count(*) FROM public.cycles c WHERE c.tenant_id=$1 AND c.status='ABERTO')=1) "
+        "ORDER BY id LIMIT 1",
+        tenant, payload.cycle_id,
     )
     if not cycle:
         raise HTTPException(
-            status_code=409, detail="Não há ciclo aberto autorizado para simulação."
+            status_code=409, detail="Selecione um ciclo aberto e inequívoco para simulação."
         )
+    if payload.cycle_id is not None and cycle["id"] != payload.cycle_id:
+        raise HTTPException(409, "Ciclo não corresponde à seleção.")
     policy = await conn.fetchrow(
         "SELECT id,monthly_interest_rate,max_installments FROM public.policies "
         "WHERE tenant_id=$1 AND cycle_id=$2 AND status='ACTIVE' "
@@ -354,14 +358,18 @@ async def request_loan(
     is_admin_loan = admin_user_id == uuid.UUID(session.user_id)
 
     cycle_row = await conn.fetchrow("""
-        SELECT id FROM cycles WHERE tenant_id = $1 AND status = 'ABERTO' LIMIT 1;
-    """, uuid.UUID(tenant_id))
-    if not cycle_row:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Nenhum ciclo anual aberto encontrado.")
+        SELECT id FROM cycles WHERE tenant_id = $1 AND status = 'ABERTO'
+          AND ($2::uuid IS NOT NULL AND id=$2 OR $2::uuid IS NULL AND
+               (SELECT count(*) FROM public.cycles c WHERE c.tenant_id=$1 AND c.status='ABERTO')=1)
+        ORDER BY id LIMIT 1;
+    """, uuid.UUID(tenant_id), payload.cycle_id)
+    if not cycle_row or (payload.cycle_id is not None and cycle_row["id"] != payload.cycle_id):
+        raise HTTPException(status_code=409, detail="Selecione um ciclo aberto e inequívoco.")
 
     policy_row = await conn.fetchrow("""
         SELECT id, monthly_interest_rate, max_installments FROM policies
-        WHERE tenant_id = $1 AND cycle_id = $2 AND status = 'ACTIVE' LIMIT 1;
+        WHERE tenant_id = $1 AND cycle_id = $2 AND status = 'ACTIVE'
+        ORDER BY version DESC,id DESC LIMIT 1;
     """, uuid.UUID(tenant_id), cycle_row["id"])
     if not policy_row:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Política financeira não configurada.")
