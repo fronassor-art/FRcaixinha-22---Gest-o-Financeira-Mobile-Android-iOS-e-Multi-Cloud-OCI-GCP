@@ -30,6 +30,8 @@ const record={
  payout_authorized:false
 };
 const r=parseMemberObligations(record,T,2027,'TENANT_MEMBER');
+assert.equal(parseMemberObligations(record,T,2027,'TENANT_MEMBER',undefined,C).cycle_id,C);
+assert.throws(()=>parseMemberObligations(record,T,2027,'TENANT_MEMBER',undefined,B));
 assert.equal(r.contribution_open_cents,157500);
 assert.equal(r.loan_proposal_count,1);
 assert.equal(r.loan_now_principal_cents,0);

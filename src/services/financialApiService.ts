@@ -716,7 +716,7 @@ class FinancialApiService {
 
   // --- Empréstimos e Tabela Price ---
 
-  public async simulateLoan(tenantId: string, payload: { principal: number; term_months: number }): Promise<LoanSimulation> {
+  public async simulateLoan(tenantId: string, payload: { principal: number; term_months: number;cycle_id?:string }): Promise<LoanSimulation> {
     assertTenantReadScope(this.currentTenantReader(), tenantId, 'DASHBOARD');
     const checked=validateSimulationRequest(payload);
     const raw:unknown=await this.request(`/api/v1/tenants/${encodeURIComponent(tenantId)}/loans/simulate`, {
@@ -732,7 +732,7 @@ class FinancialApiService {
     return parseTenantLoans(raw, tenantId);
   }
 
-  public async requestLoan(tenantId: string, payload: { principal: number; term_months: number; is_admin_loan?: boolean; justification?: string }) {
+  public async requestLoan(tenantId: string, payload: { principal: number; term_months: number; is_admin_loan?: boolean; justification?: string;cycle_id?:string }) {
     return this.request<any>(`/api/v1/tenants/${tenantId}/loans/request`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -930,7 +930,7 @@ class FinancialApiService {
 
   /** M1401: cronograma cadastral, sem afirmar saldo bancário ou restituição. */
   public async fetchMemberObligationsPreview(
-    tenantId:string,year:number,asOf:string,memberId?:string
+    tenantId:string,year:number,asOf:string,memberId?:string,cycleId?:string
   ):Promise<MemberObligationsPreview>{
     const role=assertTenantReadScope(
       this.currentTenantReader(),tenantId,'DASHBOARD'
@@ -943,14 +943,15 @@ class FinancialApiService {
     if(role==='TENANT_ADMIN'&&(!memberId||
        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(memberId)))
        throw Error('Administrador deve selecionar membro deste tenant');
+    if(cycleId!==undefined&&!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(cycleId))throw Error('Ciclo inválido');
     const path=role==='TENANT_MEMBER'?'/me':
        '/members/'+encodeURIComponent(memberId as string);
     const raw:unknown=await this.request(
        '/api/v1/tenants/'+encodeURIComponent(tenantId)+
        '/cycles/'+year+'/member-obligations'+path+
-       '?as_of='+encodeURIComponent(asOf)
+       '?as_of='+encodeURIComponent(asOf)+(cycleId?'&cycle_id='+encodeURIComponent(cycleId):'')
     );
-    return parseMemberObligations(raw,tenantId,year,role,memberId);
+    return parseMemberObligations(raw,tenantId,year,role,memberId,cycleId);
   }
 
   public async fetchMemberCycleRiskPreview(

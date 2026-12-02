@@ -6,6 +6,7 @@ export interface LoanSimulationInstallment {
   is_cents_adjusted:boolean;
 }
 export interface LoanSimulation {
+  cycle_id?:string;
   principal:number;monthly_rate:number;term_months:number;
   uniform_payment:number;last_payment:number;
   total_interest:number;total_payable:number;
@@ -13,9 +14,10 @@ export interface LoanSimulation {
   is_irregular_first_period:boolean;first_period_days:number|null;
   effective_first_rate:number;
 }
-export type LoanSimulationRequest={principal:number;term_months:number};
+export type LoanSimulationRequest={principal:number;term_months:number;cycle_id?:string};
+const cycleUuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const obj=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v);
-const RESPONSE_FIELDS=new Set(['principal','monthly_rate','term_months',
+const RESPONSE_FIELDS=new Set(['cycle_id','principal','monthly_rate','term_months',
   'uniform_payment','last_payment','total_interest','total_payable',
   'is_irregular_first_period','first_period_days','effective_first_rate','schedule']);
 const INSTALLMENT_FIELDS=new Set(['installment_number','due_date',
@@ -56,7 +58,8 @@ export function validateSimulationRequest(req:LoanSimulationRequest):LoanSimulat
     throw Error('Valor ou prazo inválido para simulação.');
   const amount=cents(req.principal);
   if(amount<1||amount>5000000)throw Error('Principal fora do limite.');
-  return {principal:amount/100,term_months:req.term_months};
+  if(req.cycle_id!==undefined&&(typeof req.cycle_id!=='string'||!cycleUuid.test(req.cycle_id)))throw Error('Ciclo inválido.');
+  return {principal:amount/100,term_months:req.term_months,...(req.cycle_id?{cycle_id:req.cycle_id.toLowerCase()}: {})};
 }
 export function parseLoanSimulation(raw:unknown,requested:LoanSimulationRequest):LoanSimulation{
   const req=validateSimulationRequest(requested);
@@ -64,6 +67,8 @@ export function parseLoanSimulation(raw:unknown,requested:LoanSimulationRequest)
      !Array.isArray(raw.schedule)||raw.schedule.length!==req.term_months||
      typeof raw.is_irregular_first_period!=='boolean')
     throw Error('Contrato de simulação incompatível.');
+  if((raw.cycle_id!=null&&(typeof raw.cycle_id!=='string'||!cycleUuid.test(raw.cycle_id)))||
+     (req.cycle_id!==undefined&&raw.cycle_id!==req.cycle_id))throw Error('Ciclo da simulação divergente.');
   const p=cents(raw.principal),uniform=cents(raw.uniform_payment),
     last=cents(raw.last_payment),interest=cents(raw.total_interest),
     total=cents(raw.total_payable);
@@ -106,7 +111,7 @@ export function parseLoanSimulation(raw:unknown,requested:LoanSimulationRequest)
   if(amortized!==p||interestPaid!==interest||paid!==total||
      cents(raw.schedule[req.term_months-1].monthly_payment)!==last)
     throw Error('Somatório da simulação divergente.');
-  return {principal:p/100,monthly_rate:monthlyRate,term_months:req.term_months,
+  return {...(typeof raw.cycle_id==='string'?{cycle_id:raw.cycle_id}:{}),principal:p/100,monthly_rate:monthlyRate,term_months:req.term_months,
     uniform_payment:uniform/100,last_payment:last/100,
     total_interest:interest/100,total_payable:total/100,schedule,
     is_irregular_first_period:raw.is_irregular_first_period,

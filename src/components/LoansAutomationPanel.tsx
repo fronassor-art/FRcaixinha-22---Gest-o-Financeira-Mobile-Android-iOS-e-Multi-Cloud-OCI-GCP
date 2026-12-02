@@ -49,12 +49,13 @@ export const LoansAutomationPanel: React.FC<Props> = ({
 
   function requestLoan() {
     const tenant = state.currentTenantId;
-    if (!tenant || !simulation || state.currentRole !== 'TENANT_MEMBER') return;
+    if (!tenant || !simulation?.cycle_id || state.currentRole !== 'TENANT_MEMBER') return;
+    const cycleId=simulation.cycle_id;
     void run('new-loan', async () => {
       const data = await financialApi.requestLoan(tenant, {
-        principal, term_months: months,
+        principal, term_months: months,cycle_id:cycleId,
       });
-      if (!data || data.status !== 'SOLICITADO' || typeof data.id !== 'string') {
+      if (!data || data.status !== 'SOLICITADO' || typeof data.id !== 'string' || data.tenant_id!==tenant || data.cycle_id!==cycleId) {
         throw new Error('Pedido não registrado no banco.');
       }
       return 'Pedido registrado. A decisão depende do Administrador Contratante.';

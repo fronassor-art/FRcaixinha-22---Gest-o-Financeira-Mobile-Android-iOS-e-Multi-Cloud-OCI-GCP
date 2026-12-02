@@ -157,3 +157,4 @@ async def test_m42830_simulation_never_defaults_to_one_of_multiple_cycles():
     result=await simulate_loan_price(TENANT,LoanSimulateRequest(principal="500",term_months=5,cycle_id=conn.cycle_id),member(),conn)
     assert result.monthly_rate==Decimal("0.20")
     assert conn.queries[-1][1]==(uuid.UUID(TENANT),conn.cycle_id)
+    assert result.cycle_id==conn.cycle_id

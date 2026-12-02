@@ -28,6 +28,12 @@ const result={principal:'500.00',monthly_rate:'0.20',term_months:5,
  effective_first_rate:'0.20000000',schedule};
 const req={principal:500,term_months:5};
 const valid=parseLoanSimulation(result,req);
+const scoped={...req,cycle_id:A};
+assert.equal(validateSimulationRequest(scoped).cycle_id,A);
+assert.equal(parseLoanSimulation({...result,cycle_id:A},scoped).cycle_id,A);
+assert.throws(()=>parseLoanSimulation(result,scoped));
+assert.throws(()=>parseLoanSimulation({...result,cycle_id:B},scoped));
+assert.throws(()=>validateSimulationRequest({...req,cycle_id:'invalid'}));
 assert.equal(valid.total_payable,835.96);
 assert.equal(valid.schedule[4].closing_balance,0);
 assert.equal(valid.schedule[4].monthly_payment,167.20);

@@ -252,6 +252,7 @@ class InstallmentScheduleItem(BaseModel):
     is_cents_adjusted: bool = False
 
 class LoanSimulateResponse(BaseModel):
+    cycle_id: Optional[UUID] = None
     principal: Decimal
     monthly_rate: Decimal
     term_months: int

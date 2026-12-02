@@ -5,6 +5,7 @@ import {financialApi} from '../services/financialApiService';
 import {formatBRL} from '../services/financialEngine';
 import {TenantMember} from '../services/tenantReadBoundary';
 import {MemberObligationsPreview} from '../services/memberObligationsBoundary';
+import {OriginalCycleSelector,useOriginalCycleSelection} from './OriginalCycleSelector';
 
 type Result={key:string,status:'loading'|'ready'|'error',data?:MemberObligationsPreview};
 const cash=(n:number)=>formatBRL(n/100);
@@ -20,12 +21,15 @@ function belemToday():string{
 export const MemberObligationsPanel:React.FC<{state:AppState}>=({state})=>{
  const tenant=state.currentTenantId;
  const role=state.currentRole;
+ const selection=useOriginalCycleSelection(state.currentUserId,tenant,role,false);
+ const cycleId=selection.selected?.cycle_id;
+ const year=selection.selected?Number(selection.selected.start_date.slice(0,4)):0;
  const [asOf,setAsOf]=useState(belemToday);
  const [members,setMembers]=useState<TenantMember[]>([]);
  const [memberId,setMemberId]=useState('');
  const [revision,setRevision]=useState(0);
  const key=JSON.stringify([
-   tenant,role,state.currentUserId,2027,asOf,memberId,revision
+   tenant,role,state.currentUserId,year,cycleId,asOf,memberId,revision
  ]);
  const [result,setResult]=useState<Result>({key:'',status:'loading'});
 
@@ -45,16 +49,16 @@ export const MemberObligationsPanel:React.FC<{state:AppState}>=({state})=>{
  },[tenant,role,state.currentUserId]);
 
  const check=()=>{
-  if(!tenant||!state.currentUserId||
+  if(!tenant||!state.currentUserId||!cycleId||
      !['TENANT_MEMBER','TENANT_ADMIN'].includes(role)||
      (role==='TENANT_ADMIN'&&!memberId))return;
   const snapshot=authService.captureSession();
   const newKey=JSON.stringify([
-    tenant,role,state.currentUserId,2027,asOf,memberId,revision+1
+    tenant,role,state.currentUserId,year,cycleId,asOf,memberId,revision+1
   ]);
   setRevision(n=>n+1);setResult({key:newKey,status:'loading'});
   financialApi.fetchMemberObligationsPreview(
-    tenant,2027,asOf,role==='TENANT_ADMIN'?memberId:undefined
+    tenant,year,asOf,role==='TENANT_ADMIN'?memberId:undefined,cycleId
   ).then(data=>{
     if(authService.isSessionSnapshotCurrent(snapshot))
       setResult({key:newKey,status:'ready',data});
@@ -75,6 +79,7 @@ export const MemberObligationsPanel:React.FC<{state:AppState}>=({state})=>{
      de empréstimo não é dívida, e juros futuros não são juros vencidos.
      Não existe nesta tela valor autorizado para restituição ou cobrança.
    </p>
+   <OriginalCycleSelector selection={selection}/>
    {role==='TENANT_ADMIN'&&
      <label className="block space-y-1 text-sm">
        Membro da própria caixinha
@@ -94,7 +99,7 @@ export const MemberObligationsPanel:React.FC<{state:AppState}>=({state})=>{
        onChange={e=>{setAsOf(e.target.value);setResult({key:'',status:'loading'});}}/>
    </label>
    <button type="button" onClick={check}
-     disabled={role==='TENANT_ADMIN'&&!memberId}
+     disabled={!cycleId||(role==='TENANT_ADMIN'&&!memberId)}
      className="border rounded-lg px-4 py-2 disabled:opacity-50">
      Conferir obrigações cadastradas
    </button>

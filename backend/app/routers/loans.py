@@ -188,7 +188,7 @@ async def simulate_loan_price(
         policy_rate = Decimal(str(policy["monthly_interest_rate"]))
         if not policy_rate.is_finite() or not Decimal('0') <= policy_rate <= Decimal('1'):
             raise ValueError('Taxa da política financeira inválida.')
-        return compute_price_schedule(
+        result = compute_price_schedule(
             principal=payload.principal,
             term_months=payload.term_months,
             monthly_rate=policy_rate,
@@ -197,6 +197,7 @@ async def simulate_loan_price(
             cycle_start_date=cycle["start_date"],
             cycle_end_date=cycle["end_date"],
         )
+        return result.model_copy(update={"cycle_id":cycle["id"]})
     except (InvalidOperation, TypeError, ValueError, ArithmeticError) as exc:
         raise HTTPException(status_code=422, detail="Dados de simulação ou política inválidos.") from exc
 

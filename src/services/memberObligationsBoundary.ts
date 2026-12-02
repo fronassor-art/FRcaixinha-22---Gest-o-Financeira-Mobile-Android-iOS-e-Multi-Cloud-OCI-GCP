@@ -66,12 +66,13 @@ const allKeys=new Set([
 ]);
 export function parseMemberObligations(
  raw:unknown,tenantId:string,year:number,
- role:'TENANT_MEMBER'|'TENANT_ADMIN',memberId?:string
+ role:'TENANT_MEMBER'|'TENANT_ADMIN',memberId?:string,cycleId?:string
 ):MemberObligationsPreview{
  const scope=role==='TENANT_MEMBER'?'SELF_READ_ONLY':'TENANT_ADMIN_READ_ONLY';
  if(!isRecord(raw)||!uid.test(tenantId)||raw.tenant_id!==tenantId||
    !uid.test(String(raw.cycle_id))||!uid.test(String(raw.membership_id))||
    (memberId!==undefined&&raw.membership_id!==memberId)||
+   (cycleId!==undefined&&(!uid.test(cycleId)||raw.cycle_id!==cycleId))||
    raw.cycle_year!==year||!Number.isSafeInteger(year)||year<2020||year>2100||
    !day(raw.as_of)||raw.source!=='POSTGRESQL_RLS_REGISTERED_NOT_BANK_RECONCILED'||
    raw.scope!==scope||

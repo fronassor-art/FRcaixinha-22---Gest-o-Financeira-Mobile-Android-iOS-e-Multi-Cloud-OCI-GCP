@@ -5,7 +5,7 @@ export interface DisplayLoanInstallment {
   id:string;installment_number:number;due_date:string;status:string;
 }
 export interface DisplayLoan {
-  id:string;tenant_id:string;borrower_name?:string;
+  id:string;tenant_id:string;borrower_name?:string;cycle_id?:string;
   principal:number;term_months:number;monthly_payment:number;
   total_interest:number;status:string;installments:DisplayLoanInstallment[];
 }
@@ -34,6 +34,7 @@ export function parseTenantLoans(value:unknown,tenantId:string):DisplayLoan[]{
   return value.map((raw:unknown)=>{
     if(!record(raw)||hasConfidential(raw)||typeof raw.id!=='string'||
       !uuid.test(raw.id)||raw.tenant_id!==tenantId||
+      (raw.cycle_id!==undefined&&(typeof raw.cycle_id!=='string'||!uuid.test(raw.cycle_id)))||
       !safeText(raw.status,64)||!Number.isInteger(raw.term_months)||
       Number(raw.term_months)<1||Number(raw.term_months)>6||
       !Array.isArray(raw.installments)||raw.installments.length>6)
@@ -68,6 +69,7 @@ export function parseTenantLoans(value:unknown,tenantId:string):DisplayLoan[]{
     });
     return {
       id:raw.id as string,tenant_id:tenantId,
+      ...(typeof raw.cycle_id==='string'?{cycle_id:raw.cycle_id}:{}),
       ...(raw.borrower_name?{borrower_name:raw.borrower_name as string}:{}),
       principal,term_months:raw.term_months as number,
       monthly_payment:monthlyPayment,total_interest:interest,
