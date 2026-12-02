@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from app.m42390_http_session_candidate import gate
-from app.m42430_security_evidence_candidate import EvidenceDenied, SignedAnchor, _scope, verify_continuity, snapshot
+from app.m42430_security_evidence_candidate import EvidenceDenied, Scope, SignedAnchor, _scope, verify_continuity, snapshot
 from app.m42450_trust_state_candidate import state_digest
 from app.m42460_trust_journal_candidate import Journal, JournaledTrustStore
 from app.m42490_locked_evidence_candidate import LockedEvidence, pin_digest
@@ -93,3 +93,44 @@ def observe(evidence,plan,events):
     # Stable for repeated reads of the same exact witnessed journal.
     proof=sha256(DOMAIN+b"ACK\x00"+digest+committed[0].operation+store._digest(current)).digest()
     return "COMMITTED_EVIDENCE_ONLY",proof
+
+
+def verify_published_history(evidence, plan, events, *, keys, session, export,
+                             retained_digest, persisted_plan, persisted_receipt):
+    """M42680: historical read evidence only, never live session authority.
+
+    Keep the original identity/authenticator pins unchanged. Only the
+    session-revocation scope may advance, through the exact committed M42510
+    transition and a matching persisted acknowledgement. A fresh witnessed
+    journal is mandatory even if a local receipt already exists.
+    """
+    gate()
+    if (type(evidence) is not LockedEvidence or session != evidence.pin.session
+            or type(keys) is not tuple):
+        raise EvidenceDenied("M42680_SCOPE")
+    pin_digest(evidence.pin)
+    expected = tuple(sorted(tuple(Scope(evidence.pin.deployment,k,o) for k,o in keys)
+                            +(Scope(evidence.pin.deployment,"session_revocation",session),),key=_scope))
+    if expected != tuple(b.scope for b in evidence.pin.bindings):
+        raise EvidenceDenied("M42680_SCOPE")
+    if (type(retained_digest) is not bytes or len(retained_digest)!=32
+            or persisted_plan != retained_digest
+            or type(persisted_receipt) is not bytes or len(persisted_receipt)!=32
+            or plan_digest(evidence,plan,events)!=retained_digest):
+        raise EvidenceDenied("M42680_PLAN_RECEIPT")
+    for binding in evidence.pin.bindings:
+        scope = binding.scope
+        if scope.kind == "session_revocation":
+            if export(scope) != events:
+                raise EvidenceDenied("M42680_EVENT")
+            continue
+        store = evidence._stores[scope]
+        record = store.inspect(scope)
+        if (record.pending is not None or record.quarantine is not None
+                or store._digest(record)!=binding.digest
+                or record.state.head.anchor!=snapshot(scope,export(scope))):
+            raise EvidenceDenied("M42680_HISTORY")
+    status, proof = observe(evidence,plan,events)
+    if status != "COMMITTED_EVIDENCE_ONLY" or proof != persisted_receipt:
+        raise EvidenceDenied("M42680_PUBLICATION_NOT_PROVEN")
+    return "HISTORICAL_EVIDENCE_ONLY"

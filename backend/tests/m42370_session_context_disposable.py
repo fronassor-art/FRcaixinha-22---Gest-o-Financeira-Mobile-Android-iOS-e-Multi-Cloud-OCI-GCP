@@ -2261,6 +2261,10 @@ def m42510_reconcile(evidence,plan,*,before_commit=None,after_commit=None):
                     conn.execute("INSERT INTO m42240.m42510_publication_receipt VALUES(%s,%s)",(sid,proof))
                 if before_commit is not None:
                     before_commit()
+                # Re-observe before committing a new or repeated local ack.
+                # A changed or unavailable witness must roll back the receipt.
+                if observe(evidence,plan,events)!=(status,proof):
+                    raise RecoveryDenied("M42680_PUBLICATION_CHANGED")
         if after_commit is not None:
             after_commit()
         return status
@@ -2513,8 +2517,25 @@ def m42660_origin(registry,conn,command,bearer,*,historical=False,strict_history
                 if (row[24] and revoked!=(True,)) or (not row[24] and revoked is not None):
                     raise ApprovalDenied("M42670_HISTORY_REVOCATION")
                 keys=(("identity",c.actor),("authenticator_state",c.actor))
-                evidence.verify(keys,command.session,lambda scope:m42430_export(conn,scope),
-                                logout_post=row[24])
+                export=lambda scope:m42430_export(conn,scope)
+                from app.m42510_publication_candidate import verify_published_history
+                plan_row=conn.execute("SELECT plan_digest FROM m42240.m42510_publication_plan WHERE session_id=%s",
+                                      (command.session,)).fetchone()
+                receipt_row=conn.execute("SELECT proof_digest FROM m42240.m42510_publication_receipt WHERE session_id=%s",
+                                         (command.session,)).fetchone()
+                retained=registry.publication(command.session)
+                if plan_row is None and receipt_row is None and retained is None:
+                    # Previous local-only historical evidence path. A changed
+                    # external journal cannot be treated as the initial pin.
+                    evidence.verify(keys,command.session,export,logout_post=row[24])
+                else:
+                    if not row[24] or plan_row is None or receipt_row is None or retained is None:
+                        raise ApprovalDenied("M42680_PUBLICATION_INCOMPLETE")
+                    plan,digest=retained
+                    events=m42510_outbox(conn,evidence)
+                    verify_published_history(evidence,plan,events,keys=keys,session=command.session,
+                        export=export,retained_digest=digest,persisted_plan=plan_row[0],
+                        persisted_receipt=receipt_row[0])
             return
         verify_session(conn,c,command.session,bearer)
         _,_,_,keys=context(conn,c,include_keys=True)
@@ -2833,4 +2854,160 @@ def test_m42670_history_checks_original_witness(m42670_master,http_client,issuan
         assert result.status_code==200 and result.json()["receipt"]["decision"]=="APPROVED"
     else:
         m.http_denied(result)
+    assert m.state(c)==before
+
+
+# M42680: compose exact publication reconciliation with historical Master
+# receipts. All changes remain in existing disposable schema and CI app.
+def m42680_prepare(registry,evidence,plan,events):
+    result=m42510_prepare(evidence,plan)
+    registry.retain_publication(evidence.pin.session,plan,events)
+    return result
+
+
+def m42680_history_fixture(client,registry,http_client,base,decision="APPROVED"):
+    from app.m42510_publication_candidate import PublicationPlan
+    import m42250_master_security_disposable as m
+    first,authorities=m42660_login(http_client,base,registry)
+    data=m42660_rebind(base,first)
+    c=m.http_issue(client,data,m.http_context(client,data))
+    path="/redeem" if decision=="APPROVED" else "/revoke"
+    body=m.http_redeem_body(data,c) if decision=="APPROVED" else m.revoke_body(data,c)
+    assert client.post(m.MASTER_PREFIX+path,json=body,headers=m.master_header(data)).status_code==200
+    before=m.state(c)
+    e=registry.get(first[0])
+    authority=authorities["session_revocation"]
+    scope,a,_,_,_,_,store=authority
+    original=store.inspect(scope)
+    with connect() as conn:
+        conn.execute("UPDATE m42240.session SET revoked=true WHERE id=%s",(first[0],))
+    with connect() as conn:
+        rows=m42430_export(conn,scope)
+    plan=PublicationPlan(original,m42430_sign(a,scope,rows))
+    second,_=m42660_login(http_client,base,registry)
+    return data,c,before,first,second,e,plan,rows,authority
+
+
+@pytest.mark.parametrize("decision",["APPROVED","REVOKED"])
+def test_m42680_published_history_success(m42670_master,http_client,issuance_sample,decision):
+    import m42250_master_security_disposable as m
+    client,registry=m42670_master
+    data,c,before,first,second,e,plan,rows,authority=m42680_history_fixture(
+        client,registry,http_client,issuance_sample,decision)
+    assert m42680_prepare(registry,e,plan,rows)==m42680_prepare(registry,e,plan,rows)=="PLAN_EVIDENCE_ONLY"
+    m42510_publish(plan,rows,authority)
+    assert m42510_reconcile(e,plan)==m42510_reconcile(e,plan)=="COMMITTED_EVIDENCE_ONLY"
+    result,body,headers=m.m42650_history_http(client,data,c,*second)
+    assert result.status_code==200 and result.json()["receipt"]["decision"]==decision
+    m.http_denied(client.post(m.MASTER_PREFIX+"/history",json=body,headers=headers))
+    # The old session cannot authorize an action even after publication.
+    m.http_denied(client.post(m.MASTER_PREFIX+"/context",json=m.context_body(data),
+                             headers=m.master_header(data)))
+    assert m.state(c)==before and m.count(c)==3
+    assert m42510_counts(first[0])==(1,1) and authority[4].calls==2
+
+
+@pytest.mark.parametrize("mode",["planned","pending","aborted","no_ack","unplanned",
+    "missing_retained","restore","down","bad","replay","divergent"])
+def test_m42680_incomplete_or_changed_publication_denied(m42670_master,http_client,issuance_sample,mode):
+    from app.m42430_security_evidence_candidate import EvidenceDenied,Event
+    from app.m42450_trust_state_candidate import state_digest
+    import m42250_master_security_disposable as m
+    client,registry=m42670_master
+    data,c,before,first,second,e,plan,rows,authority=m42680_history_fixture(
+        client,registry,http_client,issuance_sample)
+    scope,a,w,floor,raw,witness,store=authority
+    if mode=="missing_retained":
+        m42510_prepare(e,plan)
+    elif mode!="unplanned":
+        m42680_prepare(registry,e,plan,rows)
+    if mode in ("pending","aborted"):
+        raw.fail_at,raw.failure=1,"after"
+        with pytest.raises(EvidenceDenied,match="COMMIT_UNCERTAIN"):
+            m42510_publish(plan,rows,authority)
+        assert m42510_reconcile(e,plan)=="PENDING_RECONCILIATION"
+        if mode=="aborted":
+            pending=store.inspect(scope).pending
+            assert store.reconcile(scope,pending.operation).committed is False
+            assert m42510_reconcile(e,plan)=="ABORTED_EVIDENCE_ONLY"
+    elif mode=="divergent":
+        different=m42430_sign(a,scope,(Event(1,0),))
+        assert store.compare_and_swap(scope,state_digest(plan.original.state),
+            replace(plan.original.state,revision=plan.original.state.revision+1,head=different))
+        with pytest.raises(RecoveryDenied):
+            m42510_reconcile(e,plan)
+    elif mode!="planned":
+        m42510_publish(plan,rows,authority)
+        if mode not in ("no_ack","unplanned"):
+            assert m42510_reconcile(e,plan)=="COMMITTED_EVIDENCE_ONLY"
+        if mode=="restore":
+            raw.record=plan.original
+        elif mode in ("down","bad","replay"):
+            witness.mode=mode
+    result,_,_=m.m42650_history_http(client,data,c,*second)
+    m.http_denied(result)
+    assert m.state(c)==before
+    with connect() as conn:
+        assert conn.execute("SELECT count(*) FROM m42240.receipt_claim WHERE request_id=%s",(c.request,)).fetchone()==(0,)
+
+
+@pytest.mark.parametrize("stage",["before","after","witness"])
+def test_m42680_ack_loss_reconciles_without_republication(m42670_master,http_client,issuance_sample,stage):
+    import m42250_master_security_disposable as m
+    client,registry=m42670_master
+    data,c,before,first,second,e,plan,rows,authority=m42680_history_fixture(
+        client,registry,http_client,issuance_sample)
+    m42680_prepare(registry,e,plan,rows)
+    m42510_publish(plan,rows,authority)
+    witness=authority[5]
+    def lost():
+        if stage=="witness":
+            witness.mode="down"
+        else:
+            raise OSError("synthetic response loss")
+    if stage=="witness":
+        with pytest.raises(RecoveryDenied):
+            m42510_reconcile(e,plan,before_commit=lost)
+        witness.mode=None
+    else:
+        with pytest.raises(OSError):
+            m42510_reconcile(e,plan,**{stage+"_commit":lost})
+    assert m42510_counts(first[0])==((1,1) if stage=="after" else (1,0))
+    if stage!="after":
+        result,_,_=m.m42650_history_http(client,data,c,*second)
+        m.http_denied(result)
+    assert m42510_reconcile(e,plan)=="COMMITTED_EVIDENCE_ONLY"
+    result,_,_=m.m42650_history_http(client,data,c,*second)
+    assert result.status_code==200
+    assert m.state(c)==before and authority[4].calls==2
+
+
+def test_m42680_plan_cannot_cross_session(m42670_master,http_client,issuance_sample):
+    from app.m42430_security_evidence_candidate import EvidenceDenied
+    client,registry=m42670_master
+    data,c,before,first,second,e,plan,rows,authority=m42680_history_fixture(
+        client,registry,http_client,issuance_sample)
+    m42680_prepare(registry,e,plan,rows)
+    with pytest.raises(EvidenceDenied):
+        registry.retain_publication(second[0],plan,rows)
+    assert registry.publication(second[0]) is None
+    assert registry.publication(first[0])[0]==plan
+
+
+def test_m42680_concurrent_reconciliation_and_history(m42670_master,http_client,issuance_sample):
+    import m42250_master_security_disposable as m
+    client,registry=m42670_master
+    data,c,before,first,second,e,plan,rows,authority=m42680_history_fixture(
+        client,registry,http_client,issuance_sample)
+    m42680_prepare(registry,e,plan,rows)
+    m42510_publish(plan,rows,authority)
+    barrier=Barrier(3,timeout=10)
+    def work(_):
+        barrier.wait()
+        return m42510_reconcile(e,plan)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(work,range(3)))==["COMMITTED_EVIDENCE_ONLY"]*3
+    result,_,_=m.m42650_history_http(client,data,c,*second)
+    assert result.status_code==200
+    assert m42510_counts(first[0])==(1,1) and authority[4].calls==2
     assert m.state(c)==before

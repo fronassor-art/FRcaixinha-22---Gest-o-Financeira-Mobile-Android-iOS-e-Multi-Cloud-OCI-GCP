@@ -116,6 +116,7 @@ class MasterOriginRegistry:
         gate()
         self._lock = RLock()
         self._entries = {}
+        self._publications = {}
 
     @staticmethod
     def _capture(evidence):
@@ -154,3 +155,32 @@ class MasterOriginRegistry:
             if self._capture(evidence) != captured:
                 raise EvidenceDenied("M42670_REGISTRY_CHANGED")
             return evidence
+
+
+    def retain_publication(self, session, plan, events):
+        """Trusted CI provisioning only; never invoked by an HTTP request.
+
+        Retain the exact independently signed plan, not merely a SQL digest.
+        The caller must first persist the plan against the committed outbox.
+        Re-registration is idempotent only for the identical plan.
+        """
+        from app.m42510_publication_candidate import plan_digest
+        gate()
+        with self._lock:
+            evidence = self.get(session)
+            if evidence is None:
+                raise EvidenceDenied("M42680_ORIGIN_REQUIRED")
+            digest = plan_digest(evidence, plan, events)
+            previous = self._publications.get(session)
+            if previous is not None and previous != (plan, digest):
+                raise EvidenceDenied("M42680_PLAN_CONFLICT")
+            if previous is None:
+                self._publications[session] = (plan, digest)
+            return digest
+
+    def publication(self, session):
+        gate()
+        with self._lock:
+            if self.get(session) is None:
+                raise EvidenceDenied("M42680_ORIGIN_REQUIRED")
+            return self._publications.get(session)
