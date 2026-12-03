@@ -1994,6 +1994,48 @@ jobs:
           print("M42898_EXACT_DOCKER_ADDRESS_AND_NEGATIVES=PASS")
           print("M42897_COMPOSED_PRIVATE_INSTALL_LEGACY_DATA_VERSION_ROLLBACK=PASS")
           print("M42897_REVIEW_SHA256="+manifest97["sha256"])
+          # M42906: bind the exact operator M42905 proposal to the approved body.
+          # Never execute or publish the local COMMIT envelope as a SQL artifact.
+          gate05="\nDO $m42905$\nBEGIN\n PERFORM pg_stat_clear_snapshot();\n\n IF current_database() <>\n    'frcaixinha_aistudio_dev'\n OR current_user <> 'frc_ai_owner'\n OR current_user <> session_user\n OR inet_server_addr() IS DISTINCT FROM\n    '127.0.0.1'::inet\n OR inet_server_port() <> 5433\n OR current_setting(\n    'server_version_num'\n )::integer NOT BETWEEN 180000 AND 189999\n OR current_setting(\n    'transaction_read_only'\n ) <> 'off'\n OR pg_is_in_recovery()\n THEN\n   RAISE EXCEPTION 'M42905_DATABASE_IDENTITY';\n END IF;\n\n IF EXISTS (\n   SELECT 1\n   FROM pg_stat_activity\n   WHERE datname=current_database()\n     AND pid<>pg_backend_pid()\n     AND backend_type='client backend'\n )\n THEN\n   RAISE EXCEPTION 'M42905_OTHER_CONNECTIONS';\n END IF;\n\n IF EXISTS (\n   SELECT 1\n   FROM pg_prepared_xacts\n   WHERE database=current_database()\n )\n THEN\n   RAISE EXCEPTION 'M42905_PREPARED_TRANSACTIONS';\n END IF;\nEND $m42905$;\n"
+          prefix05="-- FR FINANCE M42905 PRIVATE INSTALL\nBEGIN ISOLATION LEVEL READ COMMITTED READ WRITE;\nSET LOCAL search_path=pg_catalog,pg_temp;\nSET LOCAL lock_timeout='5s';\nSET LOCAL statement_timeout='120s';\n"
+          local_body05=install97["compose"](raw,ci=False)
+          proposal05=(prefix05+gate05+local_body05+gate05+"COMMIT;\n").encode()
+          assert len(proposal05)==144292
+          assert hashlib.sha256(proposal05).hexdigest()=="1a7493a6772d889eae96bfff546faf5267e3e037cd3c8196d136d3ea778db389"
+          del proposal05
+          gate_ci05=(gate05.replace("'frcaixinha_aistudio_dev'","'frcaixinha_ci'")
+                     .replace("'frc_ai_owner'","'postgres'")
+                     .replace("'127.0.0.1'::inet","'"+str(ipaddress.ip_address(address))+"'::inet")
+                     .replace("<> 5433","<> 5432"))
+          # Use only the already attested disposable service and rollback.
+          sql(cap_start+gate_ci05+composed97+gate_ci05+"\nROLLBACK;")
+          unchanged()
+          assert sql(private_absent)=="0"
+          sql("BEGIN READ ONLY;\n"+gate_ci05+"\nROLLBACK;","M42905_DATABASE_IDENTITY")
+          sql("BEGIN;\n"+gate_ci05.replace("'frcaixinha_ci'","'wrong_ci_database'",1)+"\nROLLBACK;","M42905_DATABASE_IDENTITY")
+          # Real second idle connection, no schema or data changes on it.
+          peer=subprocess.Popen(["psql","-X","-qAt","-v","ON_ERROR_STOP=1"],
+                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL,text=True)
+          try:
+              peer.stdin.write("SELECT pg_backend_pid();\n")
+              peer.stdin.flush()
+              assert peer.stdout.readline().strip().isdigit()
+              sql(cap_start+gate_ci05+composed97+gate_ci05+"\nROLLBACK;","M42905_OTHER_CONNECTIONS")
+              unchanged()
+              # Independently exercise the trailing gate after actual DDL;
+              # all private objects must roll back on the trailing rejection.
+              sql(cap_start+composed97+gate_ci05+"\nROLLBACK;","M42905_OTHER_CONNECTIONS")
+              unchanged()
+              assert sql(private_absent)=="0"
+          finally:
+              if peer.poll() is None:
+                  peer.terminate()
+              peer.wait(timeout=10)
+          # Prepared-transaction condition is preserved in the exact hash.
+          # The CI service may disable prepared transactions; don't change its config.
+          print("M42906_M42905_EXACT_HASH_AND_CI_GATES_ROLLBACK=PASS")
+
 
 
           print("M42891_REVIEW_SHA256="+hashlib.sha256(draft.encode()).hexdigest())
