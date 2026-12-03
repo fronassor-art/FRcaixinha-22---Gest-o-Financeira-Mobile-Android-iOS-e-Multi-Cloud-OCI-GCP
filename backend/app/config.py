@@ -63,6 +63,16 @@ def cors_origins_for(env: Mapping[str, str]) -> list[str]:
     public = safe_public_https_origin(env.get("APP_URL", ""))
     if env.get("ENVIRONMENT") == "production":
         return [public] if public else []
+    if env.get("ENVIRONMENT") == "staging":
+        # OCI HTTPS staging is a separate, non-production transport profile.
+        # The Capacitor HTTPS origin is not a trusted user or a release gate.
+        if (not public or any(env.get(k) != "OFF" for k in
+                ("PIX_REAL", "PAGAMENTOS_REAIS", "ATIVACAO_REAL"))
+                or any(env.get(k) != "0" for k in
+                       ("FRCAIXINHA_TEST_AUTH", "FRCAIXINHA_TERMUX_LOCAL_API",
+                        "FRCAIXINHA_CI_ISOLATED", "AI_STUDIO_M2040_CI_EVIDENCE_READS"))):
+            return []
+        return [public, "https://localhost"]
     allowed = ["http://localhost:3000", "http://localhost:8080"]
     if public:
         allowed.append(public)
@@ -92,7 +102,7 @@ class Settings(BaseModel):
     
     # Configuração de Cookies de Sessão Seguros
     SESSION_COOKIE_NAME: str = "frcaixinha_session"
-    COOKIE_SECURE: bool = os.getenv("ENVIRONMENT", "development") == "production"
+    COOKIE_SECURE: bool = os.getenv("ENVIRONMENT", "development") in ("production", "staging")
     COOKIE_SAMESITE: str = "lax"
     
     # CORS: produção aceita apenas a origem pública HTTPS autorizada.

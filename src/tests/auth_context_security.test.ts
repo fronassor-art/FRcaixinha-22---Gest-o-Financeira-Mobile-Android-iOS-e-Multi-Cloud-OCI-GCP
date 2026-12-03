@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import { authService, parseServerContexts, contextLabel } from '../services/authService';
 
 const A='123e4567-e89b-42d3-a456-426614174000';
@@ -33,6 +34,9 @@ const initialUser={id:USER,name:'Pessoa CI',email:'ci@example.com',
                    role:'TENANT_MEMBER',tenant_id:A};
 
 async function main(){
+  const transportSource=readFileSync('src/services/authService.ts','utf8');
+  assert.equal((transportSource.match(/credentials: isNativeMobilePlatform\(\) \? 'omit' : 'include'/g)||[]).length,6);
+  assert(!transportSource.includes("credentials: 'include',"));
   assert.equal(parseServerContexts(rawContexts).length,4);
   assert.match(contextLabel(rawContexts[3] as any),/Membro.*Caixinha Maranhão/);
   assert.equal(contextLabel(rawContexts[0] as any),'Administrador Master — Plataforma');

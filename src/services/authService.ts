@@ -201,7 +201,7 @@ class AuthService {
       const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/status`, {
         redirect: 'error',
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
-        credentials: 'include',
+        credentials: isNativeMobilePlatform() ? 'omit' : 'include',
       });
       if (!res.ok) throw new Error('Falha ao verificar status de autenticação do servidor');
       return await res.json();
@@ -242,7 +242,7 @@ class AuthService {
         redirect: 'error',
         method: 'GET',
         headers,
-        credentials: 'include',
+        credentials: isNativeMobilePlatform() ? 'omit' : 'include',
       });
 
       if (generation !== this.sessionGeneration || originalToken !== this.token) {
@@ -313,7 +313,7 @@ class AuthService {
           'X-Requested-With': 'XMLHttpRequest',
           'Cache-Control': 'no-store',
         },
-        credentials: 'include',
+        credentials: isNativeMobilePlatform() ? 'omit' : 'include',
         cache: 'no-store',
       });
     } catch {
@@ -341,7 +341,7 @@ class AuthService {
         'Content-Type': 'application/json',
         'X-Requested-With': 'XMLHttpRequest',
       },
-      credentials: 'include',
+      credentials: isNativeMobilePlatform() ? 'omit' : 'include',
       body: JSON.stringify({ usernameOrEmail, password, requestedRole, requestedTenantId }),
     });
 
@@ -383,7 +383,7 @@ class AuthService {
             'X-Requested-With': 'XMLHttpRequest',
             'Cache-Control': 'no-store',
           },
-          credentials: 'include',
+          credentials: isNativeMobilePlatform() ? 'omit' : 'include',
           cache: 'no-store',
         });
         if (proof.ok) {
@@ -511,7 +511,7 @@ class AuthService {
           'Authorization': `Bearer ${token}`,
           'Cache-Control': 'no-store',
         },
-        credentials: 'include',
+        credentials: isNativeMobilePlatform() ? 'omit' : 'include',
       });
     } catch {
       // Sessão já está encerrada no cliente; backend pode ter ficado

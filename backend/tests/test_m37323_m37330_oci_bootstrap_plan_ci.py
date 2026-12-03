@@ -36,6 +36,11 @@ def rewrite(root,filename,old,new):
 def test_existing_deploy_templates_are_inert_and_secure():
     result=inspect_plan_only(ROOT)
     assert result.checked_templates==3
+    from app.m40840_financial_sql_release_no_go import require_nonproduction_financial_sql
+    lines=(ROOT/ROOT_RELATIVE/TEMPLATES[2]).read_text().splitlines()
+    env=dict(line.split("=",1) for line in lines if line and not line.startswith("#"))
+    assert require_nonproduction_financial_sql(env)=="NONPRODUCTION_ONLY_NO_SQL_TRUST_ATTESTATION"
+    assert env["FRCAIXINHA_TEST_AUTH"]==env["FRCAIXINHA_TERMUX_LOCAL_API"]==env["FRCAIXINHA_CI_ISOLATED"]=="0"
     assert len(result.content_sha256)==64
     assert result.files_read_only
     assert result.existing_vcn_reuse_only
@@ -74,7 +79,16 @@ def test_symlink_not_accepted(tmp_path):
     (TEMPLATES[0],"--port 8000","--port 5432"),
     (TEMPLATES[0],"--port 8000","--port 5433"),
     (TEMPLATES[1],"reverse_proxy 127.0.0.1:8000","reverse_proxy 0.0.0.0:8000"),
-    (TEMPLATES[2],"ENVIRONMENT=homologation","ENVIRONMENT=production"),
+    (TEMPLATES[2],"ENVIRONMENT=staging","ENVIRONMENT=production"),
+    (TEMPLATES[2],"PIX_REAL=OFF","PIX_REAL=ON"),
+    (TEMPLATES[2],"PAGAMENTOS_REAIS=OFF","PAGAMENTOS_REAIS=ON"),
+    (TEMPLATES[2],"ATIVACAO_REAL=OFF","ATIVACAO_REAL=ON"),
+    (TEMPLATES[2],"FRCAIXINHA_TERMUX_LOCAL_API=0","FRCAIXINHA_TERMUX_LOCAL_API=1"),
+    (TEMPLATES[2],"FRCAIXINHA_TEST_AUTH=0","FRCAIXINHA_TEST_AUTH=1"),
+    (TEMPLATES[2],"FRCAIXINHA_CI_ISOLATED=0","FRCAIXINHA_CI_ISOLATED=1"),
+    (TEMPLATES[2],"AI_STUDIO_M2040_CI_EVIDENCE_READS=0","AI_STUDIO_M2040_CI_EVIDENCE_READS=1"),
+    (TEMPLATES[2],"FR_FINANCE_ACCESS_MAIL_ENABLE=OFF","FR_FINANCE_ACCESS_MAIL_ENABLE=ON"),
+    (TEMPLATES[2],"FR_FINANCE_ACCESS_MAIL_WORKER=OFF","FR_FINANCE_ACCESS_MAIL_WORKER=ON"),
     (TEMPLATES[2],"FRC_MP_ACCEPT_LIVE_NOTIFICATIONS=0","FRC_MP_ACCEPT_LIVE_NOTIFICATIONS=1"),
     (TEMPLATES[2],"FR_FINANCE_PIX_REAL=0","FR_FINANCE_PIX_REAL=1"),
     (TEMPLATES[2],"FRC_MP_OCI_STAGING_ENABLED=0","FRC_MP_OCI_STAGING_ENABLED=1"),
@@ -97,7 +111,16 @@ def test_unsafe_bind_or_activation_remains_blocked(tmp_path,filename,old,new):
     (TEMPLATES[1],"Strict-Transport-Security"),
     (TEMPLATES[1],"handle @public_api"),
     (TEMPLATES[1],"respond 404"),
-    (TEMPLATES[2],"ENVIRONMENT=homologation"),
+    (TEMPLATES[2],"ENVIRONMENT=staging"),
+    (TEMPLATES[2],"PIX_REAL=OFF"),
+    (TEMPLATES[2],"PAGAMENTOS_REAIS=OFF"),
+    (TEMPLATES[2],"ATIVACAO_REAL=OFF"),
+    (TEMPLATES[2],"FRCAIXINHA_TERMUX_LOCAL_API=0"),
+    (TEMPLATES[2],"FRCAIXINHA_TEST_AUTH=0"),
+    (TEMPLATES[2],"FRCAIXINHA_CI_ISOLATED=0"),
+    (TEMPLATES[2],"AI_STUDIO_M2040_CI_EVIDENCE_READS=0"),
+    (TEMPLATES[2],"FR_FINANCE_ACCESS_MAIL_ENABLE=OFF"),
+    (TEMPLATES[2],"FR_FINANCE_ACCESS_MAIL_WORKER=OFF"),
 ])
 def test_missing_safety_prerequisite_fails_closed(tmp_path,filename,required):
     copied=fixture_repo(tmp_path)

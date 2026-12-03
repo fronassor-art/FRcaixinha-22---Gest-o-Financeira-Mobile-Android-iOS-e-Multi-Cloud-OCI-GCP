@@ -45,7 +45,9 @@ async def security_headers_middleware(request: Request, call_next):
         method=request.method,
         session_cookie_present=settings.SESSION_COOKIE_NAME in request.cookies,
         origins=request.headers.getlist("origin"),
-        allowed_origins=settings.BACKEND_CORS_ORIGINS,
+        # The native HTTPS origin is Bearer-only; it never authorizes cookie writes.
+        allowed_origins=[origin for origin in settings.BACKEND_CORS_ORIGINS
+                         if origin != "https://localhost"],
     )
     if not allowed:
         response = JSONResponse(
@@ -70,7 +72,8 @@ async def security_headers_middleware(request: Request, call_next):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin for origin in settings.BACKEND_CORS_ORIGINS if origin],
-    allow_credentials=True,
+    # Staging Android uses an explicit in-memory Bearer, never cross-origin cookies.
+    allow_credentials=os.getenv("ENVIRONMENT") != "staging",
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
