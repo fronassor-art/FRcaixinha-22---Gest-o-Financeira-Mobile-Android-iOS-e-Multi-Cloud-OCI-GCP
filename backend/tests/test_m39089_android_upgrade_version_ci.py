@@ -64,7 +64,22 @@ def test_does_not_modify_real_finances_or_allow_release():
     workflow = PRIMARY.read_text()
     assert "Compilar APK debug" in android
     assert "assembleDebug" in android
-    assert "assembleRelease" not in android
+    # M42919: one negative dry-run, before signing credentials are loaded.
+    # Every other release invocation remains forbidden in the debug job.
+    direct = 'if ./gradlew --no-daemon :app:assembleRelease --dry-run > "$RUNNER_TEMP/m42919-direct.log" 2>&1; then'
+    indirect = 'if ./gradlew --no-daemon :app:assemble --dry-run > "$RUNNER_TEMP/m42919-indirect.log" 2>&1; then'
+    negative = android.split("- name: M42919 — negar release direto e indireto sem custodia", 1)[1].split("- name:", 1)[0]
+    assert android.count("assembleRelease") == 1
+    assert direct in negative and indirect in negative
+    assert "Release direto sem assinatura foi aceito" in negative
+    assert "Release indireto sem assinatura foi aceito" in negative
+    assert negative.count("exit 1") == 2
+    assert "grep -F 'M21700: assinatura release separada obrigatoria.'" in negative
+    assert "grep -F 'M42919: tarefa release indireta bloqueada'" in negative
+    assert "set -euo pipefail" in negative
+    assert "secrets." not in negative and "FR_FINANCE_ANDROID_RELEASE_" not in android
+    assert "outputs/apk/release" not in android
+    assert android.index(direct) < android.index("Preparar assinatura persistente para atualizacoes")
     assert "actions/upload-artifact@v4" in android
     assert "needs: [frontend, backend-sem-banco, postgres-isolado, postgres18-preflight]" in android
     assert "FRCAIXINHA_ANDROID_LOCAL_TEST: '1'" in android
