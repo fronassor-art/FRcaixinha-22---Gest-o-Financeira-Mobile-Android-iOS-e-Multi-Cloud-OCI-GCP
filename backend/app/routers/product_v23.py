@@ -243,7 +243,24 @@ def _financial_expenses(row, tenant, cycle):
 
 
 def _financial_closing(row, tenant, cycle, cutoff):
+    _financial_fields(row, "tenant_id user_id role cycle_id policy_hash cycle_start cutoff_exclusive basis "
+                      "admin_bps member_bps admitted_members capital_days_cents capital_at_cutoff_cents "
+                      "current_capital_cents current_documented_cash_cents current_documented_expense_cents "
+                      "pending_expense_cents reversed_expense_cents pending_receipt_cents contested_receipt_cents "
+                      "reserved_cents reserve_deficit_cents journal_transactions journal_at_or_after_cutoff "
+                      "realized_revenue_cents recognized_loss_cents eligible_net_profit_cents admin_distribution_cents "
+                      "member_distribution_cents cutoff_approved eligibility_decided bank_reconciled payout_authorized production_authorized")
     _financial_scope(row, tenant, cycle, admin=True)
+    digest, weight, start = row["policy_hash"], row["capital_days_cents"], row["cycle_start"]
+    if (type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
+            or type(weight) is not str or not 1 <= len(weight) <= 30
+            or any(c not in "0123456789" for c in weight) or (len(weight) > 1 and weight[0] == "0")):
+        _financial_invalid()
+    try:
+        if type(start) is not str or date.fromisoformat(start).isoformat() != start or date.fromisoformat(start) >= cutoff:
+            _financial_invalid()
+    except ValueError:
+        _financial_invalid()
     _financial_false(row, "cutoff_approved", "eligibility_decided", "bank_reconciled",
                      "payout_authorized", "production_authorized")
     _financial_null(row, "realized_revenue_cents", "recognized_loss_cents", "eligible_net_profit_cents",
@@ -258,14 +275,27 @@ def _financial_closing(row, tenant, cycle, cutoff):
     for key in ("admitted_members", "capital_at_cutoff_cents", "pending_expense_cents",
                 "reversed_expense_cents", "pending_receipt_cents"):
         _financial_int(row, key)
-    if (admin + member != 10000 or cash + expense != capital
-            or deficit != max(reserved + contested - cash, 0) or outside > count):
+    if (admin + member != 10000 or cash + expense != capital or contested > capital
+            or deficit != max(reserved + contested - cash, 0) or outside > count
+            or int(weight) < row["capital_at_cutoff_cents"]
+            or (row["admitted_members"] == 0 and (capital or row["capital_at_cutoff_cents"]
+                or row["pending_receipt_cents"] or weight != "0"))):
         _financial_invalid()
     return row
 
 
 def _financial_reconciliation(row, tenant, cycle, member):
+    _financial_fields(row, "tenant_id user_id role cycle_id membership_id policy_hash document_id mode basis "
+                      "obligation_count obligation_cents manual_documented_cents unpaid_cents manual_pending_cents "
+                      "manual_contested_cents active_pix_count active_pix_cents terminal_pix_attempts pix_obligation_count "
+                      "historical_manual_overlap_count status provider_verified_cents independent_statement_cents "
+                      "bank_reconciled provider_get_verified manual_fallback_authorized ledger_written "
+                      "financial_effect_applied payment_marked_paid production_authorized")
     _financial_scope(row, tenant, cycle, member=member)
+    _financial_id(row["document_id"])
+    digest = row["policy_hash"]
+    if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        _financial_invalid()
     _financial_false(row, "bank_reconciled", "provider_get_verified", "manual_fallback_authorized",
                      "ledger_written", "financial_effect_applied", "payment_marked_paid", "production_authorized")
     _financial_null(row, "provider_verified_cents", "independent_statement_cents")
@@ -277,14 +307,16 @@ def _financial_reconciliation(row, tenant, cycle, member):
         ("obligation_count", "pix_obligation_count", "historical_manual_overlap_count"))
     if (row.get("basis") != "DOCUMENTARY_CHANNEL_REVIEW"
             or row.get("mode") not in ("MANUAL", "MERCADO_PAGO", "HYBRID")
-            or due != paid + unpaid or pending > unpaid or active_cents > unpaid
-            or (active == 0) != (active_cents == 0)
+            or due != paid + unpaid or pending > unpaid or contested > paid or active_cents > unpaid
+            or (active == 0) != (active_cents == 0) or active_cents < active
             or not overlap <= pix_obligations <= obligations
-            or active > pix_obligations
+            or active > pix_obligations or pix_obligations > active + terminal
+            or overlap > terminal or overlap + active > pix_obligations
             or row.get("status") != ("REVIEW_REQUIRED" if active or terminal or pending or contested
                                      else "DOCUMENTARY_ONLY")):
         _financial_invalid()
-    if row["mode"] == "MANUAL" and (active or terminal or pix_obligations):
+    if ((row["mode"] == "MANUAL" and (active or terminal or pix_obligations))
+            or (row["mode"] == "MERCADO_PAGO" and (paid or pending or contested))):
         _financial_invalid()
     return row
 

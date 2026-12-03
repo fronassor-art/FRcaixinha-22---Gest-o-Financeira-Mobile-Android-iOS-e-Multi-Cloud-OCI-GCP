@@ -41,15 +41,18 @@ export function parseWorkspace(v:unknown,s:Scope,cycle:string,offset:number){
  if(x.summary!==null){const z=exact(x.summary,'cycle_id obligation_cents paid_cents manual_pending_cents contested_receipts bank_reconciled '+(admin?'manual_documented_cents member_capital_documented_cents':'membership_id'));
  if(uuid(z.cycle_id)!==uuid(cycle)||(!admin&&uuid(z.membership_id)!==m))fail();off(z.bank_reconciled);
  summary={obligation_cents:num(z.obligation_cents),paid_cents:num(z.paid_cents),manual_pending_cents:num(z.manual_pending_cents),contested_receipts:num(z.contested_receipts)};
- if(summary.paid_cents>summary.obligation_cents)fail();
- if(admin){summary.manual_documented_cents=num(z.manual_documented_cents);summary.member_capital_documented_cents=num(z.member_capital_documented_cents);}
+ if(summary.paid_cents>summary.obligation_cents||summary.manual_pending_cents>summary.obligation_cents-summary.paid_cents)fail();
+ if(admin){summary.manual_documented_cents=num(z.manual_documented_cents);summary.member_capital_documented_cents=num(z.member_capital_documented_cents);
+  if(summary.member_capital_documented_cents!==summary.paid_cents||summary.manual_documented_cents>summary.member_capital_documented_cents)fail();
+ }
  }else if(admin||p.items.length||p.has_more)fail();
  let reserves:null|{documented_cents:number;contested_cents:number;reserved_cents:number;unreserved_documented_cents:number;reserve_deficit_cents:number}=null;
  if(admin){const z=exact(x.reserves,'documented_cents contested_cents reserved_cents unreserved_documented_cents reserve_deficit_cents bank_available_cents bank_reconciled payout_authorized');
  if(z.bank_available_cents!==0)fail();off(z.bank_reconciled);off(z.payout_authorized);
  reserves={documented_cents:num(z.documented_cents),contested_cents:num(z.contested_cents),reserved_cents:num(z.reserved_cents),unreserved_documented_cents:num(z.unreserved_documented_cents),reserve_deficit_cents:num(z.reserve_deficit_cents)};
  const {documented_cents:d,contested_cents:c,reserved_cents:r,unreserved_documented_cents:u,reserve_deficit_cents:f}=reserves;
- if(u!==Math.max(d-c-r,0)||f!==Math.max(r-(d-c),0)||d!==summary?.manual_documented_cents)fail();
+ const net=BigInt(d)-BigInt(c)-BigInt(r);
+ if(BigInt(u)!==(net>0n?net:0n)||BigInt(f)!==(net<0n?-net:0n)||d!==summary?.manual_documented_cents)fail();
  }else if(x.reserves!==null)fail();
  const seen=new Set<string>();const items=p.items.map(v=>{const z=exact(v,'contribution_id membership_id competence due_date due_cents paid_cents payment_status pending_manual_cents');const id=uuid(z.contribution_id),member=uuid(z.membership_id),due=date(z.due_date),a=num(z.due_cents,1),b=num(z.paid_cents),pending=num(z.pending_manual_cents),status=one(z.payment_status,['PENDENTE','PARCIAL','QUITADA'] as const);
  if(seen.has(id)||(!admin&&member!==m)||due<policy.first_due||due>policy.last_due||z.competence!==due.slice(0,7)||b>a||pending>a-b||(status==='QUITADA'?b!==a:status==='PENDENTE'?b!==0:b<=0||b>=a))fail();seen.add(id);
@@ -134,7 +137,7 @@ export function parseReconciliationPosition(v:unknown,s:Scope,cycle:string,membe
  const n=num(x.obligation_count),due=num(x.obligation_cents),paid=num(x.manual_documented_cents),unpaid=num(x.unpaid_cents),pending=num(x.manual_pending_cents),contested=num(x.manual_contested_cents);
  const active=num(x.active_pix_count),activeCents=num(x.active_pix_cents),terminal=num(x.terminal_pix_attempts),pixOb=num(x.pix_obligation_count),overlap=num(x.historical_manual_overlap_count);
  const status=one(x.status,['DOCUMENTARY_ONLY','REVIEW_REQUIRED']);
- if(paid>due||unpaid!==due-paid||contested>paid||activeCents>unpaid||((active===0)!==(activeCents===0))||activeCents<active||active>pixOb||pixOb>n||pixOb>active+terminal||overlap>terminal||overlap>pixOb||overlap+active>pixOb||(mode==='MANUAL'&&pixOb!==0)||(mode==='MERCADO_PAGO'&&(paid!==0||pending!==0||contested!==0))||((status==='REVIEW_REQUIRED')!==(active>0||terminal>0||pending>0||contested>0)))fail();
+ if(paid>due||unpaid!==due-paid||pending>unpaid||contested>paid||activeCents>unpaid||((active===0)!==(activeCents===0))||activeCents<active||active>pixOb||pixOb>n||pixOb>active+terminal||overlap>terminal||overlap>pixOb||overlap+active>pixOb||(mode==='MANUAL'&&(pixOb!==0||terminal!==0||active!==0))||(mode==='MERCADO_PAGO'&&(paid!==0||pending!==0||contested!==0))||((status==='REVIEW_REQUIRED')!==(active>0||terminal>0||pending>0||contested>0)))fail();
  return Object.freeze({document_id:uuid(x.document_id),mode,status,obligation_count:n,obligation_cents:due,manual_documented_cents:paid,unpaid_cents:unpaid,manual_pending_cents:pending,manual_contested_cents:contested,active_pix_count:active,active_pix_cents:activeCents,terminal_pix_attempts:terminal,pix_obligation_count:pixOb,historical_manual_overlap_count:overlap,provider_verified_cents:null,independent_statement_cents:null,bank_reconciled:false as const,provider_get_verified:false as const,manual_fallback_authorized:false as const,ledger_written:false as const,financial_effect_applied:false as const,payment_marked_paid:false as const,production_authorized:false as const});
 }
 export type ReconciliationPosition=ReturnType<typeof parseReconciliationPosition>;
