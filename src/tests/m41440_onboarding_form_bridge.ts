@@ -5,6 +5,7 @@ import {preliminaryContext,parsePreliminaryJourney} from '../services/preliminar
 import {webcrypto} from 'node:crypto';
 import {parseWorkspace,parseFormOptions,parseContributionPosition,parseExpenseSummary,parseCapitalDaysScenario,parseClosingBasis,parseExitPosition,parseReconciliationPosition} from '../services/productTransactionalBoundaryV23';
 import {prepareSelectedV23} from '../services/productTransactionalSelectionV23';
+import {exerciseCandidate} from '../services/productTransactionalFormsV23';
 import {masterInviteForm,adminBForm,memberInviteForm,invitationProofForm,registrationForm,checkoutForm} from '../services/onboardingFormsV23';
 if(!globalThis.crypto)Object.defineProperty(globalThis,'crypto',{value:webcrypto});
 try{
@@ -29,6 +30,9 @@ try{
   case 'CAPITAL_DAYS_VIEW':request=parseCapitalDaysScenario(x.raw,x.scope,x.cycle,x.member,x.cutoff,x.policyHash);break;
   case 'EXPENSE_VIEW':request=parseExpenseSummary(x.raw,x.scope,x.cycle);break;
   case 'POSITION_VIEW':request=parseContributionPosition(x.raw,x.scope,x.cycle,x.member,x.reference,x.policyHash);break;
+  case 'PRODUCT_REVIEW_ACK':{
+   request=await exerciseCandidate(x.prepared,x.scope,async()=>x.raw);break;
+  }
   case 'PRODUCT_FORM':{
    const workspace=parseWorkspace(x.workspace,x.scope,x.cycle,0);
    const options=x.options===null?null:parseFormOptions(x.options,x.scope,x.kind,x.cycle,0);

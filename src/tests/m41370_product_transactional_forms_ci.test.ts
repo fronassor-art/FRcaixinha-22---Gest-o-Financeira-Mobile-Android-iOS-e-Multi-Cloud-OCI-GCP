@@ -38,6 +38,21 @@ for(const [kind,scope,path,result] of [
  await assert.rejects(exerciseCandidate(q,scope,async()=>({success:true})));
 }
 await exerciseCandidate(opened,a,async(path)=>{assert.equal(path,'/cycles');return {cycle_id:id(20)};});
+const nil='00000000-0000-0000-0000-000000000000';
+await assert.rejects(exerciseCandidate(opened,a,async()=>({cycle_id:nil})));
+assert.throws(()=>prepareV23(a,'RECEIPT',f,nil,true));
+assert.throws(()=>prepareV23(a,'RECEIPT',{...f,contribution_id:nil},request,true));
+for(const [kind,scope,valid,invalid] of [
+ ['CONFIRM',a,['CONFIRMED','CONTESTED','REVERSED'],['PENDING','PAID',null,true]],
+ ['CONTEST',m,['CONTESTED','REVERSED'],['CONFIRMED','PENDING',false]],
+ ['REVERSE',a,['REVERSED'],['CONFIRMED','CONTESTED','PENDING']],
+] as const){
+ const q=prepareV23(scope,kind,f,request,true);
+ for(const state of valid)assert.deepEqual(await exerciseCandidate(q,scope,async()=>({state})),{state});
+ for(const state of invalid)await assert.rejects(exerciseCandidate(q,scope,async()=>({state})));
+ await assert.rejects(exerciseCandidate(q,scope,async()=>({state:valid[0],paid:true})));
+}
+console.log('M42925_CURRENT_REVIEW_STATE_AND_NONZERO_UUID=PASS');
 const ui=readFileSync('src/components/ProductTransactionalFormsV23.tsx','utf8');
 assert.match(ui,/api.capabilities\(scope\)/);assert.doesNotMatch(ui,/exerciseCandidate|fetch\(|localStorage|sessionStorage/);
 console.log('M41370_V23_FORM_PREPARATION_POLICY_BINDING_ROLE_RETRY_CANDIDATE=PASS');

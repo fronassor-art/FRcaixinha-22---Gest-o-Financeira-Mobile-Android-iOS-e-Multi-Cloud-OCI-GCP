@@ -335,14 +335,31 @@ async def main():
             assert receipt.status_code==200 and receipt.json()["bank_reconciled"] is False
             assert (await client.get(prefix+f"/manual-receipts/{rid}",headers=hb)).status_code==403
             await post(f"/manual-receipts/{rid}/CONTEST",{**review,"request_id":str(uuid4())},hb,403)
-            assert (await post(f"/manual-receipts/{rid}/CONTEST",{**review,"request_id":str(uuid4())},ha))["state"]=="CONTESTED"
+            contest_review={**review,"request_id":str(uuid4())}
+            assert (await post(f"/manual-receipts/{rid}/CONTEST",contest_review,ha))["state"]=="CONTESTED"
             assert (await capital_days("2027-01-12"))["current_contested_cents"]==6000
             rev={**review,"request_id":str(uuid4()),"occurred":"2027-01-11"}
             assert (await post(f"/manual-receipts/{rid}/REVERSE",rev))["state"]=="REVERSED"
             # M42854: exact confirmation replay returns current REVERSED state.
             # It must never restore payment or create another journal entry.
-            assert (await post(f"/manual-receipts/{rid}/CONFIRM",review))["state"]=="REVERSED"
+            replay=await post(f"/manual-receipts/{rid}/CONFIRM",review)
+            assert replay["state"]=="REVERSED"
+            contest_replay=await post(f"/manual-receipts/{rid}/CONTEST",contest_review,ha)
+            assert contest_replay["state"]=="REVERSED"
             assert (await post(f"/manual-receipts/{rid}/REVERSE",rev))["state"]=="REVERSED"
+            # The existing Android candidate decoder must preserve SQL's current state.
+            # No production transport is connected: the HTTP responses are passed by CI stdin.
+            member_scope={"userId":str(member_a),"tenantId":str(t),"role":"TENANT_MEMBER"}
+            for form,scope,raw_ack in ((prepared_review,admin_scope,replay),
+                (dict(scope=json.dumps([str(member_a),str(t),"TENANT_MEMBER"],separators=(",",":")),
+                      kind="CONTEST",path=f"/manual-receipts/{rid}/CONTEST",body=contest_review),
+                 member_scope,contest_replay)):
+                view=dict(op="PRODUCT_REVIEW_ACK",prepared=form,scope=scope,raw=raw_ack)
+                proc=await asyncio.to_thread(subprocess.run,[str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],
+                    input=json.dumps(view),text=True,capture_output=True,cwd=root,timeout=30)
+                assert proc.returncode==0,"M42925_MOBILE_REPLAY_REJECTED"
+                assert json.loads(proc.stdout)=={"state":"REVERSED"}
+            print("M42925_ANDROID_HTTP_PG18_REPLAY_CURRENT_STATE=PASS")
             assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==0
             assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",t)==2
             print("M42854_FINANCIAL_REPLAY_CURRENT_STATE_NO_DUPLICATE_JOURNAL=PASS")

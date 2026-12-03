@@ -67,6 +67,11 @@ export async function exerciseCandidate(p:Prepared,s:Scope,send:(path:string,bod
  require(raw&&typeof raw==='object'&&!Array.isArray(raw)&&Object.keys(raw).length===1,'Resposta não confirmada.');
  const x=raw as Record<string,unknown>;
  if(p.kind==='ADMIT'){require(typeof x.obligations==='number'&&Number.isInteger(x.obligations)&&x.obligations>=1&&x.obligations<=120);return {obligations:x.obligations};}
- if(p.kind==='CONFIRM'||p.kind==='REVERSE'||p.kind==='CONTEST'){const expected={CONFIRM:'CONFIRMED',REVERSE:'REVERSED',CONTEST:'CONTESTED'}[p.kind];require(x.state===expected,'Estado não confirmado.');return {state:expected};}
+ if(p.kind==='CONFIRM'||p.kind==='REVERSE'||p.kind==='CONTEST'){
+  // SQL idempotency returns the current state, including later contest/reversal.
+  const allowed:readonly string[]={CONFIRM:['CONFIRMED','CONTESTED','REVERSED'],REVERSE:['REVERSED'],CONTEST:['CONTESTED','REVERSED']}[p.kind];
+  require(typeof x.state==='string'&&allowed.includes(x.state),'Estado não confirmado.');
+  return {state:x.state as 'CONFIRMED'|'CONTESTED'|'REVERSED'};
+ }
  const key=p.kind==='POLICY'?'cycle_id':p.kind==='CONSENT'?'consent_id':p.kind==='RECEIPT'?'receipt_id':'event_id';return {[key]:uuid(x[key])};
 }

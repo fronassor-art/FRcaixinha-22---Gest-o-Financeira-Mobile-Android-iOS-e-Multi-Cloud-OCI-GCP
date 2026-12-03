@@ -12,7 +12,7 @@ export type Transport={
 const fail=():never=>{throw Error('Resposta V2.3 inconsistente. Nenhum dado confirmado.');};
 const rec=(v:unknown):Record<string,unknown>=>{if(!v||typeof v!=='object'||Array.isArray(v))return fail();return v as Record<string,unknown>;};
 function exact(v:unknown,keys:string){const x=rec(v);const k=keys.split(' ');if(Object.keys(x).length!==k.length||k.some(s=>!Object.hasOwn(x,s)))return fail();return x;}
-export function uuid(v:unknown):string {if(typeof v!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v))return fail();return v.toLowerCase();}
+export function uuid(v:unknown):string {if(typeof v!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v))return fail();if(v==='00000000-0000-0000-0000-000000000000')return fail();return v.toLowerCase();}
 function date(v:unknown):string{civilDateDayNumberV22(v);return v as string;}
 function num(v:unknown,min=0,max=Number.MAX_SAFE_INTEGER):number{if(typeof v!=='number'||!Number.isSafeInteger(v)||v<min||v>max)return fail();return v;}
 function one<T extends string>(v:unknown,allowed:readonly T[]):T{if(typeof v!=='string'||!allowed.includes(v as T))return fail();return v as T;}
