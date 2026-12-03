@@ -1904,7 +1904,7 @@ jobs:
           conflict_sig="public.fr_v23_ledger_scope_immutable()"
           sql("CREATE FUNCTION "+conflict_sig+" RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END;';")
           conflict_hash=sql("SELECT md5(pg_get_functiondef('"+conflict_sig+"'::regprocedure));")
-          sql(private_start+private_check+"\nROLLBACK;","already exists")
+          sql(private_start+private_check+"\nROLLBACK;","M42855_FUNCTION")
           assert sql(private_absent)=="0" and sql(functions)=="1"
           assert sql("SELECT md5(pg_get_functiondef('"+conflict_sig+"'::regprocedure));")==conflict_hash
           sql("DROP FUNCTION "+conflict_sig+";")
