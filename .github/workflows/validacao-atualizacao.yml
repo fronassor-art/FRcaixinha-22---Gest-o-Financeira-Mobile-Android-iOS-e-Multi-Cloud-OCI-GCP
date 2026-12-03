@@ -1893,6 +1893,23 @@ jobs:
           assert sql(private_absent)=="0"
           print("M42891_45_PRIVATE_FUNCTIONS_41_NON_SUPER_9_DEPENDENCY_TRIGGERS_ROLLBACK=PASS")
           print("M42891_RUNTIME_GRANTS_ZERO_OPERATIONAL_TRIGGERS_DEFERRED=PASS")
+          # M42894: collisions must abort the candidate transaction without partial objects.
+          # Keep each conflicting fixture outside the attempted install transaction.
+          sql("CREATE ROLE "+private_role+" NOLOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT NOCREATEROLE NOCREATEDB NOREPLICATION;")
+          sql(private_start+private_check+"\nROLLBACK;","already exists")
+          assert sql(private_absent)=="1" and sql(functions)=="0"
+          sql("DROP ROLE "+private_role+";")
+          unchanged()
+          assert sql(private_absent)=="0"
+          conflict_sig="public.fr_v23_ledger_scope_immutable()"
+          sql("CREATE FUNCTION "+conflict_sig+" RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END;';")
+          conflict_hash=sql("SELECT md5(pg_get_functiondef('"+conflict_sig+"'::regprocedure));")
+          sql(private_start+private_check+"\nROLLBACK;","already exists")
+          assert sql(private_absent)=="0" and sql(functions)=="1"
+          assert sql("SELECT md5(pg_get_functiondef('"+conflict_sig+"'::regprocedure));")==conflict_hash
+          sql("DROP FUNCTION "+conflict_sig+";")
+          unchanged()
+          print("M42894_ROLE_AND_FUNCTION_COLLISION_ABORT_ATOMIC_ROLLBACK=PASS")
           print("M42891_REVIEW_SHA256="+hashlib.sha256(draft.encode()).hexdigest())
           PY
       - name: M42893 — materializar SQL privado somente para revisão
