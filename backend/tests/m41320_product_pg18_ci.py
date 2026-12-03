@@ -742,6 +742,105 @@ async def main():
                 try: await conn.fetchval("SELECT count(*) FROM public.fr_v23_member_consent")
                 except asyncpg.InsufficientPrivilegeError: pass
                 else: raise AssertionError("direct consent table access")
+            # M42915: actual application login + original HTTP routes with exactly
+            # the fourteen EXECUTE signatures installed by M42913. The private
+            # owner's broader fixture ACL is unchanged here; M42909 independently
+            # verifies the column-level private boundary. No original DB access.
+            import runpy
+            read_contract=runpy.run_path(str(root/"backend/scripts/frfinance_m42908_cycle_read_ci.py"))
+            read_signatures=list(read_contract["FULL_ENTRY"])
+            expected_read_oids=set(await owner.fetchval(
+                "SELECT array_agg(to_regprocedure('public.'||s)::oid) FROM unnest($1::text[]) AS u(s)",
+                read_signatures))
+            assert len(expected_read_oids)==14 and None not in expected_read_oids
+            catalog_sql="""SELECT p.oid,format('%I.%I(%s)',n.nspname,p.proname,oidvectortypes(p.proargtypes)) AS sig,
+                has_function_privilege('frcaixinha_pg18_app',p.oid,'EXECUTE') AS allowed,
+                ARRAY(SELECT format('%s:%s:%s:%s',a.grantor,a.grantee,a.privilege_type,a.is_grantable)
+                    FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                    ORDER BY a.grantor,a.grantee,a.privilege_type,a.is_grantable) AS acl,
+                EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                    WHERE a.grantee='frcaixinha_pg18_app'::regrole AND a.grantor=p.proowner
+                      AND a.privilege_type='EXECUTE' AND NOT a.is_grantable) AS direct
+                FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                WHERE n.nspname='public' AND left(p.proname,7)='fr_v23_' ORDER BY p.oid"""
+            before_acl=await owner.fetch(catalog_sql)
+            assert len(before_acl)==49
+            enabled_oids={f["oid"] for f in before_acl if f["allowed"]}
+            assert len(enabled_oids)==25 and expected_read_oids<=enabled_oids
+            removed=[f for f in before_acl if f["allowed"] and f["oid"] not in expected_read_oids]
+            assert len(removed)==11 and all(f["direct"] for f in removed)
+            sigs=",".join(f["sig"] for f in removed)
+            # Committed only in the preflighted, disposable CI service, so the
+            # existing asyncpg login (not SET ROLE) sees the ACL transition.
+            await owner.execute("REVOKE EXECUTE ON FUNCTION "+sigs+" FROM frcaixinha_pg18_app")
+            try:
+                async with pool.acquire() as db:
+                    assert await db.fetchval("SELECT current_user=session_user AND session_user='frcaixinha_pg18_app' AND current_database()='frcaixinha_ci' AND inet_server_port()=5432")
+                    actual=set(await db.fetchval("""SELECT array_agg(p.oid) FROM pg_proc p
+                        JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public'
+                        AND left(p.proname,7)='fr_v23_' AND has_function_privilege(current_user,p.oid,'EXECUTE')"""))
+                    assert actual==expected_read_oids
+                cy=f"/cycles/{c2}"
+                member_path=cy+f"/members/{ma}"
+                routes=[
+                    ("/cycles",h),
+                    (cy+"/policy",ha),
+                    (f"/manual-receipts/{rid}",ha),
+                    (cy+"/financial-summary",h),
+                    (cy+"/my-contributions",ha),
+                    (member_path+"/contribution-position?reference_date=2027-01-12",ha),
+                    (member_path+"/capital-days-scenario?cutoff_exclusive=2027-01-12",ha),
+                    (member_path+"/reconciliation-position",ha),
+                    (member_path+"/exit-request",ha),
+                    (cy+"/closing-basis?cutoff_exclusive=2027-01-12",h),
+                    (cy+"/expenses",h),
+                    (cy+"/reserves",h),
+                    (cy+"/workspace",ha),
+                    ("/form-options",h),
+                    (cy+"/form-options?kind=ADMIT",h),
+                ]
+                responses15={}
+                for suffix,headers in routes:
+                    response=await client.get(prefix+suffix,headers=headers)
+                    assert response.status_code==200,("M42915_READ",suffix,response.status_code)
+                    assert response.headers["cache-control"]=="no-store"
+                    responses15[suffix]=response.json()
+                assert responses15[cy+"/workspace"]["membership_id"]==str(ma)
+                assert responses15[cy+"/workspace"]["reserves"] is None
+                assert responses15[cy+"/policy"]["policy_hash"]==payload2["policy_hash"]
+                for suffix,headers in [
+                    (cy+"/workspace",ho),(cy+"/workspace",hb),
+                    (cy+"/closing-basis?cutoff_exclusive=2027-01-12",ha),
+                    ("/cycles",{"Authorization":"Bearer "+"z"*64}),
+                ]:
+                    response=await client.get(prefix+suffix,headers=headers)
+                    assert response.status_code==403 and response.headers["cache-control"]=="no-store"
+                # A valid authenticated admin still cannot call write SQL;
+                # the HTTP test override only substitutes the release dependency.
+                denied=await client.post(prefix+"/policies/preview",json=cycle,headers=h)
+                assert denied.status_code==403 and denied.headers["cache-control"]=="no-store"
+                denied=await client.post(prefix+"/manual-receipts",json=new_receipt(obligation2,1000),headers=h)
+                assert denied.status_code==403 and denied.headers["cache-control"]=="no-store"
+                # Existing Android parsers consume actual HTTP readbacks under
+                # the restricted login. No synthetic payload substitution.
+                member_scope={"userId":str(member_a),"tenantId":str(t),"role":"TENANT_MEMBER"}
+                for op,suffix in [
+                    ("RECON_VIEW",member_path+"/reconciliation-position"),
+                    ("EXIT_VIEW",member_path+"/exit-request"),
+                ]:
+                    data=responses15[suffix]
+                    view=dict(op=op,raw=data,scope=member_scope,cycle=c2,member=str(ma),
+                              policyHash=payload2["policy_hash"])
+                    proc=await asyncio.to_thread(subprocess.run,
+                        [str(root/"node_modules/.bin/tsx"),"src/tests/m41440_onboarding_form_bridge.ts"],
+                        input=json.dumps(view),text=True,capture_output=True,cwd=root,timeout=30)
+                    assert proc.returncode==0,("M42915_ANDROID_READBACK",op)
+                    assert type(json.loads(proc.stdout)) is dict
+                print("M42915_REAL_LOGIN_14_EXECUTE_15_HTTP_GET_11_WRITE_ACL_DENIED_ANDROID_READBACK=PASS")
+            finally:
+                await owner.execute("GRANT EXECUTE ON FUNCTION "+sigs+" TO frcaixinha_pg18_app")
+                assert await owner.fetch(catalog_sql)==before_acl,"M42915_CI_ACL_RESTORE_DRIFT"
+            print("M42915_CI_FUNCTION_ACL_RESTORED=PASS")
             # M41400: compose canonical identity proof with cycle consent; no financial admission.
             from m41400_cycle_identity_ci import exercise
             person,new_member=await asyncio.to_thread(exercise,t,UUID(c),UUID(c2),h["Authorization"].split()[1],ha["Authorization"].split()[1],doc,payload["policy_hash"])
