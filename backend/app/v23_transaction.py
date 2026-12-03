@@ -23,6 +23,10 @@ from .v23_sql_contract import PRODUCT_SQL
 # evidence, idempotency, accounting and all persistent state.
 _FINANCIAL_IDS = {
     "SELECT public.fr_v23_record($1,$2,$3,$4,$5,$6,$7,$8,$9) AS receipt_id": "receipt_id",
+    "SELECT public.fr_v23_accept_policy($1,$2,$3,$4,$5,$6) AS consent_id": "consent_id",
+    "SELECT public.fr_v23_cycle($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) AS cycle_id": "cycle_id",
+    "SELECT public.fr_v23_invite($1,$2,$3,$4,$5,$6,$7) AS invitation_id": "invitation_id",
+    "SELECT public.fr_v23_exit_request($1,$2,$3,$4,$5,$6) AS request_id": "request_id",
     "SELECT public.fr_v23_expense_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS event_id": "event_id",
     "SELECT public.fr_v23_reserve_event($1,$2,$3,$4,$5,$6,$7,$8) AS event_id": "event_id",
 }
@@ -36,8 +40,11 @@ _REVIEW_STATES = {
     "CONTEST": ("CONTESTED", "REVERSED"),
     "REVERSE": ("REVERSED",),
 }
+_POLICY_PREVIEW = "SELECT public.fr_v23_preview($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) AS policy_hash"
+_INVITE_REVOCATION = "SELECT public.fr_v23_revoke_invite($1,$2,$3,$4) AS state"
 _FINANCIAL_STATEMENTS = frozenset((*_FINANCIAL_IDS, _FINANCIAL_ADMISSION,
-                                   _FINANCIAL_REVIEW, _FINANCIAL_RECEIPT))
+                                   _FINANCIAL_REVIEW, _FINANCIAL_RECEIPT,
+                                   _POLICY_PREVIEW, _INVITE_REVOCATION))
 assert _FINANCIAL_STATEMENTS <= PRODUCT_SQL.keys()
 
 
@@ -63,6 +70,13 @@ def _check_financial_ack(statement, args, row):
         if statement in _FINANCIAL_IDS:
             key = _FINANCIAL_IDS[statement]
             valid = set(values) == {key} and _uuid_ack(values[key])
+        elif statement == _POLICY_PREVIEW:
+            digest = values.get("policy_hash")
+            valid = (set(values) == {"policy_hash"} and type(digest) is str
+                     and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest))
+        elif statement == _INVITE_REVOCATION:
+            valid = (set(values) == {"state"} and type(values["state"]) is str
+                     and values["state"] == "REVOKED")
         elif statement == _FINANCIAL_ADMISSION:
             valid = (set(values) == {"obligations"}
                      and type(values["obligations"]) is int

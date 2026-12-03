@@ -229,7 +229,21 @@ async def test_m42854_financial_acknowledgement_before_commit(monkeypatch):
     receipt_row = dict(receipt_id=receipt, contribution_id=actor, cycle_id=cycle,
                        amount_cents=15000, method="DINHEIRO", occurred=day, state="PENDING",
                        origin="MANUAL", bank_reconciled=False)
+    policy_args = (token,tenant,request,day,day,day,day,15000,1500,90,3,"MANUAL",actor)
     cases = [
+        ("preview", policy_args, {"policy_hash":"a"*64},
+         [None, {"policy_hash":"A"*64},{"policy_hash":"g"*64},{"policy_hash":"a"*63},
+          {"policy_hash":"a"*64,"accepted":True},{"policy_hash":True}]),
+        ("cycle", (*policy_args,"a"*64), {"cycle_id":cycle},
+         [None,{"cycle_id":UUID(int=0)},{"cycle_id":str(cycle)},{"cycle_id":cycle,"accepted":True}]),
+        ("accept_policy", (token,tenant,cycle,"a"*64,day,1), {"consent_id":receipt},
+         [None,{"consent_id":str(receipt)},{"consent_id":UUID(int=0)},{"consent_id":receipt,"active":True}]),
+        ("invite", (token,tenant,cycle,actor,day,1,day), {"invitation_id":receipt},
+         [None,{"invitation_id":False},{"invitation_id":UUID(int=0)},{"invitation_id":receipt,"delivered":True}]),
+        ("exit_request", (token,tenant,cycle,actor,request,"a"*64), {"request_id":receipt},
+         [None,{"request_id":str(receipt)},{"request_id":UUID(int=0)},{"request_id":receipt,"payout_authorized":True}]),
+        ("revoke_invite", (token,tenant,cycle,receipt), {"state":"REVOKED"},
+         [None,{"state":"ACTIVE"},{"state":"ACCEPTED"},{"state":True},{"state":"REVOKED","delivered":True}]),
         ("record", record_args, {"receipt_id": receipt},
          [None, {"receipt_id": UUID(int=0)}, {"receipt_id": str(receipt)},
           {"receipt_id": receipt, "bank_reconciled": True}]),
