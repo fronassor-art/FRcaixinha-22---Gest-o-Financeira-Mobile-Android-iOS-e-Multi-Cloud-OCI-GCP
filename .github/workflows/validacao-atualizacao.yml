@@ -1910,6 +1910,26 @@ jobs:
           sql("DROP FUNCTION "+conflict_sig+";")
           unchanged()
           print("M42894_ROLE_AND_FUNCTION_COLLISION_ABORT_ATOMIC_ROLLBACK=PASS")
+          # M42896: check exact catalog identities before and after private install.
+          fence=runpy.run_path("backend/scripts/frfinance_m42896_private_catalog_fence.py")
+          pre=fence["catalog_fence"](raw,bundle["CI_ROLES"],private_role,installed=False)
+          post=fence["catalog_fence"](raw,bundle["CI_ROLES"],private_role,installed=True)
+          review96=fence["review"](raw)
+          assert "M42896_REVIEW_ONLY_NOT_AUTHORIZED" in review96 and review96.endswith("ROLLBACK;\n")
+          sql(cap_start+pre+private_body+"\n"+private_check+"\n"+post+"\nROLLBACK;")
+          unchanged()
+          sql(cap_start+"ALTER TABLE public.fr_v23_events DROP CONSTRAINT fr_v23_event_ledger_tenant_fk;\n"+pre+"\nROLLBACK;","M42896_EVENT_FK")
+          unchanged()
+          sql(cap_start+"ALTER TABLE public.fr_v23_receipts NO FORCE ROW LEVEL SECURITY;\n"+pre+"\nROLLBACK;","M42896_TABLE_BOUNDARY")
+          unchanged()
+          swapped=("DROP TRIGGER m42863_immutable_row ON public.fr_v23_receipts;\n"
+                   "CREATE TRIGGER m42863_immutable_row BEFORE UPDATE OR DELETE ON public.fr_v23_receipts "
+                   "FOR EACH ROW EXECUTE FUNCTION public.fr_v23_plan_change_immutable();\n")
+          sql(cap_start+pre+private_body+"\n"+private_check+"\n"+swapped+post+"\nROLLBACK;","M42896_TRIGGER_BINDING")
+          unchanged()
+          assert sql(private_absent)=="0"
+          print("M42896_EXACT_PRE_POST_CATALOG_AND_THREE_NEGATIVES_ROLLBACK=PASS")
+
           print("M42891_REVIEW_SHA256="+hashlib.sha256(draft.encode()).hexdigest())
           PY
       - name: M42893 — materializar SQL privado somente para revisão
