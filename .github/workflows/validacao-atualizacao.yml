@@ -1895,6 +1895,17 @@ jobs:
           print("M42891_RUNTIME_GRANTS_ZERO_OPERATIONAL_TRIGGERS_DEFERRED=PASS")
           print("M42891_REVIEW_SHA256="+hashlib.sha256(draft.encode()).hexdigest())
           PY
+      - name: M42893 — materializar SQL privado somente para revisão
+        env:
+          FRCAIXINHA_CI_ISOLATED: '1'
+        run: python -B backend/scripts/frfinance_m42893_review_artifact.py
+      - name: Publicar artefato SQL M42893 somente para revisão
+        uses: actions/upload-artifact@v4
+        with:
+          name: fr-finance-m42893-private-install-review-only
+          path: ${{ runner.temp }}/frfinance_m42893_review_only.sql
+          if-no-files-found: error
+          retention-days: 7
       - name: M42800 — V2.3 na API principal, pool original e suíte transacional existente
         env:
           ENVIRONMENT: development
