@@ -1974,13 +1974,24 @@ jobs:
            UPDATE public.users SET fr_v23_approval_version=v WHERE id=u RETURNING fr_v23_approval_version INTO v2;
            IF v2 IS NULL OR v=v2 THEN RAISE EXCEPTION 'M42897_VERSION_REPLAY'; END IF;
           END $check97$;"""
-          composed97=install97["compose"](raw,ci=True)
+          # M42898: M42856 already checked the live Docker service address.
+          # Pin the inner SQL check to precisely that verified address.
+          composed97=install97["compose"](raw,ci=True,ci_address=address)
+          for kwargs in ({"ci":True}, {"ci":True,"ci_address":"127.0.0.1"},
+                         {"ci":False,"ci_address":address}):
+              try: install97["compose"](raw,**kwargs)
+              except ValueError: pass
+              else: raise AssertionError("M42898 invalid address binding accepted")
           sql(cap_start+seed97+composed97+"\n"+check97+"\nROLLBACK;")
           unchanged()
           assert sql(private_absent)=="0"
           assert sql("SELECT count(*) FROM public.users WHERE id='00000000-0000-4000-8000-000000042897';")=="0"
           sql(cap_start+composed97.replace("current_database()<>'frcaixinha_ci'","current_database()<>'wrong_ci_database'",1)+"\nROLLBACK;","M42897_DATABASE_IDENTITY")
           unchanged()
+          wrong_address="192.0.2.1" if address!="192.0.2.1" else "192.0.2.2"
+          sql(cap_start+install97["compose"](raw,ci=True,ci_address=wrong_address)+"\nROLLBACK;","M42897_DATABASE_IDENTITY")
+          unchanged()
+          print("M42898_EXACT_DOCKER_ADDRESS_AND_NEGATIVES=PASS")
           print("M42897_COMPOSED_PRIVATE_INSTALL_LEGACY_DATA_VERSION_ROLLBACK=PASS")
           print("M42897_REVIEW_SHA256="+manifest97["sha256"])
 
