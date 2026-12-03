@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {newFlow,onboarding,demoOffer,integratedJournal,openFlowCycle,inviteMember,acceptMember,mergeFinance,balances,expense,importBatch,offerCredit,respondCredit,requestCredit,decideCredit,disburseCredit,repayCredit,price,previewClosing,settleClosing,requestExit} from '../services/integratedProductFlowV23';
-import {firstDemoCycle,recordManual,confirmManual,paid} from '../services/productHomologationV23';
+import {firstDemoCycle,recordManual,confirmManual,paid,reverseManual} from '../services/productHomologationV23';
 let f=newFlow();const c={...firstDemoCycle,cents:10000,first:'2026-12-10',last:'2027-02-10',closing:'2027-03-20'};
 assert.throws(()=>openFlowCycle(f,'TENANT_ADMIN',c,true));
 assert.throws(()=>onboarding(f,'TENANT_ADMIN','INVITE'));
@@ -24,6 +24,29 @@ for(const [i,o] of f.obligations.slice(1).entries()){
 }
 assert.equal(balances(f,c.id).capital,50000);
 assert.equal(balances(f,c.id,'2026-12-10').cash,10000);
+// M42922: backdated events must preserve later recorded cash and atomicity.
+const futureSpent=expense(f,'TENANT_ADMIN',c.id,45000,'2027-02-10','DEMO-FUTURE-EXP','Recibo fictício');
+const beforeFuture=JSON.stringify(futureSpent);
+assert.throws(()=>expense(futureSpent,'TENANT_ADMIN',c.id,10000,'2026-12-10','DEMO-RETRO-EXP','Recibo fictício'),/insuficiência histórica/);
+assert.equal(JSON.stringify(futureSpent),beforeFuture);
+const exactRetro=expense(futureSpent,'TENANT_ADMIN',c.id,5000,'2026-12-10','DEMO-RETRO-OK','Recibo fictício');
+assert.equal(balances(exactRetro,c.id,'2027-02-10').manual,0);
+const impossibleReserve=requestCredit(futureSpent,a,c.id,10000,200,2,'2027-01-10',true);
+assert.throws(()=>decideCredit(impossibleReserve,'TENANT_ADMIN',impossibleReserve.loans[0].id,true),/Caixa livre insuficiente/);
+assert.equal(impossibleReserve.loans[0].state,'REQUESTED');
+const future350=expense(f,'TENANT_ADMIN',c.id,35000,'2027-02-10','DEMO-FUTURE-350','Recibo fictício');
+const reserveRequest=requestCredit(future350,a,c.id,10000,200,2,'2027-01-10',true);
+const reserved=decideCredit(reserveRequest,'TENANT_ADMIN',reserveRequest.loans[0].id,true);
+const laterReceipt=reserved.receipts.find(r=>r.date==='2027-02-10')!;
+assert(laterReceipt);
+const reduced=mergeFinance(reserved,reverseManual(reserved,'TENANT_ADMIN',laterReceipt.id,'Estorno fictício','2027-02-10'));
+assert.equal(balances(reduced,c.id,'2027-02-10').manual,5000);
+const beforeDisburse=JSON.stringify(reduced);
+assert.throws(()=>disburseCredit(reduced,'TENANT_ADMIN',reduced.loans[0].id,'2027-01-10','DEMO-RETRO-OUT','Recibo fictício'),/insuficiência histórica/);
+assert.equal(JSON.stringify(reduced),beforeDisburse);
+assert.equal(reduced.loans[0].state,'RESERVED');
+const validDisburse=disburseCredit(reserved,'TENANT_ADMIN',reserved.loans[0].id,'2027-01-10','DEMO-RETRO-VALID','Recibo fictício');
+assert.equal(balances(validDisburse,c.id,'2027-02-10').manual,5000);
 assert.throws(()=>expense(f,'TENANT_ADMIN',c.id,15000,'2026-12-10','DEMO-FUTURE-CASH','Recibo fictício'));
 f=offerCredit(f,'TENANT_ADMIN',c.id,[a,b],10000,'2027-01-31');assert.equal(f.loans.length,0);
 assert.throws(()=>respondCredit(f,'demo-member-c',f.campaigns[0].id,'INTERESTED','2027-01-10'));

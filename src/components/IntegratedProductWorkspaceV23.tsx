@@ -24,7 +24,7 @@ export function IntegratedProductWorkspaceV23({flow:f,role,canAdmin,apply,reset}
  const loans=f.loans.filter(l=>l.cycleId===cycle&&(admin||l.member===own));
  const campaigns=f.campaigns.filter(o=>o.cycleId===cycle&&(admin||o.members.includes(own)));
  const admissions=f.admissions.filter(a=>a.cycleId===cycle&&(admin||a.member===own));
- function act(fn:(v:Flow)=>Flow){setReview(null);setPreview('');apply(fn);}
+ function act(fn:(v:Flow)=>Flow){setReview(null);setPreview('');setAccepted(false);apply(fn);}
  function local(fn:()=>void){try{fn();setError('');}catch(e){setError(e instanceof Error?e.message:'Dados inválidos.');}}
  const bps=()=>{const n=Number(rate);if(!/^\d{1,3}(\.\d{1,2})?$/.test(rate)||n>100)throw Error('Taxa mensal fictícia inválida.');return Math.round(n*100);};
  return <section className="space-y-3 rounded-xl bg-white p-3 border border-indigo-200">
@@ -48,12 +48,12 @@ export function IntegratedProductWorkspaceV23({flow:f,role,canAdmin,apply,reset}
     <p className="text-sm font-semibold">{f.settled.includes(cycle)?'Liquidado em simulação':'Em homologação'}</p>
     {admin&&<div className="grid gap-2 sm:grid-cols-2">
       <label className="text-sm">Membro fictício<select className={field} value={member} onChange={e=>{setMember(e.target.value);setAccepted(false);}}><option value="demo-member-a">Membro A</option><option value="demo-member-b">Membro B</option><option value="demo-member-c">Membro C</option></select></label>
-      <label className="text-sm">Cotas no convite<input className={field} type="number" min="1" max="400" value={quotas} onChange={e=>setQuotas(Number(e.target.value))}/></label>
+      <label className="text-sm">Cotas no convite<input className={field} type="number" min="1" max="400" value={quotas} onChange={e=>{setQuotas(Number(e.target.value));setAccepted(false);}}/></label>
     </div>}
     <div className="grid gap-2 sm:grid-cols-2">
-      <label className="text-sm">Data civil da operação<input type="date" className={field} value={date} onChange={e=>{setDate(e.target.value);setReview(null);setPreview('');}}/></label>
+      <label className="text-sm">Data civil da operação<input type="date" className={field} value={date} onChange={e=>{setDate(e.target.value);setReview(null);setPreview('');setAccepted(false);}}/></label>
       <label className="text-sm">Valor (R$)<input className={field} inputMode="decimal" value={amount} onChange={e=>{setAmount(e.target.value);setPreview('');setAccepted(false);}}/></label>
-      {admin&&<><label className="text-sm">Referência DEMO única<input className={field} value={reference} onChange={e=>setReference(e.target.value)}/></label><label className="text-sm">Evidência fictícia<input className={field} maxLength={160} value={evidence} onChange={e=>setEvidence(e.target.value)}/></label></>}
+      {admin&&<><label className="text-sm">Referência DEMO única<input className={field} value={reference} onChange={e=>{setReference(e.target.value);setAccepted(false);}}/></label><label className="text-sm">Evidência fictícia<input className={field} maxLength={160} value={evidence} onChange={e=>{setEvidence(e.target.value);setAccepted(false);}}/></label></>}
     </div>
     <label className="flex gap-2 text-sm"><input type="checkbox" checked={accepted} onChange={e=>setAccepted(e.target.checked)}/> Confirmar aceite/evidência da etapa de teste selecionada</label>
     <div className="space-y-2 border-t pt-2">
@@ -102,7 +102,7 @@ export function IntegratedProductWorkspaceV23({flow:f,role,canAdmin,apply,reset}
     </div>
     {admin&&<div className="space-y-2 border-t pt-2">
      <h5 className="font-semibold">Capital-Dias, resultado e encerramento</h5>
-     <label className="block text-sm">Corte exclusivo (escolha expressa, diferente da data-alvo de liquidação)<input className={field} type="date" value={cutoff} onChange={e=>{setCutoff(e.target.value);setReview(null);}}/></label>
+     <label className="block text-sm">Corte exclusivo (escolha expressa, diferente da data-alvo de liquidação)<input className={field} type="date" value={cutoff} onChange={e=>{setCutoff(e.target.value);setReview(null);setAccepted(false);}}/></label>
      <button className={btn} type="button" onClick={()=>local(()=>setReview(previewClosing(f,'TENANT_ADMIN',cycle,cutoff)))}>Apurar prévia com dados do ciclo</button>
      {review&&<div className="space-y-1 text-sm">
        <p>Lucro líquido: {money(Number(review.net))} · Administração {money(Number(review.admin))} · Membros {money(Number(review.memberPool))} · Pendente {money(Number(review.pending))}</p>

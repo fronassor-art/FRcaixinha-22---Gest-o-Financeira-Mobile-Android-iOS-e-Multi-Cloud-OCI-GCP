@@ -104,7 +104,9 @@ function uniqueRef(f:Flow,reference:string):void{
 export function expense(f:Flow,role:Role,cycleId:string,amount:number,date:string,reference:string,evidence:string):Flow{
  admin(role);const c=open(f,cycleId);uniqueRef(f,reference);
  demand(c.mode!=='MERCADO_PAGO'&&money(amount)&&inCycle(c,date)&&evidenceOk(evidence)&&amount<=balances(f,cycleId,date).manualAvailable,'Despesa sem evidência, modo compatível ou caixa disponível.');
- return {...f,cashEvents:[...f.cashEvents,{id:'demo-cash-'+(f.cashEvents.length+1),cycleId,date,cents:amount,kind:'EXPENSE',evidence,reference}]};
+ // Validate the entire effective-date history, not only cash on the new event's date.
+ const next:Flow={...f,cashEvents:[...f.cashEvents,{id:'demo-cash-'+(f.cashEvents.length+1),cycleId,date,cents:amount,kind:'EXPENSE',evidence,reference}]};
+ return mergeFinance(f,next);
 }
 export function importBatch(f:Flow,role:Role,cycleId:string,batchId:string,cutoff:string,rows:readonly ManualInput[],accepted:boolean):Flow{
  admin(role);const c=open(f,cycleId);demand(refOk(batchId)&&accepted&&inCycle(c,cutoff)&&rows.length>0&&rows.length<=1000,'Lote, corte ou aceite inválido.');
@@ -166,14 +168,21 @@ function getLoan(f:Flow,id:string):Loan{const l=f.loans.find(l=>l.id===id);if(!l
 export function decideCredit(f:Flow,role:Role,id:string,approved:boolean):Flow{
  admin(role);const l=getLoan(f,id);open(f,l.cycleId);
  demand(l.state==='REQUESTED'&&active(f,l.cycleId,l.member),'Pedido não decidível.');
- if(approved)demand(l.principal<=balances(f,l.cycleId,l.disbursement).manualAvailable,'Caixa livre insuficiente.');
+ if(approved){
+  const obligations=new Set(f.obligations.filter(o=>o.cycleId===l.cycleId).map(o=>o.id));
+  const dates=new Set([l.disbursement,...f.receipts.filter(r=>obligations.has(r.obligationId)).flatMap(r=>r.reversalDate?[r.date,r.reversalDate]:[r.date]),...f.cashEvents.filter(e=>e.cycleId===l.cycleId).map(e=>e.date)]);
+  // An earlier reservation must not consume cash already committed on a later recorded date.
+  for(const date of dates)if(date>=l.disbursement)demand(l.principal<=balances(f,l.cycleId,date).manualAvailable,'Caixa livre insuficiente na data ou em evento posterior registrado.');
+ }
  return {...f,loans:f.loans.map(x=>x===l?{...x,state:approved?'RESERVED':'REJECTED'}:x)};
 }
 export function disburseCredit(f:Flow,role:Role,id:string,date:string,reference:string,evidence:string):Flow{
  admin(role);const l=getLoan(f,id),c=open(f,l.cycleId);uniqueRef(f,reference);
  const capital=f.obligations.filter(o=>o.cycleId===l.cycleId&&o.member===l.member).reduce((n,o)=>n+paidAt(f,o.id,date),0);
  demand(c.mode!=='MERCADO_PAGO'&&l.state==='RESERVED'&&date===l.disbursement&&active(f,l.cycleId,l.member)&&capital>=l.principal&&evidenceOk(evidence)&&balances(f,l.cycleId,date).manual>=balances(f,l.cycleId,date).reserved,'Desembolso fictício sem reserva, evidência, elegibilidade ou data aceita; reavalie a simulação.');
- return {...f,loans:f.loans.map(x=>x===l?{...x,state:'DISBURSED'}:x),cashEvents:[...f.cashEvents,{id:'demo-cash-'+(f.cashEvents.length+1),cycleId:l.cycleId,member:l.member,date,cents:l.principal,kind:'CREDIT_OUT',reference,evidence}]};
+ const next:Flow={...f,loans:f.loans.map(x=>x===l?{...x,state:'DISBURSED'}:x),cashEvents:[...f.cashEvents,{id:'demo-cash-'+(f.cashEvents.length+1),cycleId:l.cycleId,member:l.member,date,cents:l.principal,kind:'CREDIT_OUT',reference,evidence}]};
+ // Recheck after reservation: a subsequent reversal can have reduced later liquidity.
+ return mergeFinance(f,next);
 }
 export function repayCredit(f:Flow,role:Role,id:string,amount:number,date:string,reference:string,evidence:string):Flow{
  admin(role);const l=getLoan(f,id),c=open(f,l.cycleId);uniqueRef(f,reference);
