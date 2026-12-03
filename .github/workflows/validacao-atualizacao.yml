@@ -1929,6 +1929,61 @@ jobs:
           unchanged()
           assert sql(private_absent)=="0"
           print("M42896_EXACT_PRE_POST_CATALOG_AND_THREE_NEGATIVES_ROLLBACK=PASS")
+          # M42897: exercise the full composed envelope against preexisting data.
+          install97=runpy.run_path("backend/scripts/frfinance_m42897_private_install_review.py")
+          local97=install97["review"](raw)
+          manifest97=install97["validate"](raw,local97)
+          assert manifest97["functions"]==45 and manifest97["locked_relations"]==30
+          for tampered in (local97.replace(install97["GUARD"],"",1),
+                           local97.replace("ROLLBACK;","COMMIT;"),
+                           local97.replace("5433","5432",1)):
+              try: install97["validate"](raw,tampered)
+              except ValueError: pass
+              else: raise AssertionError("M42897 modified review accepted")
+          seed97="""DO $seed97$ DECLARE u uuid:='00000000-0000-4000-8000-000000042897';
+           a uuid:='00000000-0000-4000-8000-000000042898';
+          BEGIN
+            INSERT INTO public.users(id,email,full_name,cpf,phone,status)
+              VALUES(u,'ci-m42897@example.invalid','CI before install',left(replace(u::text,'-',''),14),'+550000000000','ACTIVE');
+            INSERT INTO public.tenants(id,display_name,contracting_party_id,admin_user_id,status)
+              VALUES(a,'CI before install',a::text,u,'ATIVO');
+            IF NOT EXISTS(SELECT 1 FROM public.ledger_accounts WHERE tenant_id=a)
+            THEN RAISE EXCEPTION 'M42897_SEED_LEDGER'; END IF;
+          END $seed97$;
+          CREATE TEMP TABLE m42897_before ON COMMIT DROP AS
+           SELECT 'users' AS rel,to_jsonb(u) AS value FROM public.users u WHERE id='00000000-0000-4000-8000-000000042897'
+           UNION ALL SELECT 'tenants',to_jsonb(t) FROM public.tenants t WHERE id='00000000-0000-4000-8000-000000042898'
+           UNION ALL SELECT 'ledger_accounts',to_jsonb(a) FROM public.ledger_accounts a WHERE tenant_id='00000000-0000-4000-8000-000000042898';
+          """
+          check97="""DO $check97$ DECLARE u uuid:='00000000-0000-4000-8000-000000042897';
+           a uuid:='00000000-0000-4000-8000-000000042898'; v uuid; v2 uuid;
+          BEGIN
+           IF EXISTS(WITH after_install AS (
+            SELECT 'users' AS rel,to_jsonb(x)-'fr_v23_approval_version' AS value FROM public.users x WHERE id=u
+            UNION ALL SELECT 'tenants',to_jsonb(t)-'fr_v23_approval_version' FROM public.tenants t WHERE id=a
+            UNION ALL SELECT 'ledger_accounts',to_jsonb(l)-'cycle_id'-'cycle_account_kind' FROM public.ledger_accounts l WHERE tenant_id=a)
+            (SELECT * FROM pg_temp.m42897_before EXCEPT ALL SELECT * FROM after_install)
+            UNION ALL (SELECT * FROM after_install EXCEPT ALL SELECT * FROM pg_temp.m42897_before))
+           OR EXISTS(SELECT 1 FROM public.ledger_accounts WHERE tenant_id=a AND (cycle_id IS NOT NULL OR cycle_account_kind IS NOT NULL))
+           OR NOT EXISTS(SELECT 1 FROM public.tenants WHERE id=a AND fr_v23_approval_version IS NOT NULL)
+           THEN RAISE EXCEPTION 'M42897_LEGACY_DATA_CHANGED'; END IF;
+           SELECT fr_v23_approval_version INTO STRICT v FROM public.users WHERE id=u;
+           IF v IS NULL THEN RAISE EXCEPTION 'M42897_BACKFILL'; END IF;
+           UPDATE public.users SET full_name='CI legacy writer' WHERE id=u RETURNING fr_v23_approval_version INTO v2;
+           IF v2 IS NULL OR v=v2 THEN RAISE EXCEPTION 'M42897_VERSION_ROTATION'; END IF;
+           UPDATE public.users SET fr_v23_approval_version=v WHERE id=u RETURNING fr_v23_approval_version INTO v2;
+           IF v2 IS NULL OR v=v2 THEN RAISE EXCEPTION 'M42897_VERSION_REPLAY'; END IF;
+          END $check97$;"""
+          composed97=install97["compose"](raw,ci=True)
+          sql(cap_start+seed97+composed97+"\n"+check97+"\nROLLBACK;")
+          unchanged()
+          assert sql(private_absent)=="0"
+          assert sql("SELECT count(*) FROM public.users WHERE id='00000000-0000-4000-8000-000000042897';")=="0"
+          sql(cap_start+composed97.replace("current_database()<>'frcaixinha_ci'","current_database()<>'wrong_ci_database'",1)+"\nROLLBACK;","M42897_DATABASE_IDENTITY")
+          unchanged()
+          print("M42897_COMPOSED_PRIVATE_INSTALL_LEGACY_DATA_VERSION_ROLLBACK=PASS")
+          print("M42897_REVIEW_SHA256="+manifest97["sha256"])
+
 
           print("M42891_REVIEW_SHA256="+hashlib.sha256(draft.encode()).hexdigest())
           PY
@@ -1941,6 +1996,15 @@ jobs:
         with:
           name: fr-finance-m42893-private-install-review-only
           path: ${{ runner.temp }}/frfinance_m42893_review_only.sql
+          if-no-files-found: error
+          retention-days: 7
+      - name: M42897 — materializar revisão local exata
+        run: python -B backend/scripts/frfinance_m42897_private_install_review.py --output "${{ runner.temp }}/frfinance_m42897_review_only.sql"
+      - name: Publicar revisão M42897 (não executável)
+        uses: actions/upload-artifact@v4
+        with:
+          name: fr-finance-m42897-private-install-review-only
+          path: ${{ runner.temp }}/frfinance_m42897_review_only.sql
           if-no-files-found: error
           retention-days: 7
       - name: M42800 — V2.3 na API principal, pool original e suíte transacional existente
