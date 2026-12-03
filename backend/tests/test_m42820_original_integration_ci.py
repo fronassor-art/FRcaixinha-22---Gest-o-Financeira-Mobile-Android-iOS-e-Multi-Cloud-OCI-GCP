@@ -132,9 +132,53 @@ async def test_m42852_original_contract_and_saas_readback_scope():
         assert not conn.calls
 
 
+def _m42914_ci_binding(monkeypatch):
+    dsn = "postgresql://frcaixinha_pg18_app:ci-test-only@127.0.0.1:5432/frcaixinha_ci"
+    env = dict(DATABASE_URL=dsn, ENVIRONMENT="development", GITHUB_ACTIONS="true",
+               FRCAIXINHA_CI_ISOLATED="1", FRCAIXINHA_TERMUX_LOCAL_API="0",
+               PIX_REAL="OFF", PAGAMENTOS_REAIS="OFF", ATIVACAO_REAL="OFF")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(v23_transaction.settings, "DATABASE_URL", dsn)
+    return dsn, env
+
+
+def test_m42914_exact_runtime_binding(monkeypatch):
+    dsn, env = _m42914_ci_binding(monkeypatch)
+    binding = v23_transaction._executor_binding
+    assert binding(dsn, env) == ("frcaixinha_pg18_app", "frcaixinha_ci", 5432, False)
+    local_dsn = "postgresql://frc_ai_app:test-only@127.0.0.1:5433/frcaixinha_aistudio_dev"
+    local = dict(env, DATABASE_URL=local_dsn, ENVIRONMENT="homologation",
+                 GITHUB_ACTIONS="false", FRCAIXINHA_CI_ISOLATED="0",
+                 FRCAIXINHA_TERMUX_LOCAL_API="1")
+    assert binding(local_dsn, local) == ("frc_ai_app", "frcaixinha_aistudio_dev", 5433, True)
+    rejected = [
+        (dsn, dict(env, ENVIRONMENT="production")),
+        (dsn, dict(env, GITHUB_ACTIONS="false")),
+        (dsn, dict(env, FRCAIXINHA_CI_ISOLATED="0")),
+        (dsn, dict(env, PIX_REAL="ON")),
+        (dsn, dict(env, PAGAMENTOS_REAIS="ON")),
+        (dsn, dict(env, ATIVACAO_REAL="ON")),
+        (dsn, dict(env, DATABASE_URL=local_dsn)),
+        (local_dsn, dict(local, FRCAIXINHA_CI_ISOLATED="1")),
+        (local_dsn, dict(local, ENVIRONMENT="production")),
+        (local_dsn, dict(local, FRCAIXINHA_TERMUX_LOCAL_API="0")),
+    ]
+    for bad in (dsn.replace("frcaixinha_pg18_app", "postgres"),
+                dsn.replace("frcaixinha_ci", "other_ci"),
+                dsn.replace(":5432/", ":5433/"),
+                dsn.replace("127.0.0.1", "192.0.2.1")):
+        rejected.append((bad, dict(env, DATABASE_URL=bad)))
+    for bad, e in rejected:
+        with pytest.raises(HTTPException) as exc:
+            binding(bad, e)
+        assert exc.value.status_code == 503
+
+
 # M42854: transaction-level acknowledgement, rollback, no implicit retry.
 @pytest.mark.asyncio
 async def test_m42854_financial_acknowledgement_before_commit(monkeypatch):
+    _m42914_ci_binding(monkeypatch)
     import asyncio
     from datetime import date
     from uuid import UUID
@@ -159,8 +203,9 @@ async def test_m42854_financial_acknowledgement_before_commit(monkeypatch):
                     if self.connection.lost_commit:
                         raise TimeoutError("private commit outcome")
     class Connection:
-        def __init__(self, result, *, lost_commit=False):
+        def __init__(self, result, *, lost_commit=False, identity=True):
             self.result = result
+            self.identity = identity
             self.lost_commit = lost_commit
             self.calls = self.commits = self.rollbacks = 0
             self.open = False
@@ -169,9 +214,11 @@ async def test_m42854_financial_acknowledgement_before_commit(monkeypatch):
         def transaction(self, **kwargs):
             assert kwargs == {"isolation": "read_committed"}
             return Context(self, True)
-        async def fetchval(self, query):
+        async def fetchval(self, query, *args):
             assert self.open and "rolbypassrls" in query
-            return True
+            assert query == v23_transaction._EXECUTOR_IDENTITY
+            assert args == ("frcaixinha_pg18_app", "frcaixinha_ci", 5432, False)
+            return self.identity
         async def fetchrow(self, query, *args):
             assert self.open
             self.calls += 1
@@ -236,3 +283,19 @@ async def test_m42854_financial_acknowledgement_before_commit(monkeypatch):
     with pytest.raises(HTTPException):
         await executor.fetchrow(sql["record"], *record_args)
     assert (conn.calls,conn.commits,conn.rollbacks) == (1,1,0)
+
+    # M42914: reject mismatched/missing server identity before any product SQL.
+    for identity in (False, None):
+        conn = Connection({"receipt_id": receipt}, identity=identity)
+        with pytest.raises(HTTPException) as exc:
+            await v23_transaction.V23Transaction().fetchrow(sql["record"], *record_args)
+        assert exc.value.status_code == 503
+        assert (conn.calls,conn.commits,conn.rollbacks) == (0,0,1)
+    # Invalid configuration must not even acquire a pool.
+    monkeypatch.setenv("PIX_REAL", "ON")
+    async def forbidden_pool():
+        raise AssertionError("pool acquired for blocked runtime")
+    monkeypatch.setattr(v23_transaction, "get_db_pool", forbidden_pool)
+    with pytest.raises(HTTPException) as exc:
+        await v23_transaction.V23Transaction().fetchrow(sql["record"], *record_args)
+    assert exc.value.status_code == 503

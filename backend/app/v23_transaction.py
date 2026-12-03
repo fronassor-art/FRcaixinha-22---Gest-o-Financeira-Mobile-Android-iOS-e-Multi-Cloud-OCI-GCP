@@ -5,11 +5,15 @@ No legacy custom-GUC context, separate pool, database, startup task or retry.
 The release dependency is deliberately denied until the authoritative schema,
 executor privileges and custody have been independently accepted.
 """
+import os
 from datetime import date
+from urllib.parse import urlsplit
 from uuid import UUID
 import asyncpg
 from fastapi import HTTPException
+from .config import settings
 from .database import get_db_pool
+from .m40800_financial_dsn_guard import FinancialDSNBlocked, require_financial_dsn_shape
 from .v23_sql_contract import PRODUCT_SQL
 
 
@@ -86,6 +90,56 @@ def _check_financial_ack(statement, args, row):
         _financial_ack_denied()
 
 
+# M42914: bind the existing executor to the actual PostgreSQL session.
+# This is an additional rejection boundary, not a release dependency override.
+# A local connection shape or CI identity is never evidence of key custody.
+def _executor_denied():
+    raise HTTPException(503, "Executor transacional não autorizado.")
+
+
+def _executor_binding(dsn, env):
+    try:
+        require_financial_dsn_shape(dsn, env)
+        if env.get("DATABASE_URL") != dsn or any(
+            env.get(k) != "OFF" for k in ("PIX_REAL", "PAGAMENTOS_REAIS", "ATIVACAO_REAL")
+        ):
+            _executor_denied()
+        parsed = urlsplit(dsn)
+        role, host, port, db = parsed.username, parsed.hostname, parsed.port, parsed.path[1:]
+        target = (role, host, port, db)
+        local = (env.get("ENVIRONMENT") == "homologation"
+                 and env.get("FRCAIXINHA_TERMUX_LOCAL_API") == "1"
+                 and env.get("GITHUB_ACTIONS") != "true"
+                 and env.get("FRCAIXINHA_CI_ISOLATED") != "1"
+                 and target == ("frc_ai_app", "127.0.0.1", 5433, "frcaixinha_aistudio_dev"))
+        ci = (env.get("ENVIRONMENT") == "development"
+              and env.get("GITHUB_ACTIONS") == "true"
+              and env.get("FRCAIXINHA_CI_ISOLATED") == "1"
+              and env.get("FRCAIXINHA_TERMUX_LOCAL_API") != "1"
+              and target == ("frcaixinha_pg18_app", "127.0.0.1", 5432, "frcaixinha_ci"))
+        if not (local or ci):
+            _executor_denied()
+        return role, db, port, local
+    except (FinancialDSNBlocked, ValueError, TypeError, AttributeError):
+        _executor_denied()
+
+
+_EXECUTOR_IDENTITY = """SELECT current_user=session_user
+    AND session_user::text=$1::text
+    AND pg_catalog.current_database()::text=$2::text
+    AND pg_catalog.inet_server_port()=$3::integer
+    AND pg_catalog.inet_server_addr() IS NOT NULL
+    AND pg_catalog.inet_client_addr() IS NOT NULL
+    AND (NOT $4::boolean OR (
+        pg_catalog.host(pg_catalog.inet_server_addr())='127.0.0.1'
+        AND pg_catalog.host(pg_catalog.inet_client_addr())='127.0.0.1'))
+    AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls
+    AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication
+    AND NOT pg_catalog.pg_is_in_recovery()
+    AND pg_catalog.current_setting('server_version_num')::int BETWEEN 180000 AND 189999
+    FROM pg_catalog.pg_roles r WHERE r.rolname=current_user"""
+
+
 async def require_v23_runtime_release():
     # M40840 / issue #5: CI success and a configured DSN are not release.
     # Only the existing isolated integration suite overrides this dependency
@@ -109,17 +163,15 @@ class V23Transaction:
                 or not isinstance(args[1], UUID) or args[1].int == 0):
             raise HTTPException(503, "Operação transacional não registrada.")
         try:
+            binding = _executor_binding(settings.DATABASE_URL, dict(os.environ))
             pool = await get_db_pool()
             async with pool.acquire() as conn:
                 async with conn.transaction(isolation="read_committed"):
-                    # Do not use a DBA, inherited superuser or switched role.
-                    if await conn.fetchval("""SELECT current_user=session_user
-                        AND NOT r.rolsuper AND NOT r.rolbypassrls
-                        AND NOT r.rolcreaterole AND NOT r.rolcreatedb
-                        AND current_setting('server_version_num')::int
-                            BETWEEN 180000 AND 189999
-                        FROM pg_catalog.pg_roles r WHERE r.rolname=current_user""") is not True:
-                        raise HTTPException(503, "Executor transacional não autorizado.")
+                    # Validate the authenticated SQL identity before the product
+                    # call, inside the exact transaction and without SET ROLE.
+                    if (_executor_binding(settings.DATABASE_URL, dict(os.environ)) != binding
+                            or await conn.fetchval(_EXECUTOR_IDENTITY, *binding) is not True):
+                        _executor_denied()
                     row = await conn.fetchrow(statement, *args)
                     _check_financial_ack(statement, args, row)
                 # asyncpg commits here, before response serialization.
