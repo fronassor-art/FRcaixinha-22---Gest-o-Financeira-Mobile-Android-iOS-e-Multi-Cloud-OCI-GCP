@@ -445,6 +445,21 @@ jobs:
           node -e "const c=require('./android/app/src/main/assets/capacitor.config.json'); if(c.server.androidScheme!=='http' || c.server.cleartext!==false || c.plugins?.SystemBars?.insetsHandling!=='css' || c.plugins?.SystemBars?.style!=='DARK') process.exit(1)"
           grep -RlF 'http://127.0.0.1:8000' dist/assets | grep -q .
           grep -RlF "${VITE_APP_BUILD_REF:0:7}" dist/assets | grep -q .
+      - name: M42919 — negar release direto e indireto sem custodia
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ./gradlew --no-daemon :app:assembleRelease --dry-run > "$RUNNER_TEMP/m42919-direct.log" 2>&1; then
+            echo "::error::Release direto sem assinatura foi aceito"
+            exit 1
+          fi
+          grep -F 'M21700: assinatura release separada obrigatoria.' "$RUNNER_TEMP/m42919-direct.log"
+          if ./gradlew --no-daemon :app:assemble --dry-run > "$RUNNER_TEMP/m42919-indirect.log" 2>&1; then
+            echo "::error::Release indireto sem assinatura foi aceito"
+            exit 1
+          fi
+          grep -F 'M42919: tarefa release indireta bloqueada' "$RUNNER_TEMP/m42919-indirect.log"
       - name: Preparar assinatura persistente para atualizacoes
         env:
           ANDROID_SIGNING_JKS_BASE64: ${{ secrets.FRCAIXINHA_ANDROID_KEYSTORE_BASE64 }}

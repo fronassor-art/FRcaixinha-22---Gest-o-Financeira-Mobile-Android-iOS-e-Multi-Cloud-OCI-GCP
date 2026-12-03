@@ -21,6 +21,15 @@ android {
     def releaseStorePassword = System.getenv("FR_FINANCE_ANDROID_RELEASE_STORE_PASSWORD")
     def releaseAlias = System.getenv("FR_FINANCE_ANDROID_RELEASE_KEY_ALIAS")
     def releaseKeyPassword = System.getenv("FR_FINANCE_ANDROID_RELEASE_KEY_PASSWORD")
+    // M42919: aggregate/abbreviated tasks must not reach release without
+    // the explicit release configuration selected at project configuration.
+    gradle.taskGraph.whenReady { graph ->
+        if (!releaseRequested && graph.allTasks.any {
+            it.project == project && it.name.toLowerCase(java.util.Locale.ROOT).contains("release")
+        }) {
+            throw new GradleException("M42919: tarefa release indireta bloqueada; use :app:assembleRelease explicitamente.")
+        }
+    }
     if (releaseRequested && diagnosticParallel) {
         throw new GradleException("M39052: pacote diagnostico nao permite release.")
     }
@@ -28,6 +37,38 @@ android {
         if (!releaseKeyFile || !releaseStorePassword || !releaseAlias ||
                 !releaseKeyPassword || !(new File(releaseKeyFile).isFile())) {
             throw new GradleException("M21700: assinatura release separada obrigatoria.")
+        }
+        if (System.getenv("FR_FINANCE_ANDROID_RELEASE_PROFILE") != "1" ||
+                System.getenv("FRCAIXINHA_ANDROID_LOCAL_TEST") == "1") {
+            throw new GradleException("M42919: perfil release HTTPS explicito obrigatorio.")
+        }
+        if (!androidCiBuildNumber || !(androidCiBuildNumber ==~ /[1-9][0-9]{0,9}/) ||
+                Long.parseLong(androidCiBuildNumber) <= 3911027L ||
+                Long.parseLong(androidCiBuildNumber) > 2100000000L) {
+            throw new GradleException("M42919: versionCode de release valido e derivado da fonte obrigatorio.")
+        }
+        // A public fingerprint is an operator-controlled pin, not a secret.
+        def approvedDigest = System.getenv("FR_FINANCE_ANDROID_RELEASE_CERT_SHA256")
+        def debugDigest = "ab003bfd9a496e211370ff4dfcc5044ec19e1151b69ad488d7ec1b0f34ce31c7"
+        if (!approvedDigest || !(approvedDigest ==~ /[0-9a-f]{64}/) || approvedDigest == debugDigest) {
+            throw new GradleException("M42919: certificado release aprovado e distinto do debug obrigatorio.")
+        }
+        try {
+            def ks = java.security.KeyStore.getInstance("PKCS12")
+            new File(releaseKeyFile).withInputStream { stream ->
+                ks.load(stream, releaseStorePassword.toCharArray())
+            }
+            if (!ks.isKeyEntry(releaseAlias) ||
+                    !(ks.getKey(releaseAlias, releaseKeyPassword.toCharArray()) instanceof java.security.PrivateKey)) {
+                throw new GradleException("M42919: entrada privada de release invalida.")
+            }
+            def actualDigest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(ks.getCertificate(releaseAlias).encoded).encodeHex().toString()
+            if (actualDigest != approvedDigest || actualDigest == debugDigest) {
+                throw new GradleException("M42919: certificado release nao corresponde ao aprovado.")
+            }
+        } catch (Exception ignored) {
+            throw new GradleException("M42919: custodia ou certificado release nao validado.")
         }
         def nativeConfig = file("src/main/assets/capacitor.config.json")
         if (!nativeConfig.isFile()) {
@@ -38,6 +79,9 @@ android {
             throw new GradleException("M21700: Release requer HTTPS sem cleartext.")
         }
         def bundled = fileTree(dir: "src/main/assets/public/assets", includes: ["**/*.js"])
+        if (bundled.files.isEmpty()) {
+            throw new GradleException("M42919: assets Android release ausentes.")
+        }
         if (bundled.files.any { it.getText("UTF-8").contains("http://127.0.0.1:8000") }) {
             throw new GradleException("M21700: API local bloqueada no APK release.")
         }

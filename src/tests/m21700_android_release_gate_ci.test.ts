@@ -23,4 +23,16 @@ assert.ok(gradle.includes('FR_FINANCE_ANDROID_PARALLEL_DIAGNOSTIC'));
 assert.ok(gradle.includes('if (releaseRequested && diagnosticParallel)'));
 assert.ok(gradle.includes('signingConfig signingConfigs.productionRelease'));
 assert.ok(!manifest.includes('android:usesCleartextTraffic="true"'));
-console.log('PASS M21700 release requires dedicated signing and public HTTPS');
+for (const marker of ['gradle.taskGraph.whenReady', 'graph.allTasks.any',
+  'tarefa release indireta bloqueada', 'FR_FINANCE_ANDROID_RELEASE_CERT_SHA256',
+  'approvedDigest == debugDigest', 'actualDigest != approvedDigest',
+  'java.security.KeyStore.getInstance("PKCS12")', 'instanceof java.security.PrivateKey',
+  'Long.parseLong(androidCiBuildNumber) <= 3911027L', 'bundled.files.isEmpty()',
+  'System.getenv("FR_FINANCE_ANDROID_RELEASE_PROFILE") != "1"']) {
+  assert.ok(gradle.includes(marker), 'missing M42919 release boundary '+marker);
+}
+const ci=readFileSync('.github/workflows/validacao-atualizacao.yml','utf8');
+assert.ok(ci.includes(':app:assembleRelease --dry-run'));
+assert.ok(ci.includes(':app:assemble --dry-run'));
+assert.ok(ci.includes('M42919: tarefa release indireta bloqueada'));
+console.log('PASS M21700/M42919 release signing, version and indirect task gates');
