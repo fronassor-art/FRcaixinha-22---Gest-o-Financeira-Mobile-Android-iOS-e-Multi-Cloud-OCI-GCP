@@ -1880,6 +1880,14 @@ jobs:
           unchanged()
           sql(private_start+"GRANT SELECT ON public.credentials TO "+private_role+";\n"+private_check+"\nROLLBACK;","M42891_OWNER_BOUNDARY")
           unchanged()
+          # M42892: planner may reorder AND predicates; CASE dispatch is required.
+          # Prove that both column-only and sequence-only privileges still fail.
+          sql(private_start+"GRANT SELECT (id) ON public.users TO "+private_role+";\n"+private_check+"\nROLLBACK;","M42891_OWNER_BOUNDARY")
+          unchanged()
+          sql(private_start+"CREATE SEQUENCE public.m42892_ci_privilege_probe;\nGRANT USAGE ON SEQUENCE public.m42892_ci_privilege_probe TO "+private_role+";\n"+private_check+"\nROLLBACK;","M42891_OWNER_BOUNDARY")
+          unchanged()
+          assert sql("SELECT to_regclass('public.m42892_ci_privilege_probe') IS NULL;")=="t"
+          print("M42892_RELKIND_GUARDS_COLUMN_AND_SEQUENCE_NEGATIVE_ROLLBACK=PASS")
           sql(private_start+"ALTER FUNCTION public.fr_v23_actor(text,uuid,boolean) OWNER TO postgres;\n"+private_check+"\nROLLBACK;","M42891_FUNCTION_CATALOG")
           unchanged()
           assert sql(private_absent)=="0"

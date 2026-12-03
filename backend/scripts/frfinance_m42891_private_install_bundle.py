@@ -77,12 +77,16 @@ BEGIN
  OR has_schema_privilege(o,'public','CREATE')
  OR NOT has_schema_privilege(o,'public','USAGE')
  OR EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace s ON s.oid=c.relnamespace
-  WHERE s.nspname='public' AND c.relkind IN ('r','p','v','m','f')
-  AND (has_table_privilege(o,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
-       OR has_any_column_privilege(o,c.oid,'SELECT,INSERT,UPDATE,REFERENCES')))
+  WHERE s.nspname='public'
+  AND CASE WHEN c.relkind IN ('r','p','v','m','f') THEN
+    (has_table_privilege(o,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+     OR has_any_column_privilege(o,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))
+    ELSE false END)
  OR EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace s ON s.oid=c.relnamespace
-  WHERE s.nspname='public' AND c.relkind='S'
-  AND has_sequence_privilege(o,c.oid,'USAGE,SELECT,UPDATE'))
+  WHERE s.nspname='public'
+  AND CASE WHEN c.relkind='S' THEN
+    has_sequence_privilege(o,c.oid,'USAGE,SELECT,UPDATE')
+    ELSE false END)
  THEN RAISE EXCEPTION 'M42891_OWNER_BOUNDARY'; END IF;
  IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace s ON s.oid=p.pronamespace
  WHERE s.nspname='public' AND left(p.proname,7)='fr_v23_')<>49
