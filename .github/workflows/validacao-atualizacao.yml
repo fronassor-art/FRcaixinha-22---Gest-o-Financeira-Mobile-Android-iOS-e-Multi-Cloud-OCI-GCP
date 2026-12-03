@@ -1859,6 +1859,33 @@ jobs:
           unchanged()
           print("M42873_49_EXISTING_FUNCTIONS_54_TRIGGERS_25_API_SIGNATURES_PRIVATE_ROLLBACK=PASS")
           print("M42873_ORIGINAL_OWNERSHIP_AND_EXECUTION_NOT_AUTHORIZED=CONFIRMED")
+          # M42891: rehearse the actual private installation body, not the full CI candidate.
+          # No operational definer triggers or table/runtime grants in this phase.
+          private=runpy.run_path("backend/scripts/frfinance_m42891_private_install_bundle.py")
+          private_body,private_check=private["build"](raw,bundle["CI_ROLES"],private["CI_OWNER"])
+          draft=private["review"](raw)
+          assert "M42891_REVIEW_ONLY_NOT_AUTHORIZED" in draft and draft.endswith("ROLLBACK;\n")
+          for bad_raw,bad_roles,bad_owner in [(raw+b"\n",bundle["CI_ROLES"],private["CI_OWNER"]),(raw,bundle["CI_ROLES"],private["LOCAL_OWNER"])]:
+              try: private["build"](bad_raw,bad_roles,bad_owner)
+              except ValueError: pass
+              else: raise AssertionError("M42891 unpinned input accepted")
+          private_start=cap_start+private_body+"\n"
+          private_role=private["CI_OWNER"]
+          private_absent="SELECT count(*) FROM pg_roles WHERE rolname='"+private_role+"';"
+          assert sql(private_absent)=="0"
+          sql(private_start+private_check+"\n"+routecheck+"\nROLLBACK;")
+          unchanged()
+          assert sql(private_absent)=="0"
+          sql(private_start+"GRANT EXECUTE ON FUNCTION public.fr_v23_actor(text,uuid,boolean) TO frcaixinha_pg18_app;\n"+private_check+"\nROLLBACK;","M42891_PRIVATE_ACL")
+          unchanged()
+          sql(private_start+"GRANT SELECT ON public.credentials TO "+private_role+";\n"+private_check+"\nROLLBACK;","M42891_OWNER_BOUNDARY")
+          unchanged()
+          sql(private_start+"ALTER FUNCTION public.fr_v23_actor(text,uuid,boolean) OWNER TO postgres;\n"+private_check+"\nROLLBACK;","M42891_FUNCTION_CATALOG")
+          unchanged()
+          assert sql(private_absent)=="0"
+          print("M42891_45_PRIVATE_FUNCTIONS_41_NON_SUPER_9_DEPENDENCY_TRIGGERS_ROLLBACK=PASS")
+          print("M42891_RUNTIME_GRANTS_ZERO_OPERATIONAL_TRIGGERS_DEFERRED=PASS")
+          print("M42891_REVIEW_SHA256="+hashlib.sha256(draft.encode()).hexdigest())
           PY
       - name: M42800 — V2.3 na API principal, pool original e suíte transacional existente
         env:
