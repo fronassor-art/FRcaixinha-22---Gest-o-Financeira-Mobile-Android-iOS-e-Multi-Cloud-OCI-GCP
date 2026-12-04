@@ -4,6 +4,9 @@ on:
   push:
     branches: [atualizacao-ai-studio-9b46a63187]
     paths:
+      # M18-H2: attest this regression on every pinned branch SHA.
+      # Historical paths retained for traceability, not as a coverage filter.
+      - '**'
       - 'src/tests/role_scope_ui.test.ts'
       - 'src/tests/m39083_cycle_readiness_ui_ci.test.ts'
       - 'src/components/SpecialCreditView.tsx'

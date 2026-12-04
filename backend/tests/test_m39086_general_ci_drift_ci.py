@@ -68,3 +68,21 @@ def test_pg16_restore_keeps_crypto_integrity_and_strict_error_exit():
     assert "pg_dump --format=custom" in (ROOT / "backend/scripts/backup_age.sh").read_text()
     for forbidden in ("--ignore-errors", "|| true", "pg_restore --clean --if-exists"):
         assert forbidden not in backup
+
+
+def test_pinned_push_runs_all_three_complementary_regressions():
+    """M18-H2: every pinned SHA must attest these existing safety jobs."""
+    for name in (
+        "frfinance-m39086-general-ci-drift.yml",
+        "frfinance-m39087-safe-area-restore-ci.yml",
+        "frfinance-m39089-android-upgrade-ci.yml",
+    ):
+        workflow = (ROOT / ".github/workflows" / name).read_text()
+        trigger = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        push = trigger.split("  push:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
+        assert "    branches: [atualizacao-ai-studio-9b46a63187]\n" in push
+        assert "    paths:\n" in push
+        assert "      - '**'\n" in push, name
+        assert "paths-ignore:" not in push
+        assert "branches-ignore:" not in push
+        assert "continue-on-error:" not in workflow
