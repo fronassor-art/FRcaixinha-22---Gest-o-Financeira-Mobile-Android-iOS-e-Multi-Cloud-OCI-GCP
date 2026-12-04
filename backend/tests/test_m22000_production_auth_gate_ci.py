@@ -243,3 +243,166 @@ def test_m40960_shared_origin_normalization(origin, expected):
     from app.config import safe_public_https_origin, cors_origins_for
     assert safe_public_https_origin(origin) == expected
     assert cors_origins_for({"ENVIRONMENT": "production", "APP_URL": origin}) == [expected]
+
+
+# M18-H2: existing staging auth, never a production or CI-test override.
+from app.staging_auth_gate import require_staging_auth, StagingAuthBlocked, _REQUIRED
+
+
+def stage_env():
+    env = dict(_REQUIRED)
+    env.update(
+        AUTH_SECRET="s"*48, AUTH_RATE_LIMIT_HMAC_KEY="h"*48,
+        APP_URL="",
+    )
+    for name, role, password in (
+        ("DATABASE_URL", "frc_ai_app", "p"*24),
+        ("AUTH_DATABASE_URL", "frc_ai_auth", "a"*24),
+        ("AUTH_VERIFIER_DATABASE_URL", "frc_ai_verifier", "v"*24),
+    ):
+        env[name] = f"postgresql://{role}:{password}@127.0.0.1:5433/frcaixinha_aistudio_dev?sslmode=verify-full"
+    return env
+
+
+def stage_install(monkeypatch, env):
+    from app.config import settings
+    for key in set(stage_env()) | {"FR_FINANCE_AUTH_PRODUCTION_GATE", "AI_STUDIO_IN_APP_NOTIFICATIONS"}:
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(settings, "DATABASE_URL", env.get("DATABASE_URL", ""))
+
+
+def test_m18h2_stage_status_and_two_dependencies(monkeypatch):
+    from app.routers.auth import get_auth_status
+    from app.config import cors_origins_for
+    env = stage_env()
+    stage_install(monkeypatch, env)
+    config = require_staging_auth(env, env["DATABASE_URL"])
+    assert config.auth_dsn == auth_database_url() == env["AUTH_DATABASE_URL"]
+    assert config.verifier_dsn == auth_verifier_database_url() == env["AUTH_VERIFIER_DATABASE_URL"]
+    assert "redacted" in repr(config)
+    assert env["AUTH_DATABASE_URL"] not in repr(config)
+    status = get_auth_status()
+    assert status.configured and status.requires_authentication
+    assert status.status == "STAGING_CONFIGURED_UNVERIFIED"
+    assert cors_origins_for(env) == []
+    env["APP_URL"] = "https://stage.frfinance.com.br"
+    assert cors_origins_for(env) == ["https://stage.frfinance.com.br", "https://localhost"]
+    assert require_staging_auth(env, env["DATABASE_URL"]).auth_dsn == env["AUTH_DATABASE_URL"]
+
+
+@pytest.mark.parametrize("flag", sorted(_REQUIRED))
+@pytest.mark.parametrize("missing", [True, False])
+def test_m18h2_each_required_field_fails_closed(flag, missing):
+    env = stage_env()
+    if missing:
+        del env[flag]
+    else:
+        env[flag] = "INVALID"
+    with pytest.raises(StagingAuthBlocked):
+        require_staging_auth(env, env["DATABASE_URL"])
+
+
+@pytest.mark.parametrize("field,old,new", [
+    ("DATABASE_URL", "frc_ai_app", "frc_ai_owner"),
+    ("AUTH_DATABASE_URL", "frc_ai_auth", "frc_ai_app"),
+    ("AUTH_VERIFIER_DATABASE_URL", "frc_ai_verifier", "frc_ai_auth"),
+    ("AUTH_DATABASE_URL", "127.0.0.1", "localhost"),
+    ("AUTH_DATABASE_URL", "127.0.0.1", "127.0.0.1,127.0.0.2"),
+    ("AUTH_DATABASE_URL", "127.0.0.1", "168.138.139.62"),
+    ("AUTH_DATABASE_URL", ":5433/", ":5432/"),
+    ("AUTH_DATABASE_URL", "frcaixinha_aistudio_dev", "frfinance_prod"),
+    ("AUTH_DATABASE_URL", "verify-full", "require"),
+    ("AUTH_DATABASE_URL", "verify-full", "verify-full&host=other"),
+    ("AUTH_DATABASE_URL", "verify-full", "verify-full#x"),
+    ("AUTH_DATABASE_URL", "a"*24, "%61"*24+"%00"),
+    ("AUTH_DATABASE_URL", "a"*24, "%FF"*24),
+    ("AUTH_DATABASE_URL", "a"*24, "short"),
+    ("AUTH_DATABASE_URL", "a"*24, "%76"*24),
+    ("AUTH_DATABASE_URL", "a"*24, "%73"*48),
+])
+def test_m18h2_unsafe_dsn_rejected_without_echo(field, old, new):
+    env = stage_env()
+    env[field] = env[field].replace(old, new)
+    with pytest.raises(StagingAuthBlocked) as err:
+        require_staging_auth(env, env["DATABASE_URL"])
+    assert env[field] not in str(err.value)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("AUTH_SECRET", "short"),
+    ("AUTH_RATE_LIMIT_HMAC_KEY", "s"*48),
+    ("APP_URL", "http://localhost"),
+    ("FR_FINANCE_AUTH_PRODUCTION_GATE", "OCI_STAGING_REVIEWED"),
+    ("AI_STUDIO_IN_APP_NOTIFICATIONS", "YES"),
+])
+def test_m18h2_invalid_signing_or_mixed_profile(field, value):
+    env = stage_env()
+    env[field] = value
+    with pytest.raises(StagingAuthBlocked):
+        require_staging_auth(env, env["DATABASE_URL"])
+
+
+@pytest.mark.parametrize("mutation", [
+    {"FR_FINANCE_STAGING_AUTH_GATE": ""},
+    {"FRCAIXINHA_TEST_AUTH": "1"},
+    {"PIX_REAL": "ON"},
+    {"AUTH_VERIFIER_DATABASE_URL": ""},
+])
+def test_m18h2_no_staging_fallback_to_test_auth(monkeypatch, mutation):
+    from app.routers.auth import get_auth_status
+    env = stage_env()
+    env.update(mutation)
+    stage_install(monkeypatch, env)
+    assert not get_auth_status().configured
+    assert get_auth_status().status == "BLOCKED_STAGING_AUTH"
+    for resolver in (auth_database_url, auth_verifier_database_url):
+        with pytest.raises(HTTPException) as err:
+            resolver()
+        assert err.value.status_code == 503
+
+
+def test_m18h2_stale_imported_app_dsn_denied(monkeypatch):
+    from app.config import settings
+    from app.routers.auth import get_auth_status
+    env = stage_env()
+    stage_install(monkeypatch, env)
+    monkeypatch.setattr(settings, "DATABASE_URL", "")
+    assert not get_auth_status().configured
+    with pytest.raises(HTTPException) as err:
+        auth_database_url()
+    assert err.value.status_code == 503
+
+
+def test_m18h2_not_production_authorization():
+    from app.m40840_financial_sql_release_no_go import (
+        require_nonproduction_financial_sql, FinancialSQLReleaseBlocked,
+    )
+    from app.m40930_master_write_no_go import require_unreleased_master_write
+    env = stage_env()
+    with pytest.raises(ProductionAuthBlocked):
+        require_production_auth(env)
+    with pytest.raises(FinancialSQLReleaseBlocked):
+        require_nonproduction_financial_sql({**env, "ENVIRONMENT": "production"})
+    with pytest.raises(HTTPException) as err:
+        require_unreleased_master_write()
+    assert err.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_m18h2_blocked_login_never_connects(monkeypatch):
+    from app.routers import auth
+    from app.models import LoginRequest
+    from fastapi import Response
+    env = stage_env()
+    env["FR_FINANCE_STAGING_AUTH_GATE"] = ""
+    stage_install(monkeypatch, env)
+    monkeypatch.setattr(auth, "check_rate_limit", lambda _: (False, 0))
+    async def forbidden(*args, **kwargs):
+        pytest.fail("blocked staging must not connect to PostgreSQL")
+    monkeypatch.setattr(auth.asyncpg, "connect", forbidden)
+    with pytest.raises(HTTPException) as err:
+        await auth.login(LoginRequest(username_or_email="fixture@example.invalid",
+                                      password="fixture-only-password"), Response())
+    assert err.value.status_code == 503

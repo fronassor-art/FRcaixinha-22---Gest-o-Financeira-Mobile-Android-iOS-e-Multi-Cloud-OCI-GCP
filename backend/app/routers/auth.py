@@ -43,6 +43,23 @@ def get_auth_status():
             message="Teste E2E OCI pendente." if configured else "Login production bloqueado.",
             server_time=datetime.datetime.now(datetime.timezone.utc),
         )
+    if os.getenv("ENVIRONMENT") == "staging":
+        from ..staging_auth_gate import require_staging_auth, StagingAuthBlocked
+        try:
+            require_staging_auth(os.environ, settings.DATABASE_URL)
+            configured = True
+        except StagingAuthBlocked:
+            configured = False
+        return AuthStatusResponse(
+            status="STAGING_CONFIGURED_UNVERIFIED" if configured else "BLOCKED_STAGING_AUTH",
+            configured=configured,
+            provider="POSTGRESQL_OCI_STAGING_CONFIG" if configured else "NONE",
+            architecture_contract="FastAPI/PostgreSQL RLS",
+            scaffold_note="Configuração interna não comprova identidade, TLS, RLS ou sessões.",
+            requires_authentication=True,
+            message="Homologação interna pendente." if configured else "Autenticação staging bloqueada.",
+            server_time=datetime.datetime.now(datetime.timezone.utc),
+        )
     test_enabled = (os.getenv('FRCAIXINHA_TEST_AUTH') == '1'
                     and os.getenv('ENVIRONMENT', 'development') != 'production'
                     and bool(os.getenv('AUTH_DATABASE_URL', '').startswith('postgres'))

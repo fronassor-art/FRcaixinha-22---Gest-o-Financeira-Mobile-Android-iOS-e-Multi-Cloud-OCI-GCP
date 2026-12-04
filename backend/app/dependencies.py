@@ -35,6 +35,12 @@ class AuthenticatedSession:
         self.verification_source = verification_source
 
 def auth_database_url() -> str:
+    if os.getenv("ENVIRONMENT") == "staging":
+        from .staging_auth_gate import require_staging_auth, StagingAuthBlocked
+        try:
+            return require_staging_auth(os.environ, settings.DATABASE_URL).auth_dsn
+        except StagingAuthBlocked:
+            raise HTTPException(status_code=503, detail="Autenticação staging OCI indisponível.") from None
     if os.getenv("ENVIRONMENT") == "production":
         from .production_auth_gate import require_production_auth, ProductionAuthBlocked
         try:
@@ -54,6 +60,12 @@ def auth_database_url() -> str:
 
 
 def auth_verifier_database_url() -> str:
+    if os.getenv("ENVIRONMENT") == "staging":
+        from .staging_auth_gate import require_staging_auth, StagingAuthBlocked
+        try:
+            return require_staging_auth(os.environ, settings.DATABASE_URL).verifier_dsn
+        except StagingAuthBlocked:
+            raise HTTPException(status_code=503, detail="Autenticação staging OCI indisponível.") from None
     if os.getenv("ENVIRONMENT") == "production":
         from .production_auth_gate import require_production_auth, ProductionAuthBlocked
         try:
