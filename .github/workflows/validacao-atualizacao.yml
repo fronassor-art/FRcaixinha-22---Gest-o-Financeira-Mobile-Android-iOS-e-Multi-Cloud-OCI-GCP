@@ -1181,6 +1181,28 @@ jobs:
           psql -X -v ON_ERROR_STOP=1 -c "GRANT frcaixinha_auth_role TO frcaixinha_pg18_auth"
           psql -X -v ON_ERROR_STOP=1 -c "CREATE ROLE frcaixinha_pg18_verifier LOGIN PASSWORD 'ci-test-only' NOSUPERUSER NOBYPASSRLS INHERIT"
           psql -X -v ON_ERROR_STOP=1 -c "GRANT frcaixinha_verifier_role TO frcaixinha_pg18_verifier"
+      - name: M18-A4/A5 — ensaio ACL e RLS de credenciais em PG18 descartavel
+        env:
+          GITHUB_ACTIONS: 'true'
+          FRCAIXINHA_CI_ISOLATED: '1'
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: ci-test-only
+          PGDATABASE: frcaixinha_ci
+          PYTHONPATH: backend
+          CI_ADMIN_DATABASE_URL: postgresql://postgres:ci-test-only@127.0.0.1:5432/frcaixinha_ci
+          CI_AUTH_DATABASE_URL: postgresql://frcaixinha_pg18_auth:ci-test-only@127.0.0.1:5432/frcaixinha_ci
+          CI_VERIFIER_DATABASE_URL: postgresql://frcaixinha_pg18_verifier:ci-test-only@127.0.0.1:5432/frcaixinha_ci
+          PIX_REAL: 'OFF'
+          PAGAMENTOS_REAIS: 'OFF'
+          ATIVACAO_REAL: 'OFF'
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$FRCAIXINHA_CI_ISOLATED:$PGHOST:$PGPORT:$PGUSER:$PGDATABASE:$PIX_REAL:$PAGAMENTOS_REAIS:$ATIVACAO_REAL" = 'true:1:127.0.0.1:5432:postgres:frcaixinha_ci:OFF:OFF:OFF'
+          PGOPTIONS='-c frfinance.m18_a45_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/tests/sql/m18_a4_a5_oci_security_disposable_ci.sql
+          python -m pytest -q --asyncio-mode=auto backend/tests/test_p0_01g_credential_proof_ci.py
+          test "$(psql -X -t -A -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM public.users')" = 0
       - name: M39600 — caixas Master/Admin/Membro RLS SQL real em PostgreSQL 18 descartavel
         env:
           GITHUB_ACTIONS: 'true'
