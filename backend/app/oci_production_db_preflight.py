@@ -23,7 +23,7 @@ def inspect_role(conn,role:str,database:str)->None:
         raise DbPreflightBlocked("ROLE_INVALID")
     try:
         identity=conn.execute(
-            "SELECT current_database(),current_user,"
+            "SELECT current_database(),current_user,session_user,"
             "current_setting('server_version_num')::integer,"
             "current_setting('transaction_read_only')").fetchone()
         tls=conn.execute(
@@ -38,22 +38,38 @@ def inspect_role(conn,role:str,database:str)->None:
             "FROM pg_class JOIN pg_namespace n ON n.oid=relnamespace "
             "WHERE n.nspname='public' AND relname IN "
             "('users','credentials','sessions','auth_login_proofs')").fetchall()
+        # M18-A6: inspect effective column privileges, including inherited
+        # table grants, without reading any application row.
         grants=conn.execute(
-            "SELECT "
-            "has_column_privilege(current_user,'public.credentials','password_hash','SELECT'),"
-            "has_table_privilege(current_user,'public.sessions','INSERT'),"
-            "has_table_privilege(current_user,'public.sessions','SELECT'),"
-            "has_table_privilege(current_user,'public.auth_login_proofs','INSERT'),"
-            "has_function_privilege(current_user,"
-            "'public.auth_issue_pending_session(uuid,text,text)','EXECUTE'),"
-            "has_function_privilege(current_user,"
-            "'public.auth_login_rate_check(text)','EXECUTE')").fetchone()
+            "SELECT c.relname::text, "
+            "ARRAY(SELECT v FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE',"
+            "'TRUNCATE','REFERENCES','TRIGGER','MAINTAIN']) v "
+            "WHERE has_table_privilege(current_user,c.oid,v) ORDER BY v), "
+            + ", ".join(
+                "ARRAY(SELECT a.attname::text FROM pg_attribute a "
+                "WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped "
+                "AND has_column_privilege(current_user,c.oid,a.attnum,'"
+                + privilege + "') ORDER BY a.attname)"
+                for privilege in ("SELECT","INSERT","UPDATE","REFERENCES")
+            )
+            + " FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname='public' AND c.relkind='r' "
+            "AND c.relname IN ('users','credentials','sessions','auth_login_proofs')"
+        ).fetchall()
+        auth_functions=conn.execute(
+            "SELECT p.proname::text || '(' || oidvectortypes(p.proargtypes) || ')' "
+            "FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
+            "WHERE n.nspname='public' AND p.prokind='f' "
+            "AND left(p.proname,5)='auth_' "
+            "AND has_function_privilege(current_user,p.oid,'EXECUTE')"
+        ).fetchall()
     except Exception:
         raise DbPreflightBlocked("PG_CATALOG_READ_FAILED") from None
-    if (type(identity) not in (tuple,list) or len(identity)!=4
+    if (type(identity) not in (tuple,list) or len(identity)!=5
             or identity[0]!=database or identity[1]!=role
-            or type(identity[2]) is not int or not 180000<=identity[2]<190000
-            or identity[3]!="on"
+            or identity[2]!=role
+            or type(identity[3]) is not int or not 180000<=identity[3]<190000
+            or identity[4]!="on"
             or tls!=(True,)
             or flags!=(True,False,False,False,False,False)):
         raise DbPreflightBlocked("PG_IDENTITY_TLS_OR_PRIVILEGE_UNSAFE")
@@ -61,13 +77,51 @@ def inspect_role(conn,role:str,database:str)->None:
             or {row[0] for row in rls}!=set(TABLES)
             or any(tuple(row[1:])!=(True,True) for row in rls)):
         raise DbPreflightBlocked("FORCE_RLS_MISSING")
-    expected={
-        "frc_ai_app":(False,False,False,False,False,False),
-        "frc_ai_auth":(False,False,True,False,True,True),
-        "frc_ai_verifier":(True,False,False,True,False,False),
+    # No table-wide grants, direct session mutations, or extra columns.
+    # The credentials FORCE RLS gate above is deliberately unchanged.
+    expected_select = {
+        "frc_ai_app": {"users": {"id","full_name"}},
+        "frc_ai_auth": {
+            "users": {"id","email","full_name","status","is_master"},
+            "sessions": {"id","user_id","token_hash","active_role",
+                         "active_tenant_id","expires_at","revoked_at","created_at"},
+        },
+        "frc_ai_verifier": {
+            "users": {"id","email","full_name","status","is_master"},
+            "credentials": {"user_id","password_hash"},
+        },
     }[role]
-    if tuple(grants or ())!=expected:
-        raise DbPreflightBlocked("ROLE_GRANTS_MISMATCH")
+    expected_insert = ({"proof_hash","user_id","expires_at","credential_fingerprint"}
+                       if role == "frc_ai_verifier" else set())
+    try:
+        if (type(grants) is not list or len(grants)!=len(TABLES)
+                or {row[0] for row in grants}!=set(TABLES)):
+            raise ValueError()
+        for name, table, select, insert, update, references in grants:
+            if (any(type(v) is not list or any(type(x) is not str for x in v)
+                    or len(v)!=len(set(v))
+                    for v in (table,select,insert,update,references))
+                    or table or update or references
+                    or set(select)!=expected_select.get(name,set())
+                    or set(insert)!=(expected_insert if name=="auth_login_proofs" else set())):
+                raise ValueError()
+        expected_functions = {
+            "auth_active_membership_contexts(text)",
+            "auth_active_memberships(text)",
+            "auth_issue_pending_session(uuid, text, text)",
+            "auth_login_rate_check(text)", "auth_login_rate_failure(text)",
+            "auth_login_rate_success(text)",
+            "auth_promote_pending_session(text, character varying, uuid)",
+            "auth_refresh_session(text)", "auth_revoke_all_sessions(text)",
+            "auth_revoke_owned_session(text, uuid)", "auth_revoke_session(text)",
+            "auth_switch_session_context(text, character varying, uuid)",
+        } if role=="frc_ai_auth" else set()
+        if (type(auth_functions) is not list
+                or len(auth_functions)!=len(expected_functions)
+                or {name for (name,) in auth_functions}!=expected_functions):
+            raise ValueError()
+    except (TypeError, ValueError, IndexError):
+        raise DbPreflightBlocked("ROLE_GRANTS_MISMATCH") from None
 
 
 def audit_production_db(env:Mapping[str,str],connect:Callable|None=None)->tuple[str,...]:
