@@ -67,10 +67,9 @@ def request(ctx, method, path, headers=None):
         conn.close()
 
 
-def main():
-    require(os.environ.get("GITHUB_ACTIONS") == "true" and os.geteuid() != 0,
-            "CI_UNPRIVILEGED_ONLY")
-    binary = Path(sys.argv[1]).resolve(strict=True)
+def run_trial(binary, template=TEMPLATE):
+    require(os.geteuid() != 0, "TRIAL_UNPRIVILEGED_ONLY")
+    binary = Path(binary).resolve(strict=True)
     require(binary.is_file() and os.access(binary, os.X_OK), "CADDY_BINARY_REQUIRED")
     print("CADDY_BINARY_SHA256=" + hashlib.sha256(binary.read_bytes()).hexdigest(), flush=True)
     with tempfile.TemporaryDirectory(prefix="frfinance-https-ci-") as tmp:
@@ -83,7 +82,7 @@ def main():
                                   check=True, capture_output=True, timeout=40)
         print(cmd("version").stdout.decode().strip(), flush=True)
         config = json.loads(cmd("adapt", "--adapter", "caddyfile",
-                                "--config", str(TEMPLATE)).stdout)
+                                "--config", str(template)).stdout)
         verify_adapted(config)
         config_path = home / "private.json"
         config_path.write_text(json.dumps(config))
@@ -111,6 +110,18 @@ def main():
                     break
                 except (OSError, ssl.SSLError):
                     time.sleep(.25)
+            for negative_context, hostname in (
+                (ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), HOST),
+                (ctx, "wrong.frfinance.invalid"),
+            ):
+                try:
+                    with socket.create_connection(("127.0.0.1", 8443), timeout=3) as raw:
+                        with negative_context.wrap_socket(raw, server_hostname=hostname):
+                            pass
+                except ssl.SSLError:
+                    continue
+                raise RuntimeError("TLS_NEGATIVE_ACCEPTED")
+            print("PRIVATE_TLS_NEGATIVES=2_OF_2_PASS", flush=True)
             status, headers, body = request(ctx, "GET", "/api/health", {
                 "Authorization":"Bearer synthetic", "Cookie":"test=1",
                 "Origin":"https://unapproved.invalid"})
@@ -151,6 +162,12 @@ def main():
             backend.server_close()
             thread.join(timeout=3)
     print("ORACLE_RUNTIME_ATTESTED=NO PUBLIC_HTTPS_AUTHORIZED=NO PRODUCTION=BLOCKED")
+
+
+def main():
+    require(os.environ.get("GITHUB_ACTIONS") == "true" and os.geteuid() != 0,
+            "CI_UNPRIVILEGED_ONLY")
+    run_trial(sys.argv[1])
 
 
 if __name__ == "__main__":
