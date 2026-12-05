@@ -81,19 +81,70 @@ def wait_until(predicate, reason, seconds=20):
 
 
 def trial(binary, home, *, database_url="", readonly_probe=None):
-    # The configured variant is CI-only; it does not expose a DB probe route.
+    return _trial(binary, home, database_url=database_url, readonly_probe=readonly_probe,
+                  source_root=ROOT, template=TEMPLATE, ci=True)
+
+
+def oracle_trial(binary, home, *, database_url, readonly_probe, template, parent_net):
+    """Private operator-only transport; no CI override or real session."""
+    require(os.geteuid() == 997 and os.getegid() == 987 and not os.getgroups(),
+            "F2_ORACLE_WORKER_ID")
+    require(os.readlink("/proc/self/ns/net") != parent_net, "F2_ORACLE_NETNS")
+    status = Path("/proc/self/status").read_text()
+    for key in ("CapEff", "CapPrm", "CapBnd"):
+        require(re.search(r"^"+key+r":\s+0+$", status, re.M), "F2_ORACLE_CAPS")
+    require(re.search(r"^NoNewPrivs:\s+1$", status, re.M), "F2_ORACLE_NNP")
+    links = json.loads(subprocess.check_output(["/usr/sbin/ip","-j","link","show"], timeout=5))
+    require(len(links)==1 and links[0]["ifname"]=="lo" and "UP" in links[0]["flags"],
+            "F2_ORACLE_LOOPBACK")
+    for family in ("-4","-6"):
+        require(not json.loads(subprocess.check_output(
+            ["/usr/sbin/ip","-j",family,"route","show","table","main"], timeout=5)),
+            "F2_ORACLE_ROUTE")
+    require(bool(database_url) and callable(readonly_probe), "F2_ORACLE_PROBE")
+    return _trial(binary, home, database_url=database_url, readonly_probe=readonly_probe,
+                  source_root=Path("/opt/fr-finance/current"), template=template, ci=False)
+
+
+def protected_app_namespace(package):
+    # The reviewed repository has a namespace package (no __init__.py).
+    # Bind only its verified directory, not arbitrary sys.path siblings.
+    import importlib.machinery
+    import types
+    require(package.is_dir() and package.resolve(strict=True)==package
+            and not (package/"__init__.py").exists() and "app" not in sys.modules,
+            "F2_ORACLE_APP_PACKAGE")
+    spec=importlib.machinery.ModuleSpec("app",loader=None,is_package=True)
+    spec.submodule_search_locations=[str(package)]
+    module=types.ModuleType("app")
+    module.__spec__=spec
+    module.__package__="app"
+    module.__path__=[str(package)]
+    sys.modules["app"]=module
+
+
+def _trial(binary, home, *, database_url, readonly_probe, source_root, template, ci):
+    # Configured mode is gated by CI or the dedicated private Oracle wrapper;
+    # neither exposes a DB probe route.
     require((not database_url and readonly_probe is None) or
             (os.environ.get("GITHUB_ACTIONS") == "true" and
-             bool(database_url) and callable(readonly_probe)),
+             bool(database_url) and callable(readonly_probe)) or
+            (not ci and bool(database_url) and callable(readonly_probe)),
             "F2_CONFIGURED_CI_ONLY")
     # Environment is built from scratch before importing the real app.
     os.environ.clear()
     os.environ.update(OFF, PATH="/usr/bin:/bin", LC_ALL="C", HOME=str(home),
-                      TMPDIR=str(home), GITHUB_ACTIONS="true")
+                      TMPDIR=str(home))
+    if ci:
+        os.environ["GITHUB_ACTIONS"] = "true"
+    else:
+        os.environ.update(FR_FINANCE_PIX_REAL="0", FR_FINANCE_REAL_USER_ACTIVATION="0",
+                          FR_FINANCE_REAL_MAIL="0")
     if database_url:
         os.environ["DATABASE_URL"] = database_url
     os.chdir(home)
-    sys.path.insert(0, str(ROOT/"backend"))
+    if ci:
+        sys.path.insert(0, str(source_root/"backend"))
     import asyncpg
     import psycopg
     import uvicorn
@@ -110,6 +161,10 @@ def trial(binary, home, *, database_url="", readonly_probe=None):
          patch.object(psycopg, "connect", deny_db), \
          patch.object(psycopg.Connection, "connect", deny_db), \
          patch.object(psycopg.AsyncConnection, "connect", deny_db):
+        if not ci:
+            # Load only the protected app package, never a writable backend
+            # sibling or automatic .pth hook from the installed environment.
+            protected_app_namespace(source_root/"backend"/"app")
         from app.main import app
         from app.config import settings
         require(settings.DATABASE_URL == database_url and not settings.SECRET_KEY
@@ -134,7 +189,7 @@ def trial(binary, home, *, database_url="", readonly_probe=None):
         caddy = None
         try:
             wait_until(lambda: backend.started, "F2_ASGI_STARTUP")
-            candidate = private_candidate(TEMPLATE.read_text())
+            candidate = private_candidate(template.read_text())
             cfg = home/"Caddyfile"
             cfg.write_text(candidate)
             print("F2_CANDIDATE_SHA256="+hashlib.sha256(cfg.read_bytes()).hexdigest(),flush=True)

@@ -104,3 +104,12 @@ jobs:
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_preflight.py -v
       - name: F2-B-R4 pinned E6 chain and runtime custody guards (unit only)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_reconcile.py -v
+
+      - name: F2-B-R8 operational supervisor guards (unit only)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_trial.py -v
+      - name: F2-B-R8 candidate copy-on-write rollback success failure and signal
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f2b_private_rollback.py --ci | tee /tmp/frfinance-f2b-r8-ci.txt
+          grep -Fx 'R8_COW_ROLLBACK_CI=3_OF_3_PASS' /tmp/frfinance-f2b-r8-ci.txt
