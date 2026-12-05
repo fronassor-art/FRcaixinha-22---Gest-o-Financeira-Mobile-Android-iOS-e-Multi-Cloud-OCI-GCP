@@ -24,3 +24,7 @@ Reconciliação de saída: exige marcadores completos do supervisor, rejects con
 Os templates existentes permanecem byte a byte (inclusive o Restart=on-failure histórico, que não será instalado/ativado pelo F3). Não alterar app, roles, SQL, Caddyfile, runtime.env, PGDATA, M40840/M40930/M41180, domínio ou APK runtime. Testes positivos/negativos de pins, symlink, recibo, parser, estados, comandos somente leitura, redaction e códigos de saída em workflow específico existente. CI integral e sync source-only precedem execução de inventário. F3B–H dependem de decisões e evidências, não foram implementadas como autorização/aplicador.
 
 PIX_REAL=OFF; PAGAMENTOS_REAIS=OFF; ATIVACAO_REAL=OFF; comunicações reais OFF; PRODUCTION=BLOCKED.
+
+## F3A-R2 / F3B1 — 05/12/2026
+
+Inventário operacional real F3A exit 0, estado offline preservado, units FastAPI/Caddy ausentes. F3B1 revisa custódia do M17A sem conexões SQL, não atesta atualidade/equivalência E6 nem autoriza cutover; detalhes em docs/FR_FINANCE_M18_15_F3B_BACKUP_REVIEW_NO_GO.md. Recuperação /32 manual autorizada apenas durante F3. Sem alteração SQL, serviço ou produção.
