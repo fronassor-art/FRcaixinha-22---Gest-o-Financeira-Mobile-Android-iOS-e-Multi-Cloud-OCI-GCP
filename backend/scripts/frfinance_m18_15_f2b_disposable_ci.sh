@@ -3,9 +3,21 @@
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "$(id -u)" != 0
-D="$(mktemp -d)"
+D="$(mktemp -d /tmp/frfinance-f2b-integrated-ci-XXXXXXXX)"
+BASELINE=""
+ORIGINAL="$D/original"
 CID=""
 VOLUMES=""
+# Genuine offline PG18 fixture, never the Oracle cluster.
+original_manifest() {
+    sudo /usr/bin/python3 -B -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from frfinance_m18_15_f2b_readonly_supervisor import manifest
+print(manifest(Path(sys.argv[2])))
+' "$PWD/backend/scripts" "$ORIGINAL"
+}
 cleanup() {
     rc=$?
     trap - EXIT
@@ -17,7 +29,23 @@ cleanup() {
             if docker volume inspect "$vol" >/dev/null 2>&1; then rc=1; fi
         done
     fi
-    rm -rf -- "$D"
+    if [ -n "$BASELINE" ]; then
+        if [ "$(original_manifest)" != "$BASELINE" ]; then
+            echo F2B_INTEGRATED_ORIGINAL_DRIFT=BLOCKED
+            rc=1
+        else
+            echo F2B_INTEGRATED_ORIGINAL_MANIFEST_AFTER_STOP=PASS
+        fi
+    fi
+    # Only the mktemp-owned CI fixture requires sudo for removal.
+    case "$D" in /tmp/frfinance-f2b-integrated-ci-????????) ;;
+        *) echo F2B_CI_CLEANUP_SCOPE=BLOCKED; exit 1 ;;
+    esac
+    if findmnt -rn --mountpoint "$ORIGINAL" >/dev/null; then
+        echo F2B_INTEGRATED_HOST_MOUNT_LEAK=BLOCKED
+        exit 1
+    fi
+    sudo rm -rf --one-file-system -- "$D" || rc=1
     if [ "$rc" = 0 ]; then echo F2B_CI_CONTAINER_CLEANUP=PASS; fi
     exit "$rc"
 }
@@ -25,9 +53,22 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 docker pull postgres:18 >/dev/null
+mkdir -m 0700 "$ORIGINAL"
+# Synthetic offline fixture, initialised only in the disposable runner.
+# The container exits before the candidate starts; original never starts.
+docker run --rm --network none --mount "type=bind,src=$ORIGINAL,dst=/f2b-original" \
+    --entrypoint bash postgres:18 -ec '
+    chown postgres:postgres /f2b-original
+    gosu postgres initdb -D /f2b-original --data-checksums --no-locale >/dev/null
+    test ! -e /f2b-original/postmaster.pid
+'
+BASELINE="$(original_manifest)"
+test -n "$BASELINE"
+echo F2B_INTEGRATED_OFFLINE_PG18_FIXTURE=PASS
 # No published ports or network interfaces except lo. Certificate and HBA
 # are synthetic and created only inside the disposable container.
-CID="$(docker run -d --network none -e POSTGRES_PASSWORD=ci-bootstrap-not-secret \
+CID="$(docker run -d --network none --mount "type=bind,src=$ORIGINAL,dst=/f2b-original,readonly" \
+    -e POSTGRES_PASSWORD=ci-bootstrap-not-secret \
     -e POSTGRES_DB=frfinance_f2b_ci --entrypoint bash postgres:18 -ec '
     mkdir /tmp/f2b-tls
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
@@ -41,6 +82,22 @@ CID="$(docker run -d --network none -e POSTGRES_PASSWORD=ci-bootstrap-not-secret
 VOLUMES="$(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' "$CID")"
 test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$CID")" = none
 test "$(docker inspect -f '{{.HostConfig.Privileged}}' "$CID")" = false
+test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/f2b-original"}}{{.RW}}{{end}}{{end}}' "$CID")" = false
+test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/f2b-original"}}{{.Source}}{{end}}{{end}}' "$CID")" = "$ORIGINAL"
+prove_original() {
+    # The actual PG service account must receive EROFS, not mere EACCES.
+    docker exec -u postgres "$CID" bash -ec '
+        export LC_ALL=C
+        test ! -e /f2b-original/postmaster.pid
+        pg_controldata /f2b-original | grep -Eq "^Database cluster state:[[:space:]]+shut down$"
+        pg_checksums --check -D /f2b-original >/dev/null
+        for path in /f2b-original/PG_VERSION /f2b-original/f2b-forbidden; do
+            if msg=$(touch "$path" 2>&1); then exit 1; fi
+            case "$msg" in *"Read-only file system"*) ;; *) exit 1 ;; esac
+        done
+        test ! -e /f2b-original/f2b-forbidden
+    '
+}
 for i in $(seq 1 60); do
     if docker exec "$CID" pg_isready -h 127.0.0.1 -p 5433 -U postgres -d frfinance_f2b_ci >/dev/null 2>&1; then break; fi
     sleep 1
@@ -64,6 +121,16 @@ for i in $(seq 1 15); do
 done
 test "$(docker exec -u postgres "$CID" psql -X -At -p 5433 -d frfinance_f2b_ci -c 'SHOW default_transaction_read_only')" = on
 test "$(docker exec -u postgres "$CID" psql -X -At -p 5433 -d frfinance_f2b_ci -c 'SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL')" = 0
+test "$(docker exec -u postgres "$CID" psql -X -At -p 5433 -d frfinance_f2b_ci -c 'SHOW data_directory')" = "$(docker exec "$CID" bash -ec 'printf "%s" "$PGDATA"')"
+test "$(docker exec -u postgres "$CID" psql -X -At -p 5433 -d frfinance_f2b_ci -c 'SHOW listen_addresses')" = 127.0.0.1
+test "$(docker exec -u postgres "$CID" psql -X -At -p 5433 -d frfinance_f2b_ci -c 'SHOW ssl')" = on
+ORIGINAL_SYSTEM_ID="$(docker exec -u postgres "$CID" bash -ec 'LC_ALL=C pg_controldata /f2b-original | sed -n "s/^Database system identifier:[[:space:]]*//p"')"
+CANDIDATE_SYSTEM_ID="$(docker exec -u postgres "$CID" psql -X -At -p 5433 -d frfinance_f2b_ci -c 'SELECT system_identifier FROM pg_control_system()')"
+[[ "$ORIGINAL_SYSTEM_ID" =~ ^[0-9]+$ && "$CANDIDATE_SYSTEM_ID" =~ ^[0-9]+$ ]]
+test "$ORIGINAL_SYSTEM_ID" != "$CANDIDATE_SYSTEM_ID"
+echo F2B_INTEGRATED_DISTINCT_CLUSTER_ID=PASS
+prove_original
+echo F2B_INTEGRATED_PG_ORIGINAL_READONLY_BEFORE=PASS
 docker cp "$CID:/tmp/f2b-tls/server.crt" "$D/ca.crt"
 chmod 644 "$D/ca.crt"
 (cd "$D" && apt-get download caddy)
@@ -72,12 +139,22 @@ PID="$(docker inspect -f '{{.State.Pid}}' "$CID")"
 test "$PID" -gt 1
 # Enter only the disposable container network namespace; the worker uses
 # a separate PID namespace and has no capabilities, no host credentials.
-sudo nsenter -t "$PID" -n unshare --pid --fork --kill-child=SIGKILL --mount-proc --propagation private \
-    /usr/bin/setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --bounding-set=-all \
-    --inh-caps=-all --ambient-caps=-all --no-new-privs \
-    /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C GITHUB_ACTIONS=true \
-    "$(command -v python)" -B "$PWD/backend/scripts/frfinance_m18_15_f2b_readonly_supervisor.py" \
-    --ci "$D/pkg/usr/bin/caddy" "$D/ca.crt" "$(readlink /proc/self/ns/net)" | tee "$D/f2b.txt"
+sudo nsenter -t "$PID" -n unshare --mount --pid --fork --kill-child=SIGKILL --mount-proc --propagation private \
+    /bin/bash -ec '
+        mount --bind "$7" "$7"
+        mount -o remount,bind,ro,nosuid,nodev,noexec "$7"
+        exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --bounding-set=-all \
+            --inh-caps=-all --ambient-caps=-all --no-new-privs \
+            /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C GITHUB_ACTIONS=true \
+            "$3" -B "$4" --ci-protected "$5" "$6" "$8" "$7"
+    ' _ "$(id -u)" "$(id -g)" "$(command -v python)" \
+    "$PWD/backend/scripts/frfinance_m18_15_f2b_readonly_supervisor.py" \
+    "$D/pkg/usr/bin/caddy" "$D/ca.crt" "$ORIGINAL" "$(readlink /proc/self/ns/net)" | tee "$D/f2b.txt"
+grep -Fx 'F2B_INTEGRATED_ASGI_ORIGINAL_MOUNT=PASS_BEFORE_AFTER' "$D/f2b.txt"
+prove_original
+echo F2B_INTEGRATED_PG_ORIGINAL_READONLY_AFTER=PASS
+test "$(original_manifest)" = "$BASELINE"
+echo F2B_INTEGRATED_ORIGINAL_MANIFEST_LIVE=PASS
 grep -Fx 'F2B_TLS_READONLY_3_OF_3_BEFORE=PASS' "$D/f2b.txt"
 grep -Fx 'F2B_TLS_READONLY_3_OF_3_AFTER=PASS' "$D/f2b.txt"
 grep -Fx 'F2B_PG_NEGATIVES=12_OF_12_PASS' "$D/f2b.txt"

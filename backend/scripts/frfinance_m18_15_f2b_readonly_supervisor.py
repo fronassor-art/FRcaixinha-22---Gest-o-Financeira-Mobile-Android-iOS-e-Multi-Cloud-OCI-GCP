@@ -197,12 +197,31 @@ async def probe(target, ca, *, ci, negatives):
                 raise Blocked("F2B_NEGATIVE_CONNECTION_ACCEPTED")
 
 
-def run(binary,ca,parent):
+def integrated_mount_scope(original):
+    """No Oracle path or arbitrary host mount accepted by the CI extension."""
+    require(original.is_absolute() and original.name == "original"
+            and original.parent.parent == Path("/tmp")
+            and re.fullmatch(r"frfinance-f2b-integrated-ci-[A-Za-z0-9]{8}",
+                             original.parent.name) is not None,
+            "F2B_INTEGRATED_FIXTURE_SCOPE")
+    require(original.resolve(strict=True) == original, "F2B_INTEGRATED_FIXTURE_LINK")
+
+
+def verify_integrated_mount(original):
+    # Local import avoids a dependency cycle at module import time.
+    from frfinance_m18_15_f2b_mount_rollback import protected_mount
+    integrated_mount_scope(original)
+    protected_mount(Path("/proc/self/mountinfo").read_text(), original)
+
+
+def run(binary,ca,parent,original=None):
     namespace_guard(parent)
     require(os.environ.get("GITHUB_ACTIONS")=="true","F2B_CI_ONLY")
     with socket.socket() as sock:
         sock.settimeout(1)
         require(sock.connect_ex(("192.0.2.1",443))!=0,"F2B_EGRESS")
+    if original is not None:
+        verify_integrated_mount(original)
     values={r:f"postgresql://{r}:ci-only-password-{i}-not-secret@127.0.0.1:5433/{CI_DB}?sslmode=verify-full"
             for i,r in enumerate(ROLES)}
     resolved=targets(values,ci=True)
@@ -214,14 +233,20 @@ def run(binary,ca,parent):
             print("F2B_PG_NEGATIVES=12_OF_12_PASS",flush=True)
     with tempfile.TemporaryDirectory(prefix="frfinance-f2b-ci-") as tmp:
         trial(binary,Path(tmp),database_url=resolved[0].dsn(),readonly_probe=checked)
+    if original is not None:
+        verify_integrated_mount(original)
+        print("F2B_INTEGRATED_ASGI_ORIGINAL_MOUNT=PASS_BEFORE_AFTER",flush=True)
     print("F2B_DISPOSABLE_TRANSPORT=PASS",flush=True)
     print("ORACLE_OPERATIONAL_F2B=NOT_EXECUTED PRODUCTION=BLOCKED",flush=True)
 
 
 if __name__=="__main__":
     try:
-        require(len(sys.argv)==5 and sys.argv[1]=="--ci","F2B_NO_ORACLE_START_MODE")
-        run(Path(sys.argv[2]).resolve(strict=True),Path(sys.argv[3]),sys.argv[4])
+        require((len(sys.argv)==5 and sys.argv[1]=="--ci") or
+                (len(sys.argv)==6 and sys.argv[1]=="--ci-protected"),
+                "F2B_NO_ORACLE_START_MODE")
+        original = Path(sys.argv[5]) if len(sys.argv)==6 else None
+        run(Path(sys.argv[2]).resolve(strict=True),Path(sys.argv[3]),sys.argv[4],original)
     except BaseException as exc:
         print("F2B_BLOCKED="+type(exc).__name__,flush=True)
         if isinstance(exc,Blocked):

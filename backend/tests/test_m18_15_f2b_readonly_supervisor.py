@@ -113,5 +113,21 @@ class F2BTests(unittest.TestCase):
                 m.manifest(a)
 
 
+
+
+class IntegratedMountScopeTests(unittest.TestCase):
+    def test_oracle_original_denied(self):
+        with self.assertRaises(m.Blocked):
+            m.integrated_mount_scope(m.ORIGINAL)
+
+    def test_arbitrary_tmp_denied(self):
+        with self.assertRaises(m.Blocked):
+            m.integrated_mount_scope(Path("/tmp/arbitrary/original"))
+
+    def test_candidate_denied(self):
+        with self.assertRaises(m.Blocked):
+            m.integrated_mount_scope(Path("/tmp/frfinance-f2b-integrated-ci-12345678/candidate"))
+
+
 if __name__=="__main__":
     unittest.main()
