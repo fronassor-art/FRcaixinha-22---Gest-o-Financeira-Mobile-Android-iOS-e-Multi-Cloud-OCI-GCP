@@ -53,3 +53,26 @@ jobs:
           sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f1_supervisor.py --ci | tee /tmp/frfinance-f1-ci-result.txt
           grep -Fx 'F1_SYNTHETIC_ONLY=PASS' /tmp/frfinance-f1-ci-result.txt
           grep -Fx 'PRIVATE_TLS_NEGATIVES=2_OF_2_PASS' /tmp/frfinance-f1-ci-result.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: F2 dependencies - isolated CI only
+        run: python -m pip install -r backend/requirements.txt
+      - name: F2 actual ASGI over private HTTPS - no database
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$(mktemp -d)"
+          trap 'rm -rf -- "$D"' EXIT
+          (cd "$D" && apt-get download caddy)
+          dpkg-deb -x "$D"/caddy_*.deb "$D/pkg"
+          sudo unshare --net --pid --fork --kill-child=SIGKILL --mount-proc --propagation private /bin/bash -c '
+            set -euo pipefail
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C GITHUB_ACTIONS=true "$3" -B "$4" "$5" "$6"
+          ' _ "$(id -u)" "$(id -g)" "$(command -v python)" "$PWD/backend/scripts/frfinance_m18_15_f2_fastapi_transport_ci.py" "$D/pkg/usr/bin/caddy" "$(readlink /proc/self/ns/net)" | tee "$D/f2.txt"
+          grep -Fx 'F2_REAL_ASGI_HEALTH=PASS_DATABASE_UNCONFIGURED' "$D/f2.txt"
+          grep -Fx 'F2_NEGATIVE_ROUTES=16_OF_16_PASS' "$D/f2.txt"
+          grep -Fx 'F2_PRIVATE_HEADER_FILTER=PASS' "$D/f2.txt"
+          grep -Fx 'F2_DATABASE_ATTEMPTS=0' "$D/f2.txt"
+          grep -Fx 'F2_CI_ONLY=PASS' "$D/f2.txt"
