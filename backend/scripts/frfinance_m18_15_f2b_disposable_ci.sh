@@ -161,3 +161,40 @@ grep -Fx 'F2B_PG_NEGATIVES=12_OF_12_PASS' "$D/f2b.txt"
 grep -Fx 'F2B_ASGI_HEALTH=PASS_DATABASE_CONFIGURED' "$D/f2b.txt"
 grep -Fx 'F2_NEGATIVE_ROUTES=16_OF_16_PASS' "$D/f2b.txt"
 grep -Fx 'F2B_DISPOSABLE_TRANSPORT=PASS' "$D/f2b.txt"
+
+# F3B2: reuse the existing network-isolated disposable database after
+# all original F2B checks. No real database or extra service.
+test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$CID")" = none
+docker exec -i -u postgres "$CID" psql -X -q -v ON_ERROR_STOP=1 -p 5433 -d frfinance_f2b_ci <<'SQL'
+BEGIN READ WRITE;
+CREATE TABLE public.f3b2_ci_fixture (id integer PRIMARY KEY, value text NOT NULL);
+INSERT INTO public.f3b2_ci_fixture VALUES (1,'alpha'),(2,'beta');
+ALTER TABLE public.f3b2_ci_fixture ENABLE ROW LEVEL SECURITY;
+CREATE POLICY f3b2_ci_read ON public.f3b2_ci_fixture FOR SELECT TO frc_ai_app USING (true);
+GRANT SELECT ON public.f3b2_ci_fixture TO frc_ai_app;
+COMMIT;
+SQL
+F3B2="$PWD/backend/scripts/frfinance_m18_15_f3b2_semantic_review.py"
+python -B "$F3B2" --ci-sql > "$D/f3b2.sql"
+snapshot() {
+    docker exec -i -u postgres "$CID" psql -X -qAt -v ON_ERROR_STOP=1 -p 5433 -d frfinance_f2b_ci < "$D/f3b2.sql"
+}
+snapshot > "$D/f3b2-a.jsonl"
+snapshot > "$D/f3b2-b.jsonl"
+python -B "$F3B2" --ci-compare "$D/f3b2-a.jsonl" "$D/f3b2-b.jsonl" match
+docker exec -i -u postgres "$CID" psql -X -q -v ON_ERROR_STOP=1 -p 5433 -d frfinance_f2b_ci <<'SQL'
+BEGIN READ WRITE;
+UPDATE public.f3b2_ci_fixture SET value='changed' WHERE id=1;
+COMMIT;
+SQL
+snapshot > "$D/f3b2-c.jsonl"
+python -B "$F3B2" --ci-compare "$D/f3b2-b.jsonl" "$D/f3b2-c.jsonl" data
+docker exec -i -u postgres "$CID" psql -X -q -v ON_ERROR_STOP=1 -p 5433 -d frfinance_f2b_ci <<'SQL'
+BEGIN READ WRITE;
+REVOKE SELECT ON public.f3b2_ci_fixture FROM frc_ai_app;
+ALTER POLICY f3b2_ci_read ON public.f3b2_ci_fixture USING (false);
+COMMIT;
+SQL
+snapshot > "$D/f3b2-d.jsonl"
+python -B "$F3B2" --ci-compare "$D/f3b2-c.jsonl" "$D/f3b2-d.jsonl" catalog
+echo F3B2_CI_SEMANTIC_FIXTURE=3_OF_3_PASS
