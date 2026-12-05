@@ -198,3 +198,30 @@ SQL
 snapshot > "$D/f3b2-d.jsonl"
 python -B "$F3B2" --ci-compare "$D/f3b2-c.jsonl" "$D/f3b2-d.jsonl" catalog
 echo F3B2_CI_SEMANTIC_FIXTURE=3_OF_3_PASS
+
+# F3B3A: same disposable PG, metadata capture only; prove row-only changes
+# do not change catalog fingerprint, and ACL/policy changes do.
+F3B3A="$PWD/backend/scripts/frfinance_m18_15_f3b3a_catalog_capture.py"
+python -B "$F3B3A" --ci-sql > "$D/f3b3a.sql"
+catalog_snapshot() {
+    docker exec -i -u postgres "$CID" psql -X -qAt -v ON_ERROR_STOP=1 -p 5433 -d frfinance_f2b_ci < "$D/f3b3a.sql"
+}
+catalog_snapshot > "$D/f3b3a-a.jsonl"
+catalog_snapshot > "$D/f3b3a-b.jsonl"
+python -B "$F3B3A" --ci-compare "$D/f3b3a-a.jsonl" "$D/f3b3a-b.jsonl" match
+docker exec -i -u postgres "$CID" psql -X -q -v ON_ERROR_STOP=1 -p 5433 -d frfinance_f2b_ci <<'SQL'
+BEGIN READ WRITE;
+UPDATE public.f3b2_ci_fixture SET value='synthetic row only' WHERE id=2;
+COMMIT;
+SQL
+catalog_snapshot > "$D/f3b3a-c.jsonl"
+python -B "$F3B3A" --ci-compare "$D/f3b3a-b.jsonl" "$D/f3b3a-c.jsonl" match
+docker exec -i -u postgres "$CID" psql -X -q -v ON_ERROR_STOP=1 -p 5433 -d frfinance_f2b_ci <<'SQL'
+BEGIN READ WRITE;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO frc_ai_app;
+ALTER POLICY f3b2_ci_read ON public.f3b2_ci_fixture USING (true);
+COMMIT;
+SQL
+catalog_snapshot > "$D/f3b3a-d.jsonl"
+python -B "$F3B3A" --ci-compare "$D/f3b3a-c.jsonl" "$D/f3b3a-d.jsonl" acl_policy
+echo F3B3A_CI_CATALOG_FIXTURE=3_OF_3_PASS
