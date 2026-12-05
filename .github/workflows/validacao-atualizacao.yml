@@ -1418,6 +1418,16 @@ jobs:
         run: PYTHONPATH=backend python -m pytest -q backend/tests/test_m37331_m37340_oci_iam_readonly_ci.py
       - name: M37323–M37330 — OCI bootstrap plan only e bloqueios de seguranca
         run: PYTHONPATH=backend python -m pytest -q backend/tests/test_m37323_m37330_oci_bootstrap_plan_ci.py
+      - name: M18-15 — Caddy HTTPS privado com backend sintetico, somente CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$(mktemp -d)"
+          trap 'rm -rf -- "$D"' EXIT
+          sudo apt-get update -qq
+          (cd "$D" && apt-get download caddy)
+          dpkg-deb -x "$D"/caddy_*.deb "$D/pkg"
+          python -B backend/scripts/frfinance_m18_15_private_https_ci.py "$D/pkg/usr/bin/caddy"
       - name: M37318–M37322 — OCI gates operacionais sem deploy e SDK padronizado
         run: PYTHONPATH=backend python -m pytest -q backend/tests/test_m37318_m37322_oci_operational_readiness_ci.py
       - name: M37312–M37316 — rede OCI existente segura sem aplicar Terraform

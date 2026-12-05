@@ -20,7 +20,7 @@ TEMPLATES=(
 # Any template change, including comments, needs an explicit pin review.
 _REVIEWED_TEMPLATE_SHA256={
     TEMPLATES[0]: "6de120b26137c1d7facf24921378982fddf330ef00885a924c75d4ddd2c55e9b",
-    TEMPLATES[1]: "f08431f95f89b30d3c432d7417930e99878a09fffd32b7008a7243d62324ee9b",
+    TEMPLATES[1]: "eb09ea986be758025711f3362930ed30af7723ef8750c52aede4ecefc4783370",
     TEMPLATES[2]: "e4f8e2519ebf564f07f438d64d909264b571c1b7d97dcf27713de1bd7332b7ae",
 }
 _CRITICAL_BLOCKERS=(
@@ -56,6 +56,8 @@ REQUIRED={
         # M18-15: no public ACME, redirects, API wildcard, or credential proxy.
         "https://{$FR_FINANCE_API_FQDN}:8443",
         "admin off",
+        "skip_install_trust",
+        "protocols h1 h2",
         "auto_https disable_redirects",
         "bind 127.0.0.1",
         "tls internal",

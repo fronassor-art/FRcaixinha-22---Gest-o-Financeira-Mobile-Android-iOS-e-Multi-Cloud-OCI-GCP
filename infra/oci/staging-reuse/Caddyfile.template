@@ -3,6 +3,10 @@
 # Set FR_FINANCE_API_FQDN only after explicit hostname and execution review.
 {
     admin off
+    skip_install_trust
+    servers {
+        protocols h1 h2
+    }
     auto_https disable_redirects
 }
 

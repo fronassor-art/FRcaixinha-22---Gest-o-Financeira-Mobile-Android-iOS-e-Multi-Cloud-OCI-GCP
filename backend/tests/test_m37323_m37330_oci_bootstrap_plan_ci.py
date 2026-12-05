@@ -505,6 +505,8 @@ def test_m42020_unknown_or_missing_field_no_secret_echo():
     ("tls internal", "tls on_demand"),
     ("auto_https disable_redirects", "auto_https off"),
     ("admin off", "admin :2019"),
+    ("skip_install_trust", "# removed"),
+    ("protocols h1 h2", "protocols h1 h2 h3"),
     ("header_up -Authorization", "header_up Authorization {http.request.header.Authorization}"),
     ("header_up -Cookie", "header_up Cookie {http.request.header.Cookie}"),
     ("header_up -Origin", "header_up Origin *"),
