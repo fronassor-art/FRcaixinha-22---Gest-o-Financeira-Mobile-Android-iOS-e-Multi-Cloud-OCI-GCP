@@ -1,0 +1,46 @@
+name: FR Finance M18-15 HTTPS privado - ensaio executavel
+on:
+  push:
+    branches:
+      - atualizacao-ai-studio-9b46a63187
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  private-https:
+    name: Caddy privado - TLS e 12 negativos
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Confirmar SHA exato
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          echo "HTTPS_TESTED_SHA=$EXPECTED_SHA"
+      - name: Executar Caddy extraido sem instalar servico
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$(mktemp -d)"
+          trap 'rm -rf -- "$D"' EXIT
+          sudo apt-get update -qq
+          (cd "$D" && apt-get download caddy)
+          dpkg-deb -x "$D"/caddy_*.deb "$D/pkg"
+          python -B backend/scripts/frfinance_m18_15_private_https_ci.py "$D/pkg/usr/bin/caddy" | tee "$D/result.txt"
+          grep -Fx 'PRIVATE_HTTPS_SYNTHETIC_ROUTE_MATRIX=PASS' "$D/result.txt"
+          grep -Fx 'PRIVATE_HTTPS_NEGATIVE_ROUTES=12_OF_12_PASS' "$D/result.txt"
+          grep -Fx 'ORACLE_RUNTIME_ATTESTED=NO PUBLIC_HTTPS_AUTHORIZED=NO PRODUCTION=BLOCKED' "$D/result.txt"
+          {
+            echo '### Private HTTPS CI only'
+            echo 'Commit:'
+            git rev-parse HEAD
+            echo 'Results:'
+            cat "$D/result.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
