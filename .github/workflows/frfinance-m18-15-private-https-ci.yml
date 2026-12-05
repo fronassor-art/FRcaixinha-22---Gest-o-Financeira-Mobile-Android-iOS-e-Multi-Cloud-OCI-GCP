@@ -102,3 +102,5 @@ jobs:
           grep -Fx 'F2B_MOUNT_ROLLBACK_CI=3_OF_3_PASS' /tmp/frfinance-f2b-mount-ci.txt
       - name: F2-B-R3 offline Oracle preflight guards (unit only)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_preflight.py -v
+      - name: F2-B-R4 pinned E6 chain and runtime custody guards (unit only)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_reconcile.py -v
