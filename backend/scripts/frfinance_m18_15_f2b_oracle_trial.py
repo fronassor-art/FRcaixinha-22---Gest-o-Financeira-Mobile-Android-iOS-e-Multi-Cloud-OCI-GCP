@@ -358,17 +358,112 @@ async def pg_probe(target,ca,negative):
                 raise Blocked("R8_PG_NEGATIVE_CONNECTION_ACCEPTED")
 
 
-def worker(work,binary,template,parent_net):
+WORKER_CODE = (
+    "frfinance_m18_15_f2b_oracle_trial.py",
+    "frfinance_m18_15_f2b_private_rollback.py",
+    "frfinance_m18_15_f1_supervisor.py",
+    "frfinance_m18_15_f2b_oracle_preflight.py",
+    "frfinance_m18_15_f2b_oracle_reconcile.py",
+    "frfinance_m18_15_f2b_readonly_supervisor.py",
+    "frfinance_m18_15_f2b_mount_rollback.py",
+    "frfinance_m18_15_f2_fastapi_transport_ci.py",
+    "frfinance_m18_15_private_https_ci.py",
+)
+
+
+def stage_worker(work, binary, template):
+    # Explicit modes after creation: the authenticated delivery uses umask 077.
+    # Only this root-owned temporary tree changes; no installed file is chmod'ed.
+    require(work.is_dir() and work.resolve(strict=True)==work
+            and work.stat().st_uid==0 and not work.stat().st_mode&0o022,
+            "R8_WORKSPACE_CUSTODY")
+    work.chmod(0o711)
+    code=work/"code"
+    code.mkdir(mode=0o700)
+    os.chown(code,0,987)
+    for name in WORKER_CODE:
+        p=code/name
+        p.write_bytes(regular(Path(__file__).with_name(name)))
+        os.chown(p,0,987)
+        p.chmod(0o440)
+    tpl=code/"Caddyfile"
+    tpl.write_bytes(regular(template,128*1024))
+    os.chown(tpl,0,987)
+    tpl.chmod(0o440)
+    code.chmod(0o550)
+    # Copy the independently verified package binary, not its archive hierarchy.
+    # dpkg extraction and inherited umask cannot block traversal of this path.
+    executable=code/"caddy"
+    raw=regular(binary)
+    executable.write_bytes(raw)
+    os.chown(executable,0,987)
+    executable.chmod(0o550)
+    require(regular(executable)==raw,"R8_WORKER_BINARY_COPY")
+    return executable,tpl
+
+
+def worker_access(work,binary,template):
     require(os.geteuid()==997 and os.getegid()==987 and not os.getgroups(),
             "R8_WORKER_IDENTITY")
-    require(sys.version_info[:2]==(3,12) and sys.flags.no_site,"R8_PYTHON_NO_SITE")
+    require(sys.version_info[:2]==(3,12) and sys.flags.no_site
+            and sys.flags.isolated and sys.dont_write_bytecode,"R8_PYTHON_NO_SITE")
+    code=Path(__file__).resolve().parent
+    require(code==work/"code" and binary==code/"caddy" and template==code/"Caddyfile",
+            "R8_WORKER_STAGE_PATHS")
+    for p in [code, *[code/n for n in WORKER_CODE], binary, template, work/"pg-ca.crt"]:
+        st=p.lstat()
+        require(st.st_uid==0 and not st.st_mode&0o022 and not p.is_symlink()
+                and os.access(p,os.R_OK) and not os.access(p,os.W_OK),
+                "R8_WORKER_STAGE_ACCESS")
+    require(os.access(code,os.X_OK) and os.access(binary,os.X_OK)
+            and os.access(work/"asgi",os.R_OK|os.W_OK|os.X_OK)
+            and not os.access(work,os.W_OK),"R8_WORKER_STAGE_EXEC")
+    status=Path("/proc/self/status").read_text()
+    for key in ("CapEff","CapPrm","CapBnd"):
+        require(re.search(r"^"+key+r":\s+0+$",status,re.M),"R8_WORKER_CAPS")
+    require(re.search(r"^NoNewPrivs:\s+1$",status,re.M),"R8_WORKER_NNP")
+    out("WORKER_ACCESS","PASS")
+
+
+def worker_command(python,work,binary,template,mode,*extra):
+    require(mode in ("--worker-access","--worker"),"R8_WORKER_COMMAND_MODE")
+    return [python,"-I","-B","-S",work/"code"/Path(__file__).name,
+            mode,work,binary,template,*extra]
+
+
+def worker_report(child,markers):
+    # Never print stderr, exceptions with arguments, DSNs, or arbitrary stdout.
+    require(len(child.stdout)<=256*1024,"R8_WORKER_OUTPUT_LIMIT")
+    lines=child.stdout.decode(errors="replace").splitlines()
+    for line in lines:
+        if re.fullmatch(r"R8_(?:BLOCKED|REASON|WORKER_STAGE)=[A-Za-z0-9_]{1,100}",line):
+            print(line,flush=True)
+    for marker in markers:
+        if marker in lines:print(marker,flush=True)
+    if child.returncode:
+        out("WORKER_EXIT",child.returncode if 0<child.returncode<256 else "SIGNALLED")
+        require("R8_WORKER_STAGE=ENTRY" in lines,"R8_WORKER_ENTRY_NOT_REACHED")
+        raise Blocked("R8_PRIVATE_WORKER")
+    require(all(m in lines for m in markers),"R8_PRIVATE_WORKER_MARKERS")
+
+
+def worker(work,binary,template,parent_net):
+    out("WORKER_STAGE","ENTRY")
+    worker_access(work,binary,template)
+    out("WORKER_STAGE","DEPENDENCIES")
     sys.path.insert(0,str(SITE))
+    import asyncpg
+    import psycopg
+    import uvicorn
+    out("WORKER_STAGE","DSN")
     raw=sys.stdin.buffer.read(32769)
     require(0<len(raw)<=32768,"R8_DSN_PIPE")
     resolved=targets(r3.unique_json(raw),ci=False)
     ca=work/"pg-ca.crt"
     def checked(stage):
+        out("WORKER_STAGE","PG_"+stage.upper())
         for t in resolved:asyncio.run(pg_probe(t,ca,stage=="before"))
+        out("WORKER_STAGE","ASGI" if stage=="before" else "POST_PROBE")
         out("PG_TLS_READONLY_"+stage.upper(),"3_OF_3_PASS")
         if stage=="before":out("PG_CONNECTION_NEGATIVES","9_OF_9_PASS")
     oracle_trial(binary,work/"asgi",database_url=resolved[0].dsn(),
@@ -386,6 +481,13 @@ def namespace(work,binary,template,parent_net,parent_mount):
         f1.command(["mount","--bind",path,path])
         f1.command(["mount","-o","remount,bind,ro,nosuid,nodev",path])
     pg_config_check()
+    # Real restricted process must be able to import the staged supervisor
+    # before PostgreSQL starts; no credentials are passed to this check.
+    pre=subprocess.run(unprivileged("frfinance",*worker_command(
+        VENV/"bin/python3",work,binary,template,"--worker-access")),
+        env=ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,timeout=15)
+    worker_report(pre,("R8_WORKER_ACCESS=PASS",))
     _,selected=runtime_values()
     pg=subprocess.Popen(unprivileged("postgres",*pg_args()),env=ENV,
                         stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -399,22 +501,16 @@ def namespace(work,binary,template,parent_net,parent_mount):
             if p.returncode==0:break
             time.sleep(.25)
         out("PG_CANDIDATE_OVERLAY_STARTED","PASS")
-        child=subprocess.run(unprivileged("frfinance",VENV/"bin/python3","-I","-B","-S",
-            Path(__file__).resolve(),"--worker",work,binary,template,parent_net),
+        child=subprocess.run(unprivileged("frfinance",*worker_command(
+            VENV/"bin/python3",work,binary,template,"--worker",parent_net)),
             input=json.dumps(selected,separators=(",",":")).encode(),env=ENV,
             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=150)
-        # Only fixed marker lines. Never expose DSN, raw stderr or app logs.
-        lines=child.stdout.decode(errors="replace").splitlines()
-        markers=("R8_PG_TLS_READONLY_BEFORE=3_OF_3_PASS","R8_PG_CONNECTION_NEGATIVES=9_OF_9_PASS",
+        markers=("R8_WORKER_ACCESS=PASS","R8_PG_TLS_READONLY_BEFORE=3_OF_3_PASS",
+                 "R8_PG_CONNECTION_NEGATIVES=9_OF_9_PASS",
                  "F2B_ASGI_HEALTH=PASS_DATABASE_CONFIGURED","F2_NEGATIVE_ROUTES=16_OF_16_PASS",
                  "F2_PRIVATE_HEADER_FILTER=PASS","R8_PG_TLS_READONLY_AFTER=3_OF_3_PASS",
                  "F2_DATABASE_ATTEMPTS=0")
-        for line in lines:
-            if re.fullmatch(r"R8_(?:BLOCKED|REASON)=[A-Za-z0-9_]+",line):
-                print(line,flush=True)
-        for marker in markers:
-            if marker in lines:print(marker,flush=True)
-        require(child.returncode==0 and all(m in lines for m in markers),"R8_PRIVATE_WORKER")
+        worker_report(child,markers)
     finally:
         if pg.poll() is None:
             pg.send_signal(signal.SIGINT)
@@ -467,17 +563,11 @@ def run(template):
     try:
         with tempfile.TemporaryDirectory(prefix="frfinance-f2b-r8-",dir="/tmp") as tmp:
             work=Path(tmp);work.chmod(0o711)
-            code=work/"code";code.mkdir(mode=0o755)
-            for name in ("frfinance_m18_15_f2b_oracle_trial.py","frfinance_m18_15_f2b_private_rollback.py",
-                         "frfinance_m18_15_f1_supervisor.py","frfinance_m18_15_f2b_oracle_preflight.py",
-                         "frfinance_m18_15_f2b_oracle_reconcile.py","frfinance_m18_15_f2b_readonly_supervisor.py",
-                         "frfinance_m18_15_f2b_mount_rollback.py","frfinance_m18_15_f2_fastapi_transport_ci.py",
-                         "frfinance_m18_15_private_https_ci.py"):
-                p=code/name;p.write_bytes(regular(Path(__file__).with_name(name)));p.chmod(0o444)
-            tpl=code/"Caddyfile";tpl.write_bytes(regular(template,128*1024));tpl.chmod(0o444)
             p=work/"pg-ca.crt";p.write_bytes(ca);p.chmod(0o444)
             state=work/"asgi";state.mkdir(mode=0o700);os.chown(state,997,987)
-            binary=f1.acquire(work,"arm64",False)
+            verified_binary=f1.acquire(work,"arm64",False)
+            binary,tpl=stage_worker(work,verified_binary,template)
+            code=work/"code"
             cmd=["unshare","--net","--mount","--pid","--fork","--kill-child=SIGKILL",
                  "--mount-proc","--propagation","private","/usr/bin/python3","-B",str(code/Path(__file__).name),
                  "--namespace",str(work),str(binary),str(tpl),
@@ -508,6 +598,9 @@ if __name__=="__main__":
             run(Path(sys.argv[2]))
         elif len(sys.argv)==7 and sys.argv[1]=="--namespace":
             namespace(*(Path(p) for p in sys.argv[2:5]),*sys.argv[5:])
+        elif len(sys.argv)==5 and sys.argv[1]=="--worker-access":
+            out("WORKER_STAGE","ENTRY")
+            worker_access(*(Path(p) for p in sys.argv[2:5]))
         elif len(sys.argv)==6 and sys.argv[1]=="--worker":
             worker(*(Path(p) for p in sys.argv[2:5]),sys.argv[5])
         else:raise Blocked("R8_MODE")

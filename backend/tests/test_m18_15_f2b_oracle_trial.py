@@ -1,4 +1,8 @@
 import importlib
+import contextlib
+import io
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -168,5 +172,65 @@ class R8Guards(unittest.TestCase):
         self.assertIn("--clear-groups",args)
         self.assertIn("--bounding-set=-all",args)
         self.assertIn("--no-new-privs",args)
+
+    def test_worker_command_isolated(self):
+        args=list(map(str,m.worker_command("/usr/bin/python3",Path("/tmp/x"),
+            Path("/tmp/x/code/caddy"),Path("/tmp/x/code/Caddyfile"),"--worker-access")))
+        self.assertEqual(args[:4],["/usr/bin/python3","-I","-B","-S"])
+        self.assertEqual(args[5],"--worker-access")
+        with self.assertRaises(m.Blocked):
+            m.worker_command("python",Path("/tmp/x"),Path("/tmp/y"),Path("/tmp/z"),"--unsafe")
+
+    def test_worker_report_rejects_silent_failure(self):
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            with self.assertRaisesRegex(m.Blocked,"R8_WORKER_ENTRY_NOT_REACHED"):
+                m.worker_report(subprocess.CompletedProcess([],2,b"secret arbitrary output\n"),())
+        self.assertNotIn("secret",log.getvalue())
+        self.assertIn("R8_WORKER_EXIT=2",log.getvalue())
+
+    def test_worker_report_failure_stage(self):
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            with self.assertRaisesRegex(m.Blocked,"R8_PRIVATE_WORKER"):
+                m.worker_report(subprocess.CompletedProcess([],1,
+                    b"R8_WORKER_STAGE=ENTRY\nR8_WORKER_STAGE=PG_BEFORE\npassword=hidden\n"),())
+        self.assertIn("R8_WORKER_STAGE=PG_BEFORE",log.getvalue())
+        self.assertNotIn("password",log.getvalue())
+
+    def test_worker_report_required_markers(self):
+        with self.assertRaisesRegex(m.Blocked,"R8_PRIVATE_WORKER_MARKERS"):
+            m.worker_report(subprocess.CompletedProcess([],0,b""),("R8_WORKER_ACCESS=PASS",))
+
+    @unittest.skipUnless(os.geteuid()==0 and sys.version_info[:2]==(3,12)
+                         and os.environ.get("GITHUB_ACTIONS")=="true",
+                         "disposable privileged CI runner only")
+    def test_real_restricted_staging_under_umask_077(self):
+        previous=os.umask(0o077)
+        try:
+            with tempfile.TemporaryDirectory(prefix="frfinance-r8d-ci-") as d:
+                work=Path(d)
+                source=work/"fixture";source.mkdir()
+                binary=source/"caddy";binary.write_bytes(Path("/usr/bin/true").read_bytes())
+                template=source/"template";template.write_text("synthetic\n")
+                (work/"pg-ca.crt").write_text("synthetic\n")
+                (work/"pg-ca.crt").chmod(0o444)
+                state=work/"asgi";state.mkdir(mode=0o700);os.chown(state,997,987)
+                executable,tpl=m.stage_worker(work,binary,template)
+                command=["/usr/bin/setpriv","--reuid=997","--regid=987",
+                    "--clear-groups","--bounding-set=-all","--inh-caps=-all",
+                    "--ambient-caps=-all","--no-new-privs",
+                    *map(str,m.worker_command("/usr/bin/python3",work,executable,tpl,"--worker-access"))]
+                child=subprocess.run(command,env=m.ENV,stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15)
+                self.assertEqual(child.returncode,0,child.stderr.decode(errors="replace"))
+                self.assertIn(b"R8_WORKER_ACCESS=PASS",child.stdout)
+                # Reproduce the original root-only traversal failure.
+                (work/"code").chmod(0o700)
+                bad=subprocess.run(command,env=m.ENV,stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15)
+                self.assertNotEqual(bad.returncode,0)
+                self.assertNotIn(b"R8_WORKER_ACCESS=PASS",bad.stdout)
+                print("R8D_REAL_RESTRICTED_STAGING=PASS_POSITIVE_AND_NEGATIVE",flush=True)
+        finally:
+            os.umask(previous)
 
 if __name__=="__main__":unittest.main()

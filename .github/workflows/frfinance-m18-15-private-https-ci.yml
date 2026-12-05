@@ -107,6 +107,12 @@ jobs:
 
       - name: F2-B-R8 operational supervisor guards (unit only)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_trial.py -v
+      - name: F2-B-R8D real restricted worker entry under umask 077
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_trial.py -v | tee /tmp/frfinance-f2b-r8d-worker.txt
+          grep -Fx 'R8D_REAL_RESTRICTED_STAGING=PASS_POSITIVE_AND_NEGATIVE' /tmp/frfinance-f2b-r8d-worker.txt
       - name: F2-B-R8 candidate copy-on-write rollback success failure and signal
         shell: bash
         run: |
