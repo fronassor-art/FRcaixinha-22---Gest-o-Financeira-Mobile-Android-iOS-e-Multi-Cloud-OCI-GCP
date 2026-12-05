@@ -113,6 +113,15 @@ jobs:
           set -euo pipefail
           sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_trial.py -v | tee /tmp/frfinance-f2b-r8d-worker.txt
           grep -Fx 'R8D_REAL_RESTRICTED_STAGING=PASS_POSITIVE_AND_NEGATIVE' /tmp/frfinance-f2b-r8d-worker.txt
+      - name: F3 staging review and offline inventory guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3_review.py -v
+          python -B backend/scripts/frfinance_m18_15_f3_review.py --review | tee /tmp/frfinance-f3-review.txt
+          grep -Fx 'F3_TEMPLATE_PINS=5_OF_5_PASS' /tmp/frfinance-f3-review.txt
+          grep -Fx 'F3_DEPLOYMENT=NOT_AUTHORIZED' /tmp/frfinance-f3-review.txt
+          grep -Fx 'F3_PRODUCTION=BLOCKED' /tmp/frfinance-f3-review.txt
       - name: F2-B-R8 candidate copy-on-write rollback success failure and signal
         shell: bash
         run: |
