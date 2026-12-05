@@ -36,15 +36,104 @@ class R8Guards(unittest.TestCase):
                 f.oracle_trial(Path("/x"),Path("/tmp"),database_url="x",
                     readonly_probe=lambda stage:None,template=Path("/x"),parent_net="x")
 
+    @staticmethod
+    def e4_hba():
+        return (
+            b"local all frc_ai_owner peer map=frfinance_restore\n"
+            b"local all all reject\n"
+            b"hostssl frcaixinha_aistudio_dev frc_ai_app,frc_ai_auth,frc_ai_verifier 127.0.0.1/32 scram-sha-256\n"
+            b"host all all 0.0.0.0/0 reject\n"
+            b"host all all ::/0 reject\n"
+        )
+
     def test_hba_scope(self):
-        raw=("local all postgres peer\n"+
-             "".join("hostssl frcaixinha_aistudio_dev "+r+" 127.0.0.1/32 scram-sha-256\n"
-                     for r in m.r3.DSNS)+"host all all all reject\n").encode()
-        self.assertEqual(m.hba_rules(raw),5)
-        for bad in (raw.replace(b"scram-sha-256",b"trust",1),
-                    raw.replace(b"127.0.0.1/32",b"0.0.0.0/0",1),
-                    raw.replace(b"hostssl",b"host",1)):
-            with self.assertRaises(m.Blocked):m.hba_rules(bad)
+        self.assertEqual(m.hba_rules(self.e4_hba()), 5)
+
+    def test_hba_whitespace_comments_crlf(self):
+        raw = b"# E4 policy\r\n" + self.e4_hba().replace(b" ", b"\t").replace(b"\n", b" # reviewed\r\n")
+        self.assertEqual(m.hba_rules(raw), 5)
+
+    def test_hba_role_order_semantic(self):
+        raw = self.e4_hba().replace(b"frc_ai_app,frc_ai_auth,frc_ai_verifier",
+                                   b"frc_ai_verifier,frc_ai_app,frc_ai_auth")
+        self.assertEqual(m.hba_rules(raw), 5)
+
+    def test_hba_owner_peer_exact(self):
+        for bad in (b"local all postgres peer",
+                    b"local all frc_ai_owner trust",
+                    b"local all frc_ai_owner peer",
+                    b"local all frc_ai_owner peer map=other",
+                    b"local all all peer map=frfinance_restore"):
+            with self.subTest(bad=bad):
+                raw = self.e4_hba().replace(b"local all frc_ai_owner peer map=frfinance_restore", bad)
+                with self.assertRaisesRegex(m.Blocked, "R8_HBA_OWNER_PEER_MAP"):
+                    m.hba_rules(raw)
+
+    def test_hba_local_deny_exact(self):
+        for bad in (b"local all postgres reject", b"local all all trust"):
+            with self.subTest(bad=bad):
+                raw = self.e4_hba().replace(b"local all all reject", bad)
+                with self.assertRaisesRegex(m.Blocked, "R8_HBA_LOCAL_DENY"):
+                    m.hba_rules(raw)
+
+    def test_hba_tls_scope_exact(self):
+        for old, new in ((b"hostssl", b"host"), (b"hostssl", b"hostnossl"),
+                         (b"127.0.0.1/32", b"0.0.0.0/0"),
+                         (b"127.0.0.1/32", b"127.0.0.0/8"),
+                         (b"frcaixinha_aistudio_dev", b"all"),
+                         (b"scram-sha-256", b"trust"),
+                         (b"scram-sha-256", b"md5"),
+                         (b"scram-sha-256", b"scram-sha-256 clientcert=verify-full")):
+            with self.subTest(old=old, new=new):
+                with self.assertRaisesRegex(m.Blocked, "R8_HBA_TLS_SCOPE"):
+                    m.hba_rules(self.e4_hba().replace(old, new, 1))
+
+    def test_hba_tls_roles_exact(self):
+        for bad in (b"all", b"+frc_ai_app", b"frc_ai_app,frc_ai_auth",
+                    b"frc_ai_app,frc_ai_auth,frc_ai_owner",
+                    b"frc_ai_app,frc_ai_auth,frc_ai_verifier,frc_ai_app",
+                    b"frc_ai_app,frc_ai_auth,frc_ai_verifier,",
+                    b"@roles"):
+            with self.subTest(bad=bad):
+                raw = self.e4_hba().replace(b"frc_ai_app,frc_ai_auth,frc_ai_verifier", bad)
+                with self.assertRaisesRegex(m.Blocked, "R8_HBA_TLS_ROLES"):
+                    m.hba_rules(raw)
+
+    def test_hba_rejects_exact(self):
+        for old, new, marker in (
+            (b"host all all 0.0.0.0/0 reject", b"host all all 127.0.0.1/32 reject", "IPV4"),
+            (b"host all all 0.0.0.0/0 reject", b"host all all all reject", "IPV4"),
+            (b"host all all ::/0 reject", b"host all all ::1/128 reject", "IPV6"),
+            (b"host all all ::/0 reject", b"host all all ::/0 trust", "IPV6"),
+        ):
+            with self.subTest(new=new):
+                with self.assertRaisesRegex(m.Blocked, "R8_HBA_"+marker+"_DENY"):
+                    m.hba_rules(self.e4_hba().replace(old, new))
+
+    def test_hba_first_match_and_extra_rules(self):
+        rows = self.e4_hba().splitlines(keepends=True)
+        for raw in (b"".join([rows[1], rows[0], *rows[2:]]),
+                    b"".join([*rows[:2], rows[3], rows[2], rows[4]]),
+                    b"".join([*rows[:3], rows[4], rows[3]]),
+                    b"".join(rows[:-1]), self.e4_hba()+b"host all all all trust\n",
+                    self.e4_hba()+b"include_dir extra\n"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(m.Blocked):
+                    m.hba_rules(raw)
+
+    def test_hba_unsupported_syntax(self):
+        for raw in (self.e4_hba().replace(b"all", b'"all"', 1),
+                    self.e4_hba().replace(b"all", b"'all'", 1),
+                    self.e4_hba().replace(b"all", b"a\\ll", 1),
+                    self.e4_hba().replace(b"\n", b"\\\n", 1),
+                    b"# comment\\\n"+self.e4_hba(),
+                    self.e4_hba().replace(b" ", b"\x0b", 1),
+                    self.e4_hba().replace(b"\n", b"\r", 1),
+                    self.e4_hba()+b"\x00",
+                    b"\xef\xbb\xbf"+self.e4_hba()):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(m.Blocked, "R8_HBA_UNSUPPORTED_SYNTAX"):
+                    m.hba_rules(raw)
 
     def test_namespace_package_no_backend_sibling(self):
         with tempfile.TemporaryDirectory() as d:

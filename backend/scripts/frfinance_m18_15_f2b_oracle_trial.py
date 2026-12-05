@@ -13,7 +13,6 @@ import pwd
 import re
 import resource
 import signal
-import shlex
 import socket
 import ssl
 import stat
@@ -190,23 +189,42 @@ def history_check(ident):
 
 
 def hba_rules(raw):
-    rows=[shlex.split(line,comments=True) for line in raw.decode("utf-8").splitlines()]
-    rows=[x for x in rows if x]
-    require(len(rows)==5,"R8_HBA_RULE_COUNT")
-    roles=set()
-    permitted=set(r3.DSNS)
-    for row in rows:
-        if row==["local","all","postgres","peer"] or row==["local","all","all","reject"]:
+    """Match the reviewed five-rule E4 policy, in first-match order.
+
+    Accept only the unquoted ASCII subset used by E4. In particular do not
+    use shlex: quoted "all" and unquoted all have different HBA meanings.
+    Do not edit HBA, accept arbitrary reject rules, or enable local sockets.
+    """
+    require(isinstance(raw, bytes) and 0 < len(raw) <= 128 * 1024,
+            "R8_HBA_INPUT")
+    require(all(b in (9, 10, 13) or 32 <= b <= 126 for b in raw)
+            and b"\\" not in raw, "R8_HBA_UNSUPPORTED_SYNTAX")
+    normalized = raw.replace(b"\r\n", b"\n")
+    require(b"\r" not in normalized, "R8_HBA_UNSUPPORTED_SYNTAX")
+    rows = []
+    for line in normalized.decode("ascii").split("\n"):
+        body = line.partition("#")[0].strip(" \t")
+        if not body:
             continue
-        require(len(row)==5 and row[0] in ("host","hostssl","hostnossl"),"R8_HBA_RULE")
-        if row[-1]=="reject":
-            continue
-        require(row[0]=="hostssl" and row[1]=="frcaixinha_aistudio_dev"
-                and row[3]=="127.0.0.1/32" and row[4]=="scram-sha-256","R8_HBA_SCOPE")
-        group=set(row[2].split(","))
-        require(group and group<=permitted and not group&roles,"R8_HBA_ROLE")
-        roles.update(group)
-    require(roles==permitted,"R8_HBA_ROLE_COVERAGE")
+        require('"' not in body and "'" not in body, "R8_HBA_UNSUPPORTED_SYNTAX")
+        rows.append(re.split(r"[ \t]+", body))
+    require(len(rows) == 5, "R8_HBA_RULE_COUNT")
+    require(rows[0] == ["local", "all", "frc_ai_owner", "peer",
+                        "map=frfinance_restore"], "R8_HBA_OWNER_PEER_MAP")
+    require(rows[1] == ["local", "all", "all", "reject"],
+            "R8_HBA_LOCAL_DENY")
+    tls = rows[2]
+    require(len(tls) == 5 and tls[0:2] == ["hostssl", "frcaixinha_aistudio_dev"]
+            and tls[3:5] == ["127.0.0.1/32", "scram-sha-256"],
+            "R8_HBA_TLS_SCOPE")
+    roles = tls[2].split(",")
+    expected = {"frc_ai_app", "frc_ai_auth", "frc_ai_verifier"}
+    require(set(r3.DSNS) == expected and len(roles) == len(expected)
+            and set(roles) == expected, "R8_HBA_TLS_ROLES")
+    require(rows[3] == ["host", "all", "all", "0.0.0.0/0", "reject"],
+            "R8_HBA_IPV4_DENY")
+    require(rows[4] == ["host", "all", "all", "::/0", "reject"],
+            "R8_HBA_IPV6_DENY")
     return len(rows)
 
 
