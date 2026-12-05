@@ -1,0 +1,7 @@
+# M41901 — corrigir regressões M41900 sem ampliar ACL
+
+Base 508ba05451195fecb725955b7c1b5f395305327c. M41900 CI 144/146; principal 7/7, APK construído, mas não autorizado para sync. M39010 run 46169098895: inventário M39046 ainda esperava 18 SELECTs e 32 execuções. Agora 20 SELECTs, 2 com bloqueio, 36 execuções sintéticas em dois papéis. Mantém preflight e falha por divergência; novas consultas entram no inventário, sem executar SELECT advisory lock. Nenhuma execução contra Termux.
+
+M40340 run 46169095213: M40410 esperava 422 para validade vencida e recebeu 409. A consulta FOR SHARE acrescentada em M41900 exige política de UPDATE de cycles (RLS original cycles_context_read somente SELECT). Retira bloqueio de linha de cycles, preserva autorização, filtro explícito, unicidade da escolha legada, RLS INSERT e revalidação na publicação. Mutex de lote antes da leitura; não concede ACL nem modifica SQL110/111. Bloqueios de membros/campanha preservados. Não prova serialização contra todos os escritores de ciclo: decisão futura com custódia transacional, sem ampliar gate sandbox. M40410 adiciona dois ciclos simultâneos e concorrência de chave em PG18 descartável, reuso incompatível, campanha com destinatários de outro ciclo e nenhuma entrega. Testes anteriores preservados.
+
+Sem migração, acesso ao banco original, reload, restart, pagamento ou comunicação real. Último Termux M41841. Aguardar CI exata M41901. CM-CRED-EX-01/02/05/06; issue #5 aberta.
