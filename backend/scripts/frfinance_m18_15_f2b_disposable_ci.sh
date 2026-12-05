@@ -225,3 +225,9 @@ SQL
 catalog_snapshot > "$D/f3b3a-d.jsonl"
 python -B "$F3B3A" --ci-compare "$D/f3b3a-c.jsonl" "$D/f3b3a-d.jsonl" acl_policy
 echo F3B3A_CI_CATALOG_FIXTURE=3_OF_3_PASS
+
+# F3B3B: compare the same synthetic snapshots through protected receipts.
+F3B3B="$PWD/backend/scripts/frfinance_m18_15_f3b3b_catalog_compare.py"
+python -B "$F3B3B" --ci-compare "$D/f3b3a-a.jsonl" "$D/f3b3a-c.jsonl" match
+python -B "$F3B3B" --ci-compare "$D/f3b3a-c.jsonl" "$D/f3b3a-d.jsonl" acl_policy
+echo F3B3B_CI_COMPARISON=2_OF_2_PASS
