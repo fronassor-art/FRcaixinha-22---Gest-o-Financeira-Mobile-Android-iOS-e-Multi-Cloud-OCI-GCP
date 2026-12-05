@@ -29,6 +29,29 @@ class SupervisorTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             m.enforce_parent_custody(Path("/test"),SimpleNamespace(st_mode=stat.S_IFLNK|0o777,st_uid=0),True)
 
+    def test_oracle_keyring_writable_rejected(self):
+        writable=SimpleNamespace(st_mode=stat.S_IFREG|0o666,st_uid=0)
+        with self.assertRaises(RuntimeError):
+            m.enforce_keyring_source(writable,False,"CUSTODY")
+        m.enforce_keyring_source(SimpleNamespace(st_mode=stat.S_IFREG|0o644,st_uid=0),False,"CUSTODY")
+
+    def test_ci_untrusted_source_limits(self):
+        m.enforce_keyring_source(SimpleNamespace(st_mode=stat.S_IFREG|0o666,st_uid=0),True,"CUSTODY")
+        for mode,uid in ((stat.S_IFREG|0o644,1001),(stat.S_IFLNK|0o777,0),(stat.S_IFIFO|0o644,0)):
+            with self.assertRaises(RuntimeError):
+                m.enforce_keyring_source(SimpleNamespace(st_mode=mode,st_uid=uid),True,"CUSTODY")
+
+    def test_primary_key_pin(self):
+        f=m.ARCHIVE_FINGERPRINT
+        m.verify_public_key_identity("pub:::::::::\nfpr:::::::::"+f+":\n")
+        with self.assertRaises(RuntimeError):
+            m.verify_public_key_identity("pub:::::::::\nfpr:::::::::"+"B"*40+":\nsub:::::::::\nfpr:::::::::"+f+":\n")
+
+    def test_key_listing_secret_or_missing_rejected(self):
+        for listing in ("", "pub:::::::::\n", "sec:::::::::\nfpr:::::::::"+m.ARCHIVE_FINGERPRINT+":\n"):
+            with self.assertRaises(RuntimeError):
+                m.verify_public_key_identity(listing)
+
     def test_signature_primary(self):
         f=m.ARCHIVE_FINGERPRINT
         m.verify_signature_status(f"[GNUPG:] VALIDSIG {f} 2026-12-05 123 0 4 0 1 8 01 {f}\n")

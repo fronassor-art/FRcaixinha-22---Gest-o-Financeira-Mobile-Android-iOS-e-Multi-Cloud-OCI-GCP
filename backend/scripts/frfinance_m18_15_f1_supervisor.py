@@ -139,6 +139,36 @@ def enforce_parent_custody(path, metadata, ci):
     req(ci and stat.S_ISDIR(metadata.st_mode), "ARCHIVE_KEYRING_PARENT_CUSTODY")
 
 
+def enforce_keyring_source(metadata, ci, reason):
+    # Only the ephemeral CI may consume a writable public-key source as
+    # untrusted bytes. Oracle must reject it before any package acquisition.
+    req(stat.S_ISREG(metadata.st_mode) and metadata.st_uid==0, reason)
+    if metadata.st_mode & 0o022:
+        print("ARCHIVE_KEYRING_SOURCE_MODE="+format(stat.S_IMODE(metadata.st_mode),"04o"),flush=True)
+        req(ci, reason)
+        print("ARCHIVE_KEYRING_SOURCE_TRUST=UNTRUSTED_CI_INPUT",flush=True)
+
+
+def verify_public_key_identity(raw):
+    primary=set()
+    pending=False
+    for line in raw.splitlines():
+        fields=line.split(":")
+        kind=fields[0]
+        req(kind not in ("sec","ssb"),"ARCHIVE_KEYRING_SECRET_RECORD")
+        if kind=="pub":
+            req(not pending,"ARCHIVE_KEYRING_MISSING_FINGERPRINT")
+            pending=True
+        elif kind=="sub":
+            req(not pending,"ARCHIVE_KEYRING_MISSING_FINGERPRINT")
+        elif kind=="fpr" and pending:
+            req(len(fields)>9 and re.fullmatch("[0-9A-F]{40,64}",fields[9]),
+                "ARCHIVE_KEYRING_FINGERPRINT_FORMAT")
+            primary.add(fields[9])
+            pending=False
+    req(not pending and ARCHIVE_FINGERPRINT in primary,"ARCHIVE_KEYRING_PIN_MISSING")
+
+
 def trusted_keyring(work, ci):
     st=KEYRING.lstat()
     print("ARCHIVE_KEYRING_TYPE="+("SYMLINK" if stat.S_ISLNK(st.st_mode) else
@@ -152,8 +182,7 @@ def trusted_keyring(work, ci):
     for p in sorted(set(KEYRING.parents)|set(target.parents)):
         enforce_parent_custody(p,p.lstat(),ci)
     m=target.lstat()
-    req(stat.S_ISREG(m.st_mode) and m.st_uid==0 and not m.st_mode&0o022,
-        "ARCHIVE_KEYRING_TARGET_CUSTODY")
+    enforce_keyring_source(m,ci,"ARCHIVE_KEYRING_TARGET_CUSTODY")
     for p in set((KEYRING,target)):
         req(command(["dpkg-query","-S",p]).strip()=="ubuntu-keyring: "+str(p),
             "ARCHIVE_KEYRING_PACKAGE_OWNERSHIP")
@@ -164,8 +193,8 @@ def trusted_keyring(work, ci):
     fd=os.open(target,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     with os.fdopen(fd,"rb") as src:
         m=os.fstat(src.fileno())
-        req(stat.S_ISREG(m.st_mode) and m.st_uid==0 and not m.st_mode&0o022
-            and 0<m.st_size<=1024*1024,"ARCHIVE_KEYRING_OPEN_CUSTODY")
+        enforce_keyring_source(m,ci,"ARCHIVE_KEYRING_OPEN_CUSTODY")
+        req(0<m.st_size<=1024*1024,"ARCHIVE_KEYRING_SOURCE_SIZE")
         data=src.read(1024*1024+1)
         req(len(data)==m.st_size,"ARCHIVE_KEYRING_SNAPSHOT_SIZE")
     dest=work/"ubuntu-archive-snapshot.gpg"
@@ -173,6 +202,15 @@ def trusted_keyring(work, ci):
     with os.fdopen(fd,"wb") as out:
         out.write(data)
         os.fchmod(out.fileno(),0o444)
+    m=dest.lstat()
+    req(stat.S_ISREG(m.st_mode) and m.st_uid==0 and stat.S_IMODE(m.st_mode)==0o444
+        and parent_custody_ok(work.lstat()),"ARCHIVE_KEYRING_SNAPSHOT_CUSTODY")
+    gpg_home=work/"gpg-home"
+    gpg_home.mkdir(mode=0o700)
+    listing=command(["gpg","--no-options","--batch","--homedir",gpg_home,
+                     "--with-colons","--fingerprint","--show-keys",dest],limit=30)
+    verify_public_key_identity(listing)
+    print("ARCHIVE_KEYRING_PIN_PRESENT=PASS",flush=True)
     print("ARCHIVE_KEYRING_SNAPSHOT_SHA256="+digest(dest),flush=True)
     print("ARCHIVE_KEYRING_CUSTODY="+("CI_SNAPSHOT_ONLY" if ci else "HOST_STRICT_PASS"),flush=True)
     return dest
@@ -241,7 +279,8 @@ Acquire::https::Verify-Host "true";
     req(len(releases) == 3, "SIGNED_RELEASE_COUNT")
     for p in releases:
         # Independent verification against the preinstalled Ubuntu archive keyring.
-        verify_signature_status(command(["gpgv","--status-fd","1","--keyring",keyring,p],limit=30))
+        verify_signature_status(command(["gpgv","--homedir",work/"gpg-home",
+                                        "--status-fd","1","--keyring",keyring,p],limit=30))
     print("UBUNTU_ARCHIVE_SIGNER_FINGERPRINT=PASS",flush=True)
     out = command(["apt-cache", "policy", "caddy"], env=env)
     candidates = re.findall(r"^\s*Candidate: ([^\s]+)$", out, re.M)
