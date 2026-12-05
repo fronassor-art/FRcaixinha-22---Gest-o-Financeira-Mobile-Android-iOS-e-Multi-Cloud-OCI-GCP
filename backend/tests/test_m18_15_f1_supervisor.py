@@ -3,6 +3,8 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import stat
+from types import SimpleNamespace
 import tempfile
 import unittest
 
@@ -14,6 +16,19 @@ RECORD=f"Package: caddy\nVersion: 2.6.2-1\nArchitecture: arm64\nSHA256: {SHA}\nS
 
 
 class SupervisorTests(unittest.TestCase):
+    def test_oracle_parent_custody(self):
+        good=SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0)
+        bad=SimpleNamespace(st_mode=stat.S_IFDIR|0o775,st_uid=0)
+        m.enforce_parent_custody(Path("/test"),good,False)
+        with self.assertRaises(RuntimeError):
+            m.enforce_parent_custody(Path("/test"),bad,False)
+
+    def test_ci_parent_snapshot_boundary(self):
+        bad=SimpleNamespace(st_mode=stat.S_IFDIR|0o775,st_uid=1001)
+        m.enforce_parent_custody(Path("/test"),bad,True)
+        with self.assertRaises(RuntimeError):
+            m.enforce_parent_custody(Path("/test"),SimpleNamespace(st_mode=stat.S_IFLNK|0o777,st_uid=0),True)
+
     def test_signature_primary(self):
         f=m.ARCHIVE_FINGERPRINT
         m.verify_signature_status(f"[GNUPG:] VALIDSIG {f} 2026-12-05 123 0 4 0 1 8 01 {f}\n")

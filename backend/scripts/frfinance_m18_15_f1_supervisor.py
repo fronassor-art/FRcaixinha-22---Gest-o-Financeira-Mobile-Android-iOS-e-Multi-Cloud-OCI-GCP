@@ -56,7 +56,16 @@ def command(args, env=None, cwd=None, limit=30):
             pass
         p.communicate(timeout=10)
         raise
-    req(p.returncode == 0, "COMMAND_FAILED_" + Path(str(args[0])).name.upper().replace("-", "_"))
+    if p.returncode != 0:
+        # No arbitrary subprocess output: report only a fixed label and
+        # allowlisted worker reasons (no paths, credentials or raw logs).
+        label=Path(str(args[0])).name.upper().replace("-", "_")
+        print("F1_SUBPROCESS="+label+" EXIT="+str(p.returncode),flush=True)
+        if label=="UNSHARE":
+            for line in out.decode("utf-8",errors="replace").splitlines():
+                if re.fullmatch(r"F1_(?:BLOCKED|REASON)=[A-Za-z0-9_]+",line):
+                    print(line,flush=True)
+        raise RuntimeError("COMMAND_FAILED_"+label)
     req(len(out) <= 8 * 1024 * 1024, "COMMAND_OUTPUT_LIMIT")
     return out.decode("utf-8", errors="strict")
 
@@ -115,7 +124,22 @@ def verify_elf(path, arch):
         "BINARY_ELF_ARCH")
 
 
-def trusted_keyring():
+def parent_custody_ok(m):
+    return stat.S_ISDIR(m.st_mode) and m.st_uid==0 and not m.st_mode&0o022
+
+
+def enforce_parent_custody(path, metadata, ci):
+    if parent_custody_ok(metadata):
+        return
+    print("ARCHIVE_KEYRING_PARENT_REVIEW="+str(path),flush=True)
+    print("ARCHIVE_KEYRING_PARENT_MODE="+format(stat.S_IMODE(metadata.st_mode),"04o"),flush=True)
+    # Hosted CI has an ephemeral, sudo-capable runner. Its directory custody
+    # is not an Oracle attestation. In CI only, use a protected snapshot
+    # and require the independently pinned signature for every InRelease.
+    req(ci and stat.S_ISDIR(metadata.st_mode), "ARCHIVE_KEYRING_PARENT_CUSTODY")
+
+
+def trusted_keyring(work, ci):
     st=KEYRING.lstat()
     print("ARCHIVE_KEYRING_TYPE="+("SYMLINK" if stat.S_ISLNK(st.st_mode) else
           "REGULAR" if stat.S_ISREG(st.st_mode) else "OTHER"),flush=True)
@@ -125,18 +149,33 @@ def trusted_keyring():
     target=KEYRING.resolve(strict=True)
     req(target.parent in (Path("/usr/share/keyrings"),Path("/etc/apt/trusted.gpg.d")),
         "ARCHIVE_KEYRING_TARGET_SCOPE")
-    for p in set(KEYRING.parents)|set(target.parents):
-        m=p.lstat()
-        req(stat.S_ISDIR(m.st_mode) and m.st_uid==0 and not m.st_mode&0o022,
-            "ARCHIVE_KEYRING_PARENT_CUSTODY")
+    for p in sorted(set(KEYRING.parents)|set(target.parents)):
+        enforce_parent_custody(p,p.lstat(),ci)
     m=target.lstat()
     req(stat.S_ISREG(m.st_mode) and m.st_uid==0 and not m.st_mode&0o022,
         "ARCHIVE_KEYRING_TARGET_CUSTODY")
     for p in set((KEYRING,target)):
         req(command(["dpkg-query","-S",p]).strip()=="ubuntu-keyring: "+str(p),
             "ARCHIVE_KEYRING_PACKAGE_OWNERSHIP")
-    print("ARCHIVE_KEYRING_CUSTODY=PASS",flush=True)
-    return target
+    # The CI source may be replaced by another process with access to
+    # ancestor directories; validate the opened descriptor and snapshot it.
+    # Do not trust snapshot contents by pathname alone: APT and gpgv must
+    # both verify the pinned Canonical fingerprint.
+    fd=os.open(target,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as src:
+        m=os.fstat(src.fileno())
+        req(stat.S_ISREG(m.st_mode) and m.st_uid==0 and not m.st_mode&0o022
+            and 0<m.st_size<=1024*1024,"ARCHIVE_KEYRING_OPEN_CUSTODY")
+        data=src.read(1024*1024+1)
+        req(len(data)==m.st_size,"ARCHIVE_KEYRING_SNAPSHOT_SIZE")
+    dest=work/"ubuntu-archive-snapshot.gpg"
+    fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644)
+    with os.fdopen(fd,"wb") as out:
+        out.write(data)
+        os.fchmod(out.fileno(),0o444)
+    print("ARCHIVE_KEYRING_SNAPSHOT_SHA256="+digest(dest),flush=True)
+    print("ARCHIVE_KEYRING_CUSTODY="+("CI_SNAPSHOT_ONLY" if ci else "HOST_STRICT_PASS"),flush=True)
+    return dest
 
 
 def verify_signature_status(raw):
@@ -146,13 +185,13 @@ def verify_signature_status(raw):
                                  for a in signatures), "ARCHIVE_SIGNER_FINGERPRINT")
 
 
-def acquire(work, arch):
-    req(arch in ("arm64", "amd64"), "PACKAGE_ARCH")
-    keyring=trusted_keyring()
+def acquire(work, arch, ci):
+    req((arch,ci) in (("amd64",True),("arm64",False)), "PACKAGE_ARCH_MODE")
+    keyring=trusted_keyring(work,ci)
     # No host APT config, hooks, cached lists, dpkg status, or third-party sources.
     apt = work / "apt"
     apt.mkdir(mode=0o755)
-    for name in ("lists", "cache", "archives", "download"):
+    for name in ("lists", "cache", "archives", "download", "trusted-empty"):
         (apt / name).mkdir(mode=0o755)
     account = pwd.getpwnam("_apt")
     os.chown(apt / "download", account.pw_uid, account.pw_gid)
@@ -170,6 +209,9 @@ Dir::Etc::sourcelist "{sources}";
 Dir::Etc::sourceparts "/dev/null";
 Dir::Etc::preferences "/dev/null";
 Dir::Etc::preferencesparts "/dev/null";
+Dir::Etc::trusted "/dev/null";
+Dir::Etc::trustedparts "{apt}/trusted-empty";
+APT::Sandbox::User "_apt";
 Dir::State "{apt}";
 Dir::Log "{apt}";
 Dir::State::status "{apt}/status";
@@ -367,7 +409,7 @@ def run(mode):
             nobody=pwd.getpwnam("nobody")
             os.chown(state,nobody.pw_uid,nobody.pw_gid)
             parent_net=os.readlink("/proc/self/ns/net")
-            binary=acquire(work,arch)
+            binary=acquire(work,arch,ci)
             output=command(["unshare","--net","--pid","--fork","--kill-child=SIGKILL",
                 "--mount-proc","--propagation","private","/usr/bin/python3","-I","-B",
                 code/"supervisor.py","--namespace",binary,code/"Caddyfile",code/"trial.py",
