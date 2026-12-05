@@ -76,3 +76,12 @@ jobs:
           grep -Fx 'F2_PRIVATE_HEADER_FILTER=PASS' "$D/f2.txt"
           grep -Fx 'F2_DATABASE_ATTEMPTS=0' "$D/f2.txt"
           grep -Fx 'F2_CI_ONLY=PASS' "$D/f2.txt"
+      - name: F2-B candidate supervisor guard tests
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_readonly_supervisor.py -v
+      - name: F2-B isolated PostgreSQL 18 TLS and actual ASGI transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n backend/scripts/frfinance_m18_15_f2b_disposable_ci.sh
+          bash backend/scripts/frfinance_m18_15_f2b_disposable_ci.sh | tee /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F2B_CI_CONTAINER_CLEANUP=PASS' /tmp/frfinance-f2b-ci-result.txt

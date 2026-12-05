@@ -80,11 +80,18 @@ def wait_until(predicate, reason, seconds=20):
         time.sleep(.1)
 
 
-def trial(binary, home):
+def trial(binary, home, *, database_url="", readonly_probe=None):
+    # The configured variant is CI-only; it does not expose a DB probe route.
+    require((not database_url and readonly_probe is None) or
+            (os.environ.get("GITHUB_ACTIONS") == "true" and
+             bool(database_url) and callable(readonly_probe)),
+            "F2_CONFIGURED_CI_ONLY")
     # Environment is built from scratch before importing the real app.
     os.environ.clear()
     os.environ.update(OFF, PATH="/usr/bin:/bin", LC_ALL="C", HOME=str(home),
                       TMPDIR=str(home), GITHUB_ACTIONS="true")
+    if database_url:
+        os.environ["DATABASE_URL"] = database_url
     os.chdir(home)
     sys.path.insert(0, str(ROOT/"backend"))
     import asyncpg
@@ -96,6 +103,8 @@ def trial(binary, home):
         db_attempts.append(True)
         raise RuntimeError("F2_DATABASE_FORBIDDEN")
     calls = []
+    if readonly_probe is not None:
+        readonly_probe("before")
     with patch.object(asyncpg, "connect", deny_db), \
          patch.object(asyncpg, "create_pool", deny_db), \
          patch.object(psycopg, "connect", deny_db), \
@@ -103,7 +112,7 @@ def trial(binary, home):
          patch.object(psycopg.AsyncConnection, "connect", deny_db):
         from app.main import app
         from app.config import settings
-        require(not settings.DATABASE_URL and not settings.SECRET_KEY
+        require(settings.DATABASE_URL == database_url and not settings.SECRET_KEY
                 and not settings.is_email_provider_configured
                 and not settings.BACKEND_CORS_ORIGINS, "F2_EMPTY_CONFIG")
         require(sum(getattr(r, "path", None) == "/api/health"
@@ -167,7 +176,7 @@ def trial(binary, home):
             require(json.loads(body)=={
                 "status":"ONLINE","app":"FR Finance","framework":"FastAPI (Python)",
                 "database_backend":"PostgreSQL com Row-Level Security (RLS)",
-                "database_configured":False,"environment":"sandbox-development"},
+                "database_configured":bool(database_url),"environment":"sandbox-development"},
                 "F2_HEALTH_CONTRACT")
             require(len(calls)==1 and calls[0][:2]==("GET","/api/health")
                     and not {b"authorization",b"cookie",b"origin"} & calls[0][2],
@@ -181,7 +190,8 @@ def trial(binary, home):
                 require(status in (400,403,404,405,421) and len(calls)==1,
                         "F2_DENIED_ROUTE_"+str(i))
             require(not db_attempts,"F2_DATABASE_ATTEMPT")
-            print("F2_REAL_ASGI_HEALTH=PASS_DATABASE_UNCONFIGURED",flush=True)
+            print("F2B_ASGI_HEALTH=PASS_DATABASE_CONFIGURED" if database_url else
+                  "F2_REAL_ASGI_HEALTH=PASS_DATABASE_UNCONFIGURED",flush=True)
             print("F2_NEGATIVE_ROUTES=16_OF_16_PASS",flush=True)
             print("F2_PRIVATE_HEADER_FILTER=PASS",flush=True)
         finally:
@@ -196,7 +206,9 @@ def trial(binary, home):
             thread.join(timeout=15)
             require(not thread.is_alive(),"F2_ASGI_SHUTDOWN")
         require(not db_attempts,"F2_DATABASE_ATTEMPT_AT_SHUTDOWN")
-    for port in (80,443,2019,5433,8000,8443):
+    if readonly_probe is not None:
+        readonly_probe("after")
+    for port in (80,443,2019,8000,8443) + (() if database_url else (5433,)):
         with socket.socket() as sock:
             sock.settimeout(.5)
             require(sock.connect_ex(("127.0.0.1",port))!=0,"F2_LISTENER_REMAINED")
