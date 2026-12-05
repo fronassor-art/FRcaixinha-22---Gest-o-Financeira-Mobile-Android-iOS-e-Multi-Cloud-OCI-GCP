@@ -14,6 +14,15 @@ RECORD=f"Package: caddy\nVersion: 2.6.2-1\nArchitecture: arm64\nSHA256: {SHA}\nS
 
 
 class SupervisorTests(unittest.TestCase):
+    def test_signature_primary(self):
+        f=m.ARCHIVE_FINGERPRINT
+        m.verify_signature_status(f"[GNUPG:] VALIDSIG {f} 2026-12-05 123 0 4 0 1 8 01 {f}\n")
+
+    def test_signature_missing_or_unexpected(self):
+        for raw in ("", "[GNUPG:] GOODSIG 123 anything", "[GNUPG:] VALIDSIG "+"a"*40+" 2026-12-05 123 0 4 0 1 8 01 "+"a"*40):
+            with self.assertRaises(RuntimeError):
+                m.verify_signature_status(raw)
+
     def test_metadata(self):
         self.assertEqual(m.package_record(RECORD,"2.6.2-1","arm64"),(SHA,123))
 

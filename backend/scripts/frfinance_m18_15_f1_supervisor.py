@@ -24,6 +24,7 @@ BASE_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 HOST_ID = "f5e2939b6af5"
 PORTS = {80, 443, 5433, 8000, 8443, 2019}
 KEYRING = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
+ARCHIVE_FINGERPRINT = "F6ECB3762474EDA9D21B7022871920D1991BC93C"
 ROOT = Path(__file__).resolve().parents[2]
 MARKERS = ("PRIVATE_HTTPS_SYNTHETIC_ROUTE_MATRIX=PASS",
            "PRIVATE_HTTPS_NEGATIVE_ROUTES=12_OF_12_PASS",
@@ -114,11 +115,40 @@ def verify_elf(path, arch):
         "BINARY_ELF_ARCH")
 
 
+def trusted_keyring():
+    st=KEYRING.lstat()
+    print("ARCHIVE_KEYRING_TYPE="+("SYMLINK" if stat.S_ISLNK(st.st_mode) else
+          "REGULAR" if stat.S_ISREG(st.st_mode) else "OTHER"),flush=True)
+    print("ARCHIVE_KEYRING_ROOT_OWNER="+("YES" if st.st_uid==0 else "NO"),flush=True)
+    req(st.st_uid==0 and (stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode)),
+        "ARCHIVE_KEYRING_ORIGINAL_METADATA")
+    target=KEYRING.resolve(strict=True)
+    req(target.parent in (Path("/usr/share/keyrings"),Path("/etc/apt/trusted.gpg.d")),
+        "ARCHIVE_KEYRING_TARGET_SCOPE")
+    for p in set(KEYRING.parents)|set(target.parents):
+        m=p.lstat()
+        req(stat.S_ISDIR(m.st_mode) and m.st_uid==0 and not m.st_mode&0o022,
+            "ARCHIVE_KEYRING_PARENT_CUSTODY")
+    m=target.lstat()
+    req(stat.S_ISREG(m.st_mode) and m.st_uid==0 and not m.st_mode&0o022,
+        "ARCHIVE_KEYRING_TARGET_CUSTODY")
+    for p in set((KEYRING,target)):
+        req(command(["dpkg-query","-S",p]).strip()=="ubuntu-keyring: "+str(p),
+            "ARCHIVE_KEYRING_PACKAGE_OWNERSHIP")
+    print("ARCHIVE_KEYRING_CUSTODY=PASS",flush=True)
+    return target
+
+
+def verify_signature_status(raw):
+    signatures=[line.split() for line in raw.splitlines()
+                if line.startswith("[GNUPG:] VALIDSIG ")]
+    req(bool(signatures) and all(len(a)>=12 and a[-1]==ARCHIVE_FINGERPRINT
+                                 for a in signatures), "ARCHIVE_SIGNER_FINGERPRINT")
+
+
 def acquire(work, arch):
     req(arch in ("arm64", "amd64"), "PACKAGE_ARCH")
-    st = KEYRING.lstat()
-    req(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
-        "UBUNTU_ARCHIVE_KEYRING")
+    keyring=trusted_keyring()
     # No host APT config, hooks, cached lists, dpkg status, or third-party sources.
     apt = work / "apt"
     apt.mkdir(mode=0o755)
@@ -130,7 +160,7 @@ def acquire(work, arch):
     mirror = "https://ports.ubuntu.com/ubuntu-ports" if arch == "arm64" else "https://archive.ubuntu.com/ubuntu"
     sources = apt / "sources.list"
     sources.write_text("".join(
-        f"deb [arch={arch} signed-by={KEYRING}] {mirror} {suite} universe\n"
+        f"deb [arch={arch} signed-by={keyring},{ARCHIVE_FINGERPRINT}] {mirror} {suite} universe\n"
         for suite in ("noble", "noble-updates", "noble-security")))
     conf = apt / "apt.conf"
     conf.write_text(f'''
@@ -140,6 +170,8 @@ Dir::Etc::sourcelist "{sources}";
 Dir::Etc::sourceparts "/dev/null";
 Dir::Etc::preferences "/dev/null";
 Dir::Etc::preferencesparts "/dev/null";
+Dir::State "{apt}";
+Dir::Log "{apt}";
 Dir::State::status "{apt}/status";
 Dir::State::lists "{apt}/lists";
 Dir::State::extended_states "{apt}/extended_states";
@@ -167,7 +199,8 @@ Acquire::https::Verify-Host "true";
     req(len(releases) == 3, "SIGNED_RELEASE_COUNT")
     for p in releases:
         # Independent verification against the preinstalled Ubuntu archive keyring.
-        command(["gpgv", "--keyring", KEYRING, p], limit=30)
+        verify_signature_status(command(["gpgv","--status-fd","1","--keyring",keyring,p],limit=30))
+    print("UBUNTU_ARCHIVE_SIGNER_FINGERPRINT=PASS",flush=True)
     out = command(["apt-cache", "policy", "caddy"], env=env)
     candidates = re.findall(r"^\s*Candidate: ([^\s]+)$", out, re.M)
     req(len(candidates) == 1 and re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]*", candidates[0]),
