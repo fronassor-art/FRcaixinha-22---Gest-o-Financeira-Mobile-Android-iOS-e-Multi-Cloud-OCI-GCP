@@ -20,8 +20,8 @@ TEMPLATES=(
 # Any template change, including comments, needs an explicit pin review.
 _REVIEWED_TEMPLATE_SHA256={
     TEMPLATES[0]: "6de120b26137c1d7facf24921378982fddf330ef00885a924c75d4ddd2c55e9b",
-    TEMPLATES[1]: "3d75e9b5921fdcd5a73d755388f93afe027788a756c887d64ca6d6a7a2fe5104",
-    TEMPLATES[2]: "440cdcb3d9979f299f4ae7ed18ec70c80149e23a6110cbaa24adbedb296ab9f5",
+    TEMPLATES[1]: "f08431f95f89b30d3c432d7417930e99878a09fffd32b7008a7243d62324ee9b",
+    TEMPLATES[2]: "e4f8e2519ebf564f07f438d64d909264b571c1b7d97dcf27713de1bd7332b7ae",
 }
 _CRITICAL_BLOCKERS=(
     "OCI_STAGING_RUNNING_VM_ABSENT",
@@ -53,11 +53,26 @@ REQUIRED={
     ),
     TEMPLATES[1]:(
         "{$FR_FINANCE_API_FQDN}",
-        "@public_api path /api/health /api/v1/*",
-        "handle @public_api",
+        # M18-15: no public ACME, redirects, API wildcard, or credential proxy.
+        "https://{$FR_FINANCE_API_FQDN}:8443",
+        "admin off",
+        "auto_https disable_redirects",
+        "bind 127.0.0.1",
+        "tls internal",
+        "remote_ip 127.0.0.1",
+        "method GET",
+        "path /api/health",
+        "expression {http.request.uri} == '/api/health'",
+        "handle @private_health",
         "reverse_proxy 127.0.0.1:8000",
+        "header_up -Authorization",
+        "header_up -Cookie",
+        "header_up -Origin",
+        "header_down -Set-Cookie",
+        "header_down -Access-Control-Allow-Origin",
+        "header_down -Access-Control-Allow-Credentials",
         "respond 404",
-        "Strict-Transport-Security",
+        'Cache-Control "no-store"',
     ),
     TEMPLATES[2]:(
         "ENVIRONMENT=staging",
@@ -72,6 +87,7 @@ REQUIRED={
         "FR_FINANCE_ACCESS_MAIL_ENABLE=OFF",
         "FR_FINANCE_ACCESS_MAIL_WORKER=OFF",
         "FR_FINANCE_PIX_REAL=0",
+        "FR_FINANCE_REAL_PAYMENTS=OFF",
         "FR_FINANCE_REAL_USER_ACTIVATION=0",
         "FRC_MP_OCI_STAGING_ENABLED=0",
         "FRC_MP_ACCEPT_LIVE_NOTIFICATIONS=0",
@@ -88,6 +104,7 @@ FORBIDDEN=(
     "FRC_MP_ACCEPT_LIVE_NOTIFICATIONS=1",
     "FRC_MP_OCI_STAGING_ENABLED=1",
     "FR_FINANCE_PIX_REAL=1",
+    "FR_FINANCE_REAL_PAYMENTS=ON",
     "FR_FINANCE_REAL_USER_ACTIVATION=1",
     "FR_FINANCE_REAL_MAIL=1",
     "terraform apply",
@@ -151,9 +168,11 @@ def inspect_plan_only(root: Path) -> BootstrapPlan:
             raise BootstrapPlanBlocked("BOOTSTRAP_FORBIDDEN_OPERATION_OR_VALUE")
         # No URL, credentials, tokens or real hostnames are stored in templates.
         if name==TEMPLATES[1]:
+            if any(token in body for token in ("/api/v1/", "/api/*", "/api/health/*", "tls on_demand", "acme", "trusted_proxies")):
+                raise BootstrapPlanBlocked("BOOTSTRAP_PROXY_SCOPE_INVALID")
             if body.count("{$FR_FINANCE_API_FQDN}")!=1:
                 raise BootstrapPlanBlocked("BOOTSTRAP_HOST_PLACEHOLDER_INVALID")
-            if body.count("reverse_proxy")!=1 or body.count("handle @public_api")!=1:
+            if body.count("reverse_proxy")!=1 or body.count("handle @private_health")!=1:
                 raise BootstrapPlanBlocked("BOOTSTRAP_PROXY_SCOPE_INVALID")
         if name==TEMPLATES[2]:
             lines=[ln.strip() for ln in body.splitlines()

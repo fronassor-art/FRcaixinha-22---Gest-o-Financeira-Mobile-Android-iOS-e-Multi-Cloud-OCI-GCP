@@ -91,6 +91,7 @@ def test_symlink_not_accepted(tmp_path):
     (TEMPLATES[2],"FR_FINANCE_ACCESS_MAIL_WORKER=OFF","FR_FINANCE_ACCESS_MAIL_WORKER=ON"),
     (TEMPLATES[2],"FRC_MP_ACCEPT_LIVE_NOTIFICATIONS=0","FRC_MP_ACCEPT_LIVE_NOTIFICATIONS=1"),
     (TEMPLATES[2],"FR_FINANCE_PIX_REAL=0","FR_FINANCE_PIX_REAL=1"),
+    (TEMPLATES[2],"FR_FINANCE_REAL_PAYMENTS=OFF","FR_FINANCE_REAL_PAYMENTS=ON"),
     (TEMPLATES[2],"FRC_MP_OCI_STAGING_ENABLED=0","FRC_MP_OCI_STAGING_ENABLED=1"),
     (TEMPLATES[2],"FR_FINANCE_REAL_USER_ACTIVATION=0","FR_FINANCE_REAL_USER_ACTIVATION=1"),
     (TEMPLATES[2],"FR_FINANCE_REAL_MAIL=0","FR_FINANCE_REAL_MAIL=1"),
@@ -108,8 +109,8 @@ def test_unsafe_bind_or_activation_remains_blocked(tmp_path,filename,old,new):
     (TEMPLATES[0],"EnvironmentFile=/run/fr-finance/runtime.env"),
     (TEMPLATES[0],"ProtectSystem=strict"),
     (TEMPLATES[0],"ProtectHome=true"),
-    (TEMPLATES[1],"Strict-Transport-Security"),
-    (TEMPLATES[1],"handle @public_api"),
+    (TEMPLATES[1],'Cache-Control "no-store"'),
+    (TEMPLATES[1],"handle @private_health"),
     (TEMPLATES[1],"respond 404"),
     (TEMPLATES[2],"ENVIRONMENT=staging"),
     (TEMPLATES[2],"PIX_REAL=OFF"),
@@ -222,19 +223,25 @@ def test_m42000_commented_required_directive_is_not_accepted(tmp_path):
         inspect_plan_only(copied)
 
 
-def test_m42000_proxy_only_business_api_and_exact_health():
+def test_m42000_proxy_only_private_exact_health():
     text=(ROOT/ROOT_RELATIVE/TEMPLATES[1]).read_text()
-    assert "@public_api path /api/health /api/v1/*" in text
+    assert "path /api/health" in text
+    assert "/api/v1/" not in text
     assert "handle /api/*" not in text
     assert "/api/health/*" not in text
-    assert "handle @public_api" in text
+    assert "handle @private_health" in text
     assert "respond 404" in text
+    assert "bind 127.0.0.1" in text
+    assert "remote_ip 127.0.0.1" in text
+    assert "method GET" in text
+    assert "expression {http.request.uri} == '/api/health'" in text
+    assert "tls internal" in text and "auto_https disable_redirects" in text
 
 
 def test_m42000_proxy_broadening_rejected(tmp_path):
     copied=fixture_repo(tmp_path)
-    rewrite(copied,TEMPLATES[1],"@public_api path /api/health /api/v1/*",
-            "@public_api path /api/*")
+    rewrite(copied,TEMPLATES[1],"path /api/health",
+            "path /api/*")
     with pytest.raises(BootstrapPlanBlocked):
         inspect_plan_only(copied)
 
@@ -485,3 +492,43 @@ def test_m42020_unknown_or_missing_field_no_secret_echo():
     del d["after"]["start_ticks"]
     with pytest.raises(ProcessEvidenceBlocked, match="FIELDS"):
         review_process_observations(**d)
+
+
+# M18-15 — static regressions, not an executed Caddy/TLS or public route test.
+@pytest.mark.parametrize("old,new", [
+    ("bind 127.0.0.1", "bind 0.0.0.0"),
+    ("remote_ip 127.0.0.1", "remote_ip 0.0.0.0/0"),
+    ("method GET", "method GET POST OPTIONS"),
+    ("path /api/health", "path /api/health /api/v1/*"),
+    ("path /api/health", "path /api/health/*"),
+    ("expression {http.request.uri} == '/api/health'", "expression true"),
+    ("tls internal", "tls on_demand"),
+    ("auto_https disable_redirects", "auto_https off"),
+    ("admin off", "admin :2019"),
+    ("header_up -Authorization", "header_up Authorization {http.request.header.Authorization}"),
+    ("header_up -Cookie", "header_up Cookie {http.request.header.Cookie}"),
+    ("header_up -Origin", "header_up Origin *"),
+    ("header_down -Set-Cookie", "header_down Set-Cookie example"),
+    ("header_down -Access-Control-Allow-Origin", "header_down Access-Control-Allow-Origin *"),
+    ("header_down -Access-Control-Allow-Credentials", "header_down Access-Control-Allow-Credentials true"),
+    ("respond 404", "reverse_proxy 127.0.0.1:8000"),
+    (":8443 {", ":443 {"),
+])
+def test_m18_15_rejects_proxy_scope_and_transport_drift(tmp_path, old, new):
+    copied = fixture_repo(tmp_path)
+    rewrite(copied, TEMPLATES[1], old, new)
+    with pytest.raises(BootstrapPlanBlocked):
+        inspect_plan_only(copied)
+
+
+def test_m18_15_template_no_public_or_auth_approval():
+    result = inspect_plan_only(ROOT)
+    sample = (ROOT/ROOT_RELATIVE/TEMPLATES[2]).read_text()
+    assert "FR_FINANCE_REAL_PAYMENTS=OFF" in sample
+    assert "APP_URL=" not in sample
+    assert "FR_FINANCE_STAGING_AUTH_GATE=" not in sample
+    assert "FR_FINANCE_AUTH_PRODUCTION_GATE=" not in sample
+    assert not result.deployment_authorized
+    assert not result.production_auth_authorized
+    assert not result.user_activation_authorized
+    assert not result.real_pix_authorized
