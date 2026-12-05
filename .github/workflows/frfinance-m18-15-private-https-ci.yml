@@ -100,3 +100,5 @@ jobs:
           set -euo pipefail
           sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f2b_mount_rollback.py --ci | tee /tmp/frfinance-f2b-mount-ci.txt
           grep -Fx 'F2B_MOUNT_ROLLBACK_CI=3_OF_3_PASS' /tmp/frfinance-f2b-mount-ci.txt
+      - name: F2-B-R3 offline Oracle preflight guards (unit only)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_preflight.py -v
