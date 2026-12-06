@@ -1,0 +1,356 @@
+name: FR Finance M18-15 HTTPS privado - ensaio executavel
+on:
+  push:
+    branches:
+      - atualizacao-ai-studio-9b46a63187
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  private-https:
+    name: Caddy privado - TLS e 12 negativos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Confirmar SHA exato
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          echo "HTTPS_TESTED_SHA=$EXPECTED_SHA"
+      - name: Executar Caddy extraido sem instalar servico
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$(mktemp -d)"
+          trap 'rm -rf -- "$D"' EXIT
+          sudo apt-get update -qq
+          (cd "$D" && apt-get download caddy)
+          mkdir -m 0700 "$RUNNER_TEMP/frfinance-f1-input"
+          install -m 0600 "$D"/caddy_*.deb "$RUNNER_TEMP/frfinance-f1-input/caddy.deb"
+          dpkg-deb -x "$D"/caddy_*.deb "$D/pkg"
+          python -B backend/scripts/frfinance_m18_15_private_https_ci.py "$D/pkg/usr/bin/caddy" | tee "$D/result.txt"
+          grep -Fx 'PRIVATE_HTTPS_SYNTHETIC_ROUTE_MATRIX=PASS' "$D/result.txt"
+          grep -Fx 'PRIVATE_HTTPS_NEGATIVE_ROUTES=12_OF_12_PASS' "$D/result.txt"
+          grep -Fx 'ORACLE_RUNTIME_ATTESTED=NO PUBLIC_HTTPS_AUTHORIZED=NO PRODUCTION=BLOCKED' "$D/result.txt"
+          {
+            echo '### Private HTTPS CI only'
+            echo 'Commit:'
+            git rev-parse HEAD
+            echo 'Results:'
+            cat "$D/result.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: F1 supervisor unit tests
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f1_supervisor.py -v
+      - name: F1 signed Ubuntu package and isolated namespace rehearsal
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rm -f -- "$RUNNER_TEMP/frfinance-f1-input/caddy.deb"; rmdir -- "$RUNNER_TEMP/frfinance-f1-input"' EXIT
+          sudo env GITHUB_ACTIONS=true FR_FINANCE_F1_CI_PACKAGE="$RUNNER_TEMP/frfinance-f1-input/caddy.deb" /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f1_supervisor.py --ci | tee /tmp/frfinance-f1-ci-result.txt
+          grep -Fx 'F1_CI_SIGNED_INDEX=NOBLE_PASS' /tmp/frfinance-f1-ci-result.txt
+          grep -Fx 'F1_CI_SIGNED_INDEX=NOBLE-UPDATES_PASS' /tmp/frfinance-f1-ci-result.txt
+          grep -Fx 'F1_CI_SIGNED_INDEX=NOBLE-SECURITY_PASS' /tmp/frfinance-f1-ci-result.txt
+          grep -Fx 'F1_CI_PACKAGE_SOURCE=SAME_RUNNER_SIGNED_INDEX_CHAIN' /tmp/frfinance-f1-ci-result.txt
+          grep -Fx 'F1_SYNTHETIC_ONLY=PASS' /tmp/frfinance-f1-ci-result.txt
+          grep -Fx 'PRIVATE_TLS_NEGATIVES=2_OF_2_PASS' /tmp/frfinance-f1-ci-result.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: F2 dependencies - isolated CI only
+        run: python -m pip install -r backend/requirements.txt
+      - name: F2 actual ASGI over private HTTPS - no database
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$(mktemp -d)"
+          trap 'rm -rf -- "$D"' EXIT
+          (cd "$D" && apt-get download caddy)
+          dpkg-deb -x "$D"/caddy_*.deb "$D/pkg"
+          sudo unshare --net --pid --fork --kill-child=SIGKILL --mount-proc --propagation private /bin/bash -c '
+            set -euo pipefail
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C GITHUB_ACTIONS=true "$3" -B "$4" "$5" "$6"
+          ' _ "$(id -u)" "$(id -g)" "$(command -v python)" "$PWD/backend/scripts/frfinance_m18_15_f2_fastapi_transport_ci.py" "$D/pkg/usr/bin/caddy" "$(readlink /proc/self/ns/net)" | tee "$D/f2.txt"
+          grep -Fx 'F2_REAL_ASGI_HEALTH=PASS_DATABASE_UNCONFIGURED' "$D/f2.txt"
+          grep -Fx 'F2_NEGATIVE_ROUTES=16_OF_16_PASS' "$D/f2.txt"
+          grep -Fx 'F2_PRIVATE_HEADER_FILTER=PASS' "$D/f2.txt"
+          grep -Fx 'F2_DATABASE_ATTEMPTS=0' "$D/f2.txt"
+          grep -Fx 'F2_CI_ONLY=PASS' "$D/f2.txt"
+      - name: F2-B candidate supervisor guard tests
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_readonly_supervisor.py -v
+      - name: F2-B isolated PostgreSQL 18 TLS and actual ASGI transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n backend/scripts/frfinance_m18_15_f2b_disposable_ci.sh
+          bash backend/scripts/frfinance_m18_15_f2b_disposable_ci.sh | tee /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F2B_CI_CONTAINER_CLEANUP=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F2B_INTEGRATED_OFFLINE_PG18_FIXTURE=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F2B_INTEGRATED_DISTINCT_CLUSTER_ID=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F2B_INTEGRATED_PG_ORIGINAL_READONLY_BEFORE=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F2B_INTEGRATED_PG_ORIGINAL_READONLY_AFTER=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F2B_INTEGRATED_ORIGINAL_MANIFEST_LIVE=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F2B_INTEGRATED_ORIGINAL_MANIFEST_AFTER_STOP=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F2B_INTEGRATED_ASGI_ORIGINAL_MOUNT=PASS_BEFORE_AFTER' /tmp/frfinance-f2b-ci-result.txt
+      - name: F2-B private mount rollback guard unit tests
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_mount_rollback.py -v
+      - name: F2-B private mount rollback success failure and signal
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f2b_mount_rollback.py --ci | tee /tmp/frfinance-f2b-mount-ci.txt
+          grep -Fx 'F2B_MOUNT_ROLLBACK_CI=3_OF_3_PASS' /tmp/frfinance-f2b-mount-ci.txt
+      - name: F2-B-R3 offline Oracle preflight guards (unit only)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_preflight.py -v
+      - name: F2-B-R4 pinned E6 chain and runtime custody guards (unit only)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_reconcile.py -v
+
+      - name: F2-B-R8 operational supervisor guards (unit only)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_trial.py -v
+      - name: F2-B-R8D real restricted worker entry under umask 077
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B -m unittest discover -s backend/tests -p test_m18_15_f2b_oracle_trial.py -v | tee /tmp/frfinance-f2b-r8d-worker.txt
+          grep -Fx 'R8D_REAL_RESTRICTED_STAGING=PASS_POSITIVE_AND_NEGATIVE' /tmp/frfinance-f2b-r8d-worker.txt
+      - name: F3 staging review and offline inventory guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3_review.py -v
+          python -B backend/scripts/frfinance_m18_15_f3_review.py --review | tee /tmp/frfinance-f3-review.txt
+          grep -Fx 'F3_TEMPLATE_PINS=5_OF_5_PASS' /tmp/frfinance-f3-review.txt
+          grep -Fx 'F3_DEPLOYMENT=NOT_AUTHORIZED' /tmp/frfinance-f3-review.txt
+          grep -Fx 'F3_PRODUCTION=BLOCKED' /tmp/frfinance-f3-review.txt
+      - name: F3B1 historical encrypted backup custody and authority guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b_backup_review.py -v
+          python -B backend/scripts/frfinance_m18_15_f3b_backup_review.py --review | tee /tmp/frfinance-f3b1-review.txt
+          grep -Fx 'F3B1_PIN_SCHEMA=PASS' /tmp/frfinance-f3b1-review.txt
+          grep -Fx 'F3B1_CUTOVER_AUTHORIZED=NO' /tmp/frfinance-f3b1-review.txt
+          grep -Fx 'F3B1_PRODUCTION=BLOCKED' /tmp/frfinance-f3b1-review.txt
+      - name: F2-B-R8 candidate copy-on-write rollback success failure and signal
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f2b_private_rollback.py --ci | tee /tmp/frfinance-f2b-r8-ci.txt
+          grep -Fx 'R8_COW_ROLLBACK_CI=3_OF_3_PASS' /tmp/frfinance-f2b-r8-ci.txt
+
+      - name: F3B2 semantic fingerprint guards and real fixture evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b2_semantic_review.py -v
+          python -B backend/scripts/frfinance_m18_15_f3b2_semantic_review.py --review | tee /tmp/frfinance-f3b2-review.txt
+          grep -Fx 'F3B2_OPERATIONAL_SQL=NOT_AUTHORIZED' /tmp/frfinance-f3b2-review.txt
+          grep -Fx 'F3B2_CUTOVER=NOT_AUTHORIZED' /tmp/frfinance-f3b2-review.txt
+          grep -Fx 'F3B2_PRODUCTION=BLOCKED' /tmp/frfinance-f3b2-review.txt
+          grep -Fx 'F3B2_CI_SEMANTIC_FIXTURE=3_OF_3_PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3B3A catalog-only capture and local receipt guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b3a_catalog_capture.py -v
+          python -B backend/scripts/frfinance_m18_15_f3b3a_catalog_capture.py --review | tee /tmp/frfinance-f3b3a-review.txt
+          grep -Fx 'F3B3A_CATALOG_SECTIONS=16' /tmp/frfinance-f3b3a-review.txt
+          grep -Fx 'F3B3A_OPERATIONAL_AUTHORIZATION=SPECIFIC_REQUIRED' /tmp/frfinance-f3b3a-review.txt
+          grep -Fx 'F3B3A_PRODUCTION=BLOCKED' /tmp/frfinance-f3b3a-review.txt
+          grep -Fx 'F3B3A_CI_CATALOG_FIXTURE=3_OF_3_PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3B3B private catalog comparison and Oracle scope guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b3b_catalog_compare.py -v
+          python -B backend/scripts/frfinance_m18_15_f3b3b_catalog_compare.py --review | tee /tmp/frfinance-f3b3b-review.txt
+          grep -Fx 'F3B3B_CATALOG_SECTIONS=16' /tmp/frfinance-f3b3b-review.txt
+          grep -Fx 'F3B3B_ORACLE_APPROVAL=SPECIFIC_REQUIRED' /tmp/frfinance-f3b3b-review.txt
+          grep -Fx 'F3B3B_PRODUCTION=BLOCKED' /tmp/frfinance-f3b3b-review.txt
+          grep -Fx 'F3B3B_CI_COMPARISON=2_OF_2_PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3B3B-R2 real PostgreSQL 18 socket permission representation
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Fx 'F3B3B_R2_REAL_PG18_MODE=3_OF_3_PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3B3C object-level catalog divergence diagnosis (CI only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b3c_catalog_diagnosis.py -v
+          python -B backend/scripts/frfinance_m18_15_f3b3c_catalog_diagnosis.py --review | tee /tmp/frfinance-f3b3c-review.txt
+          grep -Fx 'F3B3C_OPERATIONAL_CAPTURE=NOT_IMPLEMENTED_NOT_AUTHORIZED' /tmp/frfinance-f3b3c-review.txt
+          grep -Fx 'F3B3C_CI_OBJECT_DIAGNOSIS=3_OF_3_PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3B3C operational delivery, custody and bounded report guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b3c_operational.py -v
+          python -B backend/scripts/frfinance_m18_15_f3b3c_delivery.py --ci-bundle "$(git rev-parse HEAD)" | tee /tmp/frfinance-f3b3c-bundle.txt
+          grep -Fx 'F3B3C_DELIVERY_CI_BUNDLE=16_OF_16_PASS' /tmp/frfinance-f3b3c-bundle.txt
+          python -B backend/scripts/frfinance_m18_15_f3b3c_operational.py --review
+          grep -Fx 'F3B3C_OPERATIONAL_WIRE_REAL_PG18=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3B4 encrypted current backup and restore guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_backup.py -v
+          grep -Fx 'F3B4_CI_SHARED_SNAPSHOT=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F3B4_CI_ENCRYPTION=PASS_TAMPER_REJECTED' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F3B4_CI_RESTORE_ROLLBACK=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F3B4_CI_ONLY=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3B4-R1 recipient-bound encrypted transfer and backup reuse
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r1.py -v
+          grep -Fx 'F3B4_R1_CI_BOUND_TRANSFER_REUSE=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R2 one-shot receiver and restore prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r2.py -v
+          grep -Fx 'F3B4_R2_CI_ONE_SHOT_GLOBALS_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R3 protected overlay restore operation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r3.py -v
+          grep -Fx 'F3B4_R3_CI_PROTECTION_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R5 private wire and E6 parent preservation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r5.py -v
+          grep -Fx 'F3B4_R5_CI_FRAMED_RECEIVE_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R6 authenticated delivery and relay protocol guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r6.py -v
+          grep -Fx 'F3B4_R6_CI_TRANSPORT_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R9 bound catalog definition review
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r9.py -v
+          grep -Fx 'F3B4_R9_CI_DEFINITION_REVIEW=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R10 catalog-only operational delivery and encrypted review evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r10.py -v
+          python -B -c 'import sys;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b3c_delivery as d;import pathlib,subprocess;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=d.source_blobs(pathlib.Path.cwd(),h,"/usr/bin/git",definitions=True);assert d.decode_bundle(d.bundle(h,f,definitions=True),h,definitions=True)==f;print("F3B4_R10_CI_BUNDLE=17_OF_17_PASS")'
+          grep -Fx 'F3B4_R10_CI_PRIVATE_DEFINITION_DELIVERY=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R12 exact security delta candidate and PG18 rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r12.py -v
+          grep -Fx 'F3B4_R12_CI_SECURITY_CANDIDATE_ROLLBACK=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R13 restricted structural catalog review and PG18 predicate/index semantics
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r13.py -v
+          grep -Fx 'F3B4_R13_CI_STRUCTURAL_PREDICATES_INDEX_ROLLBACK=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R14 reservation reason canonical rule and PG18 boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r14.py -v
+          grep -Fx 'F3B4_R14_CI_REASON_DEPARSE_BOUNDARIES_ROLLBACK=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R15 data-only recovery under FORCE RLS and archive inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r15.py -v
+          grep -Fx 'F3B4_R15_CI_DATA_ONLY_RLS_RECOVERY=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R16 protected E6 fingerprint metadata planning
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r16.py -v
+          python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b3c_delivery as d;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=d.source_blobs(pathlib.Path.cwd(),h,"/usr/bin/git",definitions="recovery");assert d.decode_bundle(d.bundle(h,f,definitions="recovery"),h,definitions="recovery")==f;print("R16_CI_BUNDLE=21_OF_21_PASS")'
+          grep -Fx 'F3B4_R16_CI_READONLY_METADATA_FINGERPRINTS=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R17 bound recovery evidence and two-snapshot source freshness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r17.py -v
+          grep -Fx 'F3B4_R17_CI_FRESHNESS_MOVEMENT_STALE=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R18 runtime connection identity and effective PostgreSQL privileges
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r18.py -v
+          grep -Fx 'F3B4_R18_CI_LIVE_ROLE_BOUNDARY_ROLLBACK=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3C exact source delta and private deployment transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3_deployment_trial.py -v
+          python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b3c_delivery as d;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=d.source_blobs(pathlib.Path.cwd(),h,"/usr/bin/git",definitions="deploy");assert d.decode_bundle(d.bundle(h,f,definitions="deploy"),h,definitions="deploy")==f;print("F3C_DEPLOY_CI_BUNDLE=22_OF_22_PASS")'
+          sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f3_deployment_trial.py --ci-source-layer | tee /tmp/frfinance-f3c-source-layer.txt
+          grep -Fx 'F3C_CI_SOURCE_OVERLAY_ROLLBACK=PASS' /tmp/frfinance-f3c-source-layer.txt
+
+      - name: F3D source-only transaction and durable rollback journal
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_source_install.py -v
+
+      - name: R19 protected temporary typed reconstruction of existing archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r19.py -v
+          python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b4_r6 as r;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f={n:subprocess.check_output(["git","show",h+":backend/scripts/"+n]) for n in r.RECONSTRUCTION_FILES};assert len(f)==30 and all(pathlib.Path("backend/scripts",n).read_bytes()==v for n,v in f.items());raw=r.bundle(h,f,reconstruct=True);assert r.decode_bundle(raw,h,r.sha(raw),reconstruct=True)==f;r.old_module(f);print("R19_CI_BUNDLE=30_OF_30_PASS")'
+          grep -Fx 'F3B4_R19_CI_TYPED_DATA_RECONSTRUCTION=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: R20 isolated logical restore of protected E6 catalog
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r20.py -v
+          python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b4_r6 as r;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f={n:subprocess.check_output(["git","show",h+":backend/scripts/"+n]) for n in r.PROTECTED_FILES};assert len(f)==31 and all(pathlib.Path("backend/scripts",n).read_bytes()==v for n,v in f.items());raw=r.bundle(h,f,reconstruct="protected");assert r.decode_bundle(raw,h,r.sha(raw),reconstruct="protected")==f;r.old_module(f);print("R20_CI_BUNDLE=31_OF_31_PASS")'
+          grep -Fx 'F3B4_R20_CI_PROTECTED_LOGICAL_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt

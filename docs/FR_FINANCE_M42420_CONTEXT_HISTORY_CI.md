@@ -1,0 +1,11 @@
+# M42420 — context and revocation history integrity in disposable PG18
+
+Baseline 40dc3d5127295945fbf3d4a1b0210dbc5d4e2363. CM/CTM V2.3 §§3.1-A.1, 6.1-A.2, 13.1–2; issue #5; CP26-0019/0061/0067/0074/0263 (candidate trace, not acceptance); AT-47 applicability remains open. Matrix 330/2310 unchanged.
+
+Adds per-object append-only epoch events, monotonic head guards, transactional revocation receipts, immutable event rows and truncation guards. Context checks require contiguous event count/head consistency and fail closed on missing history. Session use also checks revocation receipt. Same disposable owner/test harness; existing non-superuser CI login and effective-role ACL probes, no new roles. Revocations recorded atomically including credential recovery and logout. No credential material or financial data in new history tables. Normal SQL guards do not protect against trusted owner disabling DDL or restoring entire database; independent custody and rollback-resistant external evidence still required. No schema changes to operational DB; no runtime integration. This conservative candidate requires migration/backfill review before any real deployment.
+
+Tests: rollback/no-op, sequence mutation, event mutation, inconsistent/missing history, concurrent epoch writes, revocation idempotency, credential recovery, and actual CI login ACL. Exact SHA CI pending. Production BLOCKED; flags OFF.
+
+## M42421 — ACL catalog probe correction
+
+M42420 push 46286110962 and PR 46286119524 both failed two ACL tests at name-based has_table_privilege under the restricted login before SET ROLE: schema USAGE was denied. The restriction is intentional and remains unchanged. Resolve table/function OIDs in the attested disposable owner connection, then evaluate privileges under the actual login and existing effective role by OID. Check schema USAGE/CREATE, non-superuser/non-BYPASSRLS/non-CREATEROLE, session identity, REFERENCES/MAINTAIN, additional challenge/budget tables, actual denied SELECT/DELETE/TRUNCATE, denied trigger disable and owner-role escalation. No grants, new roles, operational SQL, removed tests or weakened assertions. Both M42420 runs passed 165 other tests in the session suite; the final admission suite was not reached. Exact new SHA CI pending.

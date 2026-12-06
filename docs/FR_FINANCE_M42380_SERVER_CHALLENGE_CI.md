@@ -1,0 +1,7 @@
+# M42380 — server-origin login challenge (disposable CI)
+
+Baseline 5e80c71ccba65d2cbe7dbb7c9a3b04b55f8195c9. CTM/CM V2.3 §§2.1, 2.3, 2.9, 3.1-A.1–2, 6.1-A; CP26-0019/0061/0067/0074/0263; issue #5. AT-47 historical applicability unconfirmed; no acceptance promotion.
+
+Add a domain-separated signed challenge request, current-key possession, server-generated nonce and DB clock deadline (synthetic 30s, session capped at 90s and requested expiry). Reuse M42370 identity/context/credential fingerprint and M42340 locks. Append-only challenge and claim tables in existing PG18 CI fixture, no production migration. Issuance bounded across roles (synthetic 8/60s); redemption shares existing password budget. Valid challenge is consumed even on expected password denial; invalid proof, unknown/stale challenge and replay do not charge the budget. Unexpected transactional error rolls back all effects; no bearer returned before commit. Recheck deadline after password verification. No external HTTP route, real recipient proof, custody, edge throttling or operational authorization. M42370 direct issuance remains a historical test-only helper, not a production entrypoint.
+
+29 new parametrized cases expected: server issuance for three roles and preliminary, unknown nonce, three invalid request proofs, replay, eight signed mutations, bad password, invalid possession, expiry, four stale contexts, redemption and issuance races, issuance limit, rollback, gate. CI pending. No tests removed; no production DB/role/service operations; all real flags OFF.

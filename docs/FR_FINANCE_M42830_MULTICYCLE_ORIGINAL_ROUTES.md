@@ -1,0 +1,9 @@
+# M42830 — Compatibilidade multicíclo nas rotas originais
+
+Base sincronizada M42821 5f8ef296b83d265b22091bcb029a5940226e0838, CI 31/31 e 7/7; minuta hash 381b66fe1fd598a80fa7cab058d3a0aea825a82b83857e78a13561bd5e3f9a44. Caderno/CTM V2.3 adendo, CP26-0062/0068/0151/0162. Issue #5 permanece aberta.
+
+Correção de incompatibilidade real com a remoção de uq_tenant_cycle_year: /loans/simulate e /loans/request aceitam cycle_id e só inferem ciclo quando existe exatamente um aberto na caixinha. Não escolhem o mais recente ou primeiro arbitrário. /member-obligations/me e /members/{id} aceitam cycle_id; ano ambíguo retorna 409 antes de ler valores. Tenant, membro e política permanecem vinculados; não altera cálculo Price, percentual, contrato aceito, histórico ou limite de cota legado. O pedido de empréstimo mantém a fronteira de autorização existente, não ganha liberação de escrita; a admissão V2.3 e autorização financeira seguem pendentes de integração autoritativa. Contrato opcional preserva clientes legados em cenário de ciclo único, múltiplos requerem seleção explícita (mobile ainda precisa passar cycle_id).
+
+Testes novos no fluxo principal: múltiplos ciclos, escolha explícita, ciclo inexistente, recusa antes de leitura financeira/escrita, política do ciclo selecionado. As consultas SQL continuam literais com parâmetros. Sem novas tabelas, roles ou ambiente. Não remove unicidade ainda; não muda SQL no banco original.
+
+Próxima etapa não é repetir protótipo: obter autorização específica de consulta read-only do catálogo/contagens de compatibilidade no PG18 original, incluindo SQL112/113, restrições, RLS/ACL e escritores legados. Só depois elaborar DDL local revisado e backup/restore aprovado. Não confundir a correção das três famílias de endpoints com fechamento do conjunto de todos os writers, executor de onboarding ou instalação de 49 funções. Flags OFF, M40840 NO-GO, PRODUCTION=BLOCKED.
