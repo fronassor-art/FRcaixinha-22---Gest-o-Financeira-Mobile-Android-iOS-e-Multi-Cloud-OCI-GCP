@@ -649,6 +649,47 @@ END $r13idx$;
 ROLLBACK;""")
     req(not any(compare(baseline,report(psql,"ci",None)).values()),"R13_CI_ROLLBACK")
     print("F3B4_R13_CI_STRUCTURAL_PREDICATES_INDEX_ROLLBACK=PASS")
+    # R14: real PG18 deparser and actual boundary/negative insert tests.
+    # Only temporary synthetic tables within the existing CI database.
+    import frfinance_m18_15_f3b4_r14 as reason
+    baseline=report(psql,"ci",None)
+    reason_raw=checked(psql,payload=("""BEGIN READ WRITE;
+SET LOCAL search_path=pg_catalog,pg_temp;
+CREATE TEMP TABLE f3b4_r14_a (reason text NOT NULL CONSTRAINT r14_rule """+reason.CANONICAL+""");
+CREATE TEMP TABLE f3b4_r14_z (reason text NOT NULL CONSTRAINT r14_rule
+ CHECK (((length(btrim(reason)) >= 8) AND (length(btrim(reason)) <= 160)) AND (reason = btrim(reason))));
+SELECT pg_get_constraintdef(oid,false) FROM pg_constraint
+ WHERE conname='r14_rule' AND conrelid IN ('pg_temp.f3b4_r14_a'::regclass,'pg_temp.f3b4_r14_z'::regclass)
+ ORDER BY conrelid;
+DO $r14$
+DECLARE t text; v text; allowed boolean;
+BEGIN
+ FOREACH t IN ARRAY ARRAY['f3b4_r14_a','f3b4_r14_z'] LOOP
+  FOR v,allowed IN SELECT * FROM (VALUES
+   ('12345678',true),(repeat('a',160),true),('1234 678',true),(repeat('a',7),false),
+   (repeat('a',161),false),(' 12345678',false),('12345678 ',false),('',false),
+   ('        ',false),(NULL::text,false)) q(v,allowed) LOOP
+   BEGIN
+    EXECUTE format('INSERT INTO pg_temp.%I(reason) VALUES ($1)',t) USING v;
+    IF NOT allowed THEN RAISE EXCEPTION 'R14_CI_ACCEPTED_INVALID'; END IF;
+   EXCEPTION WHEN check_violation OR not_null_violation THEN
+    IF allowed THEN RAISE EXCEPTION 'R14_CI_REJECTED_VALID'; END IF;
+   END;
+  END LOOP;
+  IF (SELECT count(*) FROM pg_temp.f3b4_r14_a)>3 OR
+     (SELECT count(*) FROM pg_temp.f3b4_r14_z)>3
+  THEN RAISE EXCEPTION 'R14_CI_INVALID_COUNT'; END IF;
+ END LOOP;
+ IF (SELECT count(*) FROM pg_temp.f3b4_r14_a)<>3 OR
+    (SELECT count(*) FROM pg_temp.f3b4_r14_z)<>3
+ THEN RAISE EXCEPTION 'R14_CI_COUNT'; END IF;
+END $r14$;
+ROLLBACK;
+""").encode(),env=None,limit=MAX_REPORT,timeout=180,reason="R14_CI_REASON")
+    lines=reason_raw.decode("ascii").splitlines()
+    req(len(lines)==2 and all(reason.matches_rule(x) for x in lines),"R14_CI_DEPARSE")
+    req(not any(compare(baseline,report(psql,"ci",None)).values()),"R14_CI_ROLLBACK")
+    print("F3B4_R14_CI_REASON_DEPARSE_BOUNDARIES_ROLLBACK=PASS")
 
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
