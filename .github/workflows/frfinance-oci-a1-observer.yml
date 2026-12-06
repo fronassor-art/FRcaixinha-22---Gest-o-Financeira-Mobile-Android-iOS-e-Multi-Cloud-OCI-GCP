@@ -1,10 +1,8 @@
 name: FR Finance — observar VM A1 OCI
 
 # Este workflow apenas observa. O criador A1 separado possui gates de ativacao.
-# O agendamento so executa quando a variable FR_FINANCE_OCI_MONITOR_ENABLED=true.
+# Monitoramento desativado por solicitacao do proprietario; sem agendamento.
 on:
-  schedule:
-    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -18,7 +16,7 @@ concurrency:
 jobs:
   observe:
     name: Consultar instancias OCI (read-only)
-    if: ${{ github.event_name == 'workflow_dispatch' || vars.FR_FINANCE_OCI_MONITOR_ENABLED == 'true' }}
+    if: ${{ false }}
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
