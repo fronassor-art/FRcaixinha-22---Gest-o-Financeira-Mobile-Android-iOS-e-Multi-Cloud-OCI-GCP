@@ -793,6 +793,38 @@ END $r15role$;
         lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="R17_CI_FIXTURE_RESTORE"))
     req(not any(compare(old,report(psql,"ci",None)).values()),"R17_CI_FIXTURE_PRESERVATION")
     print("F3B4_R17_CI_FRESHNESS_MOVEMENT_STALE=PASS")
+    # R18 live runtime-role SQL against actual PostgreSQL 18. The existing
+    # synthetic CI logins are reused; all negative privilege mutations roll
+    # back. No new role/database, no operational privileges changed.
+    import importlib.util
+    spec=importlib.util.spec_from_file_location("r18_runtime_role",
+        Path(__file__).resolve().parents[1]/"app"/"runtime_role_boundary.py")
+    guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
+    baseline=report(psql,"ci",None)
+    def probe(change,expected,failed=()):
+        # Fixed, CI-only substitutions of the asyncpg parameters.
+        q=guard.SQL.replace("$1","'frc_ai_app'").replace("$2","'frcaixinha_app_role'").replace("$3","'"+CI_DB+"'").replace("$4","5433")
+        payload=("BEGIN READ WRITE;\n"+change+"\nSET SESSION AUTHORIZATION "+expected+
+            ";\nSET LOCAL row_security=on;\nSELECT row_to_json(proof) FROM ("+q+") proof;\nRESET SESSION AUTHORIZATION;\nROLLBACK;\n").encode()
+        raw=checked(psql,payload=payload,reason="R18_CI_PROBE")
+        value=json.loads(raw)
+        req(set(value)==set(guard.FIELDS) and all(value[k] is False for k in failed),"R18_CI_NEGATIVE")
+        if not failed:guard.validate(value)
+        else:
+            try:guard.validate(value)
+            except guard.RuntimeRoleBlocked:pass
+            else:raise Blocked("R18_CI_ACCEPTED")
+        req(not any(compare(baseline,report(psql,"ci",None)).values()),"R18_CI_ROLLBACK")
+    probe("","frc_ai_app")
+    probe("","frc_ai_auth",("identity_ok",))
+    probe("ALTER ROLE frc_ai_app BYPASSRLS;","frc_ai_app",("attributes_ok",))
+    probe("GRANT pg_read_all_data TO frc_ai_app;","frc_ai_app",("membership_ok",))
+    probe("GRANT frc_ai_auth TO frc_ai_app;","frc_ai_app",("membership_ok",))
+    probe("GRANT frc_ai_verifier TO frc_ai_auth; GRANT frc_ai_auth TO frc_ai_app WITH INHERIT FALSE, SET FALSE;",
+        "frc_ai_app",("membership_ok",))
+    probe("GRANT frc_ai_auth TO frc_ai_app WITH ADMIN OPTION;","frc_ai_app",("admin_ok",))
+    probe("ALTER TABLE public.f3b4_ci_identity OWNER TO frc_ai_app;","frc_ai_app",("ownership_ok",))
+    print("F3B4_R18_CI_LIVE_ROLE_BOUNDARY_ROLLBACK=PASS")
 
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")

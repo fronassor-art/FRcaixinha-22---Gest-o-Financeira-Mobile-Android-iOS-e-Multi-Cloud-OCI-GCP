@@ -318,3 +318,11 @@ jobs:
           set -euo pipefail
           python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r17.py -v
           grep -Fx 'F3B4_R17_CI_FRESHNESS_MOVEMENT_STALE=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R18 runtime connection identity and effective PostgreSQL privileges
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r18.py -v
+          grep -Fx 'F3B4_R18_CI_LIVE_ROLE_BOUNDARY_ROLLBACK=PASS' /tmp/frfinance-f2b-ci-result.txt

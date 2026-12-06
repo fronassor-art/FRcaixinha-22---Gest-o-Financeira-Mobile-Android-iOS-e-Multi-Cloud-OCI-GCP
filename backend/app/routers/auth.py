@@ -13,7 +13,7 @@ import hashlib
 from ..models import LoginRequest, SessionResponse, AuthStatusResponse, ForgotPasswordRequest, PasswordResetCompleteRequest, ContextSwitchRequest, UserResponse
 from ..config import settings
 from ..security import check_rate_limit, record_failed_attempt, clear_rate_limit, generate_session_token, hash_token, verify_password_secure, auth_rate_limit_key
-from ..dependencies import get_current_session, AuthenticatedSession, auth_database_url, auth_verifier_database_url, bearer_token
+from ..dependencies import get_current_session, AuthenticatedSession, auth_database_url, auth_verifier_database_url, bearer_token, connect_auth_runtime
 from ..login_role_policy import select_login_role
 from ..access_delivery_binding import require_access_delivery, password_recovery_accepted_response
 
@@ -90,7 +90,7 @@ async def login(payload: LoginRequest, response: Response):
         raise HTTPException(status_code=503, detail='Protecao de autenticacao indisponivel.')
     try:
         # Rate limit compartilhado entre processos, antes da verificacao de senha.
-        rc = await asyncpg.connect(auth_database_url(), timeout=5)
+        rc = await connect_auth_runtime()
         try:
             remaining = await rc.fetchval('SELECT public.auth_login_rate_check($1::text)',rate_key)
         finally:
@@ -100,7 +100,7 @@ async def login(payload: LoginRequest, response: Response):
         if remaining > 0:
             raise HTTPException(status_code=429, detail='Muitas tentativas inválidas. Tente mais tarde.')
         # Credencial verificadora distinta: apenas ela enxerga hashes.
-        verifier = await asyncpg.connect(auth_verifier_database_url(), timeout=5)
+        verifier = await connect_auth_runtime(verifier=True)
         try:
             record = await verifier.fetchrow(
                 'SELECT u.id,u.email,u.full_name,u.status,u.is_master,c.password_hash '
@@ -121,7 +121,7 @@ async def login(payload: LoginRequest, response: Response):
         finally:
             await verifier.close()
 
-        conn = await asyncpg.connect(auth_database_url(), timeout=5)
+        conn = await connect_auth_runtime()
         try:
             # A senha é verificada ANTES de criar o token provisório. A consulta
             # de vínculos só aceita token bruto de sessão, nunca UUID arbitrário.
@@ -183,7 +183,7 @@ async def login(payload: LoginRequest, response: Response):
         if error.status_code == 401:
             record_failed_attempt(identifier)
             try:
-                fc = await asyncpg.connect(auth_database_url(), timeout=5)
+                fc = await connect_auth_runtime()
                 try:
                     await fc.fetchval('SELECT public.auth_login_rate_failure($1::text)',rate_key)
                 finally:
@@ -209,7 +209,7 @@ async def logout(request: Request, response: Response):
         token = None
     if token:
         try:
-            conn = await asyncpg.connect(auth_database_url(), timeout=5)
+            conn = await connect_auth_runtime()
             try:
                 await conn.fetchval(
                     'SELECT public.auth_revoke_session($1::text)', token)
@@ -234,7 +234,7 @@ async def logout_all_sessions(
     Não usa a conta financeira e não altera outros usuários.
     """
     try:
-        conn = await asyncpg.connect(auth_database_url(), timeout=5)
+        conn = await connect_auth_runtime()
         try:
             revoked_count = await conn.fetchval(
                 "SELECT public.auth_revoke_all_sessions($1::text)",
@@ -271,7 +271,7 @@ async def list_contexts(request: Request, session: AuthenticatedSession = Depend
     if session.role == 'MASTER':
         return [{'role': 'MASTER', 'tenant_id': None, 'tenant_name': None}]
     try:
-        conn = await asyncpg.connect(auth_database_url(), timeout=5)
+        conn = await connect_auth_runtime()
         try:
             links = await conn.fetch(
                 'SELECT tenant_id,role,tenant_name '
@@ -296,7 +296,7 @@ async def list_my_sessions(
 ):
     """Lista sessões da identidade autenticada sem expor hash/token/IP/UA."""
     try:
-        conn = await asyncpg.connect(auth_database_url(), timeout=5)
+        conn = await connect_auth_runtime()
         try:
             rows = await conn.fetch(
                 "SELECT id,active_role,active_tenant_id,created_at,expires_at,"
@@ -331,7 +331,7 @@ async def revoke_my_session(
 ):
     """Revoga somente sessão própria; não aceita user_id fornecido pelo cliente."""
     try:
-        conn = await asyncpg.connect(auth_database_url(), timeout=5)
+        conn = await connect_auth_runtime()
         try:
             result = await conn.fetchval(
                 "SELECT public.auth_revoke_owned_session($1::text,$2::uuid)",

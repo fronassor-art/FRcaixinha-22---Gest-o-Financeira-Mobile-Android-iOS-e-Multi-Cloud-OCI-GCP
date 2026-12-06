@@ -153,8 +153,10 @@ async def get_db_pool():
                 import asyncpg
             except ImportError:
                 raise RuntimeError("Driver asyncpg não instalado.") from None
+            from .runtime_role_boundary import pool_callbacks
             candidate = await asyncpg.create_pool(
                 dsn=dsn, min_size=2, max_size=20, command_timeout=30,
+                **pool_callbacks(dsn, env),
             )
             try:
                 current_env = dict(os.environ)

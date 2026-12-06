@@ -85,6 +85,17 @@ def auth_verifier_database_url() -> str:
     return url
 
 
+async def connect_auth_runtime(*, verifier=False):
+    """Check effective role before exposing auth/session SQL to the connection."""
+    from .runtime_role_boundary import connect, RuntimeRoleBlocked
+    dsn=auth_verifier_database_url() if verifier else auth_database_url()
+    try:
+        return await connect(asyncpg.connect,dsn,"frc_ai_verifier" if verifier else "frc_ai_auth",
+                             dict(os.environ),timeout=5)
+    except RuntimeRoleBlocked:
+        raise HTTPException(status_code=503,detail="Identidade técnica PostgreSQL não autorizada.") from None
+
+
 def bearer_token(request: Request) -> str:
     # M40810: reject duplicate/invalid Authorization instead of silently
     # falling back to a cookie; do not hash unbounded or binary input.
@@ -102,7 +113,7 @@ async def get_current_session(request: Request) -> AuthenticatedSession:
     raw_token = bearer_token(request)
     digest = hash_token(raw_token)
     try:
-        conn = await asyncpg.connect(auth_database_url(), timeout=5)
+        conn = await connect_auth_runtime()
         try:
             async with conn.transaction():
                 row = await conn.fetchrow(
