@@ -277,3 +277,11 @@ jobs:
           set -euo pipefail
           python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r12.py -v
           grep -Fx 'F3B4_R12_CI_SECURITY_CANDIDATE_ROLLBACK=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R13 restricted structural catalog review and PG18 predicate/index semantics
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r13.py -v
+          grep -Fx 'F3B4_R13_CI_STRUCTURAL_PREDICATES_INDEX_ROLLBACK=PASS' /tmp/frfinance-f2b-ci-result.txt

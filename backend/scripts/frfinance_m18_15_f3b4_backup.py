@@ -621,6 +621,34 @@ ROLLBACK;"""
     sql(ddl)
     req(not any(compare(baseline,report(psql,"ci",None)).values()),"R12_CI_ROLLBACK")
     print("F3B4_R12_CI_SECURITY_CANDIDATE_ROLLBACK=PASS")
+    # R13: validate the limited typed-array normalization and show that
+    # apparently similar predicates can differ. Existing disposable PG18 only.
+    import frfinance_m18_15_f3b4_r13 as structural
+    a_expr="(status::text = ANY ((ARRAY['OPEN'::varchar,'PENDING'::varchar])::text[]))"
+    z_expr="(status::text = ANY (ARRAY['OPEN'::text,'PENDING'::text]))"
+    req(structural.check("CHECK ("+a_expr+")")==structural.check("CHECK ("+z_expr+")"),"R13_CI_STRUCTURE")
+    baseline=report(psql,"ci",None)
+    sql("""BEGIN READ WRITE;
+CREATE TEMP TABLE f3b4_r13_values (status varchar(30));
+INSERT INTO f3b4_r13_values VALUES (NULL),('OPEN'),('PENDING'),('CLOSED'),('open'),('OPEN '),('');
+DO $r13$ BEGIN
+ IF EXISTS (SELECT 1 FROM f3b4_r13_values WHERE """+a_expr+" IS DISTINCT FROM "+z_expr+""")
+ OR NOT EXISTS (SELECT 1 FROM f3b4_r13_values WHERE """+a_expr+" IS DISTINCT FROM "+z_expr.replace(" = "," <> ")+""")
+ THEN RAISE EXCEPTION 'R13_CI_PREDICATE'; END IF;
+END $r13$;
+CREATE TEMP TABLE f3b4_r13_a (id int,status varchar(30));
+CREATE TEMP TABLE f3b4_r13_z (id int,status varchar(30));
+CREATE UNIQUE INDEX f3b4_r13_a_idx ON f3b4_r13_a(id) WHERE """+a_expr+""";
+CREATE UNIQUE INDEX f3b4_r13_z_idx ON f3b4_r13_z(id) WHERE """+z_expr+""";
+INSERT INTO f3b4_r13_a VALUES (1,'OPEN'),(1,'CLOSED'),(1,NULL),(1,'CLOSED');
+INSERT INTO f3b4_r13_z SELECT * FROM f3b4_r13_a;
+DO $r13idx$ BEGIN
+ BEGIN INSERT INTO f3b4_r13_a VALUES(1,'PENDING'); RAISE EXCEPTION 'R13_CI_A_UNIQUENESS'; EXCEPTION WHEN unique_violation THEN NULL; END;
+ BEGIN INSERT INTO f3b4_r13_z VALUES(1,'PENDING'); RAISE EXCEPTION 'R13_CI_Z_UNIQUENESS'; EXCEPTION WHEN unique_violation THEN NULL; END;
+END $r13idx$;
+ROLLBACK;""")
+    req(not any(compare(baseline,report(psql,"ci",None)).values()),"R13_CI_ROLLBACK")
+    print("F3B4_R13_CI_STRUCTURAL_PREDICATES_INDEX_ROLLBACK=PASS")
 
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
