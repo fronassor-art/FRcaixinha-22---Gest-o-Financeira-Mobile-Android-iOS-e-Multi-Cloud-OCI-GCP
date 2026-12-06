@@ -771,6 +771,28 @@ END $r15role$;
     req(metadata["f3b4_ci_identity"]["force"] and
         any(c[0]=="id" and c[2]=="d" for c in metadata["f3b4_ci_identity"]["columns"]),"R16_CI_METADATA")
     print("F3B4_R16_CI_READONLY_METADATA_FINGERPRINTS=PASS")
+    # R17: independent real PG18 snapshots, detect a committed writer
+    # between reads, no claim of a write freeze. Existing synthetic fixture.
+    import frfinance_m18_15_f3b4_r17 as freshness
+    old=report(psql,"ci",None)
+    old_parsed=parse(old)
+    role={"name":"frc_ai_owner","superuser":False,"bypassrls":True,"createrole":False}
+    first=parse(report(psql,"ci",None));second=parse(report(psql,"ci",None))
+    stable=freshness.assess(old_parsed,old_parsed,role,first,second)
+    req(stable["source_matches_backup_both_reads"] and stable["source_stable_between_reads"]
+        and stable["target_role_privileges"]==["bypassrls"],"R17_CI_STABLE")
+    sql("BEGIN READ WRITE; UPDATE public.f3b4_ci_identity SET value='r17-committed-writer' WHERE id=1; COMMIT;")
+    changed=parse(report(psql,"ci",None))
+    moving=freshness.assess(old_parsed,old_parsed,role,second,changed)
+    req(not moving["source_stable_between_reads"] and not moving["source_matches_backup_both_reads"]
+        and moving["source_between_read_differences"]["data"]==["f3b4_ci_identity"],"R17_CI_MOVEMENT")
+    stale=freshness.assess(old_parsed,old_parsed,role,changed,changed)
+    req(stale["source_stable_between_reads"] and not stale["source_matches_backup_both_reads"],"R17_CI_STALE")
+    # Reuse the pre-existing authenticated CI restoration fixture only.
+    protected.execute(archive,before,lambda:report(psql,"ci",None),
+        lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="R17_CI_FIXTURE_RESTORE"))
+    req(not any(compare(old,report(psql,"ci",None)).values()),"R17_CI_FIXTURE_PRESERVATION")
+    print("F3B4_R17_CI_FRESHNESS_MOVEMENT_STALE=PASS")
 
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
