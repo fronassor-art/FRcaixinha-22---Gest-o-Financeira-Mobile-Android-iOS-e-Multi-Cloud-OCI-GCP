@@ -431,6 +431,19 @@ COMMIT;""")
     protected.execute(archive,before,lambda:report(psql,"ci",None),
         lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="CI_R3_RESTORE"))
     print("F3B4_R3_CI_PROTECTION_RESTORE=PASS")
+    # Real age and real PG18 through the R5 framed receiver. The remote
+    # namespace/host checks are not claimed by this CI fixture.
+    import frfinance_m18_15_f3b4_r5 as supervisor
+    session=gate.Session(head,head,recipient)
+    nonce,dest=supervisor.parse_offer(supervisor.offer(head,head,session.challenge,recipient),head,head)
+    packet=supervisor.request(transfer.seal(age,plain,head,head,nonce,dest,None))
+    sealed,digest=supervisor.decode_request(packet)
+    verified=session.receive(age,sealed,key,digest,None)
+    a,report_expected=unframe(verified,head)
+    sql("BEGIN READ WRITE; UPDATE public.f3b4_ci_identity SET value='r5-wire' WHERE id=1; COMMIT;")
+    protected.execute(a,report_expected,lambda:report(psql,"ci",None),
+        lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="CI_R5_RESTORE"))
+    print("F3B4_R5_CI_FRAMED_RECEIVE_RESTORE=PASS")
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
 
