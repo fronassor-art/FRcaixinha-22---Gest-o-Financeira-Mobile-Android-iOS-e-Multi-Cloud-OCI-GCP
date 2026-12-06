@@ -56,6 +56,15 @@ class Wire(unittest.TestCase):
         r.require_result(0,("\n".join(r.MARKERS)+"\n").encode())
     def test_result_nonzero(self):
         with self.assertRaises(b.Blocked):r.require_result(1,("\n".join(r.MARKERS)+"\n").encode())
+    def test_worker_failure_reason(self):
+        with self.assertRaisesRegex(b.Blocked,"R20_RESTORE"):
+            r.require_result(1,b"F3B4_R5_WORKER_FAILURE=R20_RESTORE\n",reconstruct="protected")
+    def test_worker_failure_does_not_attest_success(self):
+        with self.assertRaises(b.Blocked):
+            r.require_result(0,b"F3B4_R5_WORKER_FAILURE=R20_RESTORE\n",reconstruct="protected")
+    def test_worker_failure_no_raw_text(self):
+        with self.assertRaisesRegex(b.Blocked,"R5_WORKER_EXIT"):
+            r.require_result(1,b"F3B4_R5_WORKER_FAILURE=private SQL\n",reconstruct="protected")
     def test_result_duplicate(self):
         with self.assertRaises(b.Blocked):r.require_result(0,("\n".join((r.MARKERS[0],)+r.MARKERS)+"\n").encode())
     def test_result_trailing(self):

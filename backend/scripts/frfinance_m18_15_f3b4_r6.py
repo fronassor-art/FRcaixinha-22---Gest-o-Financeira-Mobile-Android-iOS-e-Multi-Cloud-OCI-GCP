@@ -52,18 +52,34 @@ RECONSTRUCTION_RECEIPT=b"F3B4_R19_RESULT=E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_N
 PROTECTED_FILES=RECONSTRUCTION_FILES|{STEM+"f3b4_r20.py"}
 PROTECTED_APPROVAL="AUTORIZO_R20_RESTORE_INTEGRAL_CATALOGO_E6_ISOLADO_E_LEITURA_TERMUX"
 PROTECTED_RECEIPT=b"F3B4_R20_RESULT=E6_PROTECTED_LOGICAL_RESTORE_VERIFIED_NOT_PROMOTED\n"
+REVIEW_RECEIPT=b"F3B4_R20_POST_FAILURE=OFFLINE_BASELINE_VERIFIED_NO_RESTORE\n"
+REVIEW_APPROVAL="AUTORIZO_R20_REVISAO_ORACLE_SEM_BANCO_E_RECUPERACAO_SSH_32"
+FAILURE=b"F3B4_R6_FAILURE="
+# Never relay raw PostgreSQL, SSH, shell or exception diagnostics.
+SAFE_CODE=re.compile(r"(?:R(?:3|4|5|6|8|19|20)_[A-Z0-9_]{1,80}|PRIOR_WORKSPACE|PG_ALREADY_RUNNING|VM_IDENTITY|HOST_BASELINE|PROCESS_TIMEOUT|PROCESS_INPUT_CLOSED|OUTPUT_LIMIT|PG_STOP_FAILED|PG_STOP_TIMEOUT|OPERATION_MARKER|OPERATION_SCOPE)")
+def safe_reason(exc):
+    value=str(exc) if isinstance(exc,RuntimeError) else ""
+    return value if SAFE_CODE.fullmatch(value) else "R6_INTERNAL_ERROR"
+def failure(exc):
+    return FAILURE+safe_reason(exc).encode("ascii")+b"\n"
+def failure_code(raw):
+    if not raw.startswith(FAILURE):return None
+    req(raw.endswith(b"\n") and len(raw)<=128,"R6_FAILURE_FRAME")
+    code=raw[len(FAILURE):-1].decode("ascii","strict")
+    req(bool(SAFE_CODE.fullmatch(code)),"R6_FAILURE_FRAME")
+    return code
 def mode(reconstruct):
-    req(reconstruct is False or reconstruct is True or reconstruct=="protected","R6_MODE")
-    return "protected" if reconstruct=="protected" else "reconstruction" if reconstruct is True else "restore"
+    req(reconstruct is False or reconstruct is True or reconstruct in ("protected","review"),"R6_MODE")
+    return reconstruct if reconstruct in ("protected","review") else "reconstruction" if reconstruct is True else "restore"
 def file_scope(reconstruct):
-    return {"restore":FILES,"reconstruction":RECONSTRUCTION_FILES,"protected":PROTECTED_FILES}[mode(reconstruct)]
+    return {"restore":FILES,"reconstruction":RECONSTRUCTION_FILES,"protected":PROTECTED_FILES,"review":PROTECTED_FILES}[mode(reconstruct)]
 def receipt(reconstruct):
-    return {"restore":RECEIPT,"reconstruction":RECONSTRUCTION_RECEIPT,"protected":PROTECTED_RECEIPT}[mode(reconstruct)]
+    return {"restore":RECEIPT,"reconstruction":RECONSTRUCTION_RECEIPT,"protected":PROTECTED_RECEIPT,"review":REVIEW_RECEIPT}[mode(reconstruct)]
 def supervisor_result(reconstruct):
     return {"restore":"E6_RESTORE_VERIFIED_NOT_PROMOTED","reconstruction":"E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED","protected":"E6_PROTECTED_LOGICAL_RESTORE_VERIFIED_NOT_PROMOTED"}[mode(reconstruct)]
 def stage_arg(stage,reconstruct):
     req(stage in ("remote","debian"),"R6_STAGE")
-    return "--"+stage+{"restore":"","reconstruction":"-reconstruction","protected":"-protected"}[mode(reconstruct)]
+    return "--"+stage+{"restore":"","reconstruction":"-reconstruction","protected":"-protected","review":"-review"}[mode(reconstruct)]
 class Blocked(RuntimeError):pass
 def req(ok,reason):
     if not ok:raise Blocked(reason)
@@ -130,8 +146,20 @@ def read_initial(fd):
     end=time.monotonic()+60;n=int.from_bytes(exact(fd,4,end),"big")
     req(0<n<=MAX_BUNDLE,"R6_INITIAL_SIZE")
     return exact(fd,n,end)
+def line(fd,end,limit=256):
+    value=bytearray()
+    while len(value)<limit:
+        value.extend(exact(fd,1,end))
+        if value.endswith(b"\n"):return bytes(value)
+    raise Blocked("R6_LINE_LIMIT")
+
 def read_offer(fd,capture,head):
-    raw=exact(fd,len(OFFER)+40+1+40+1+64+1+62+1,time.monotonic()+180)
+    end=time.monotonic()+180
+    first=line(fd,end)
+    code=failure_code(first)
+    if code:raise Blocked(code)
+    req(first==OFFER,"R6_OFFER")
+    raw=first+line(fd,end)
     req(raw.startswith(OFFER) and raw.endswith(b"\n"),"R6_OFFER")
     parts=raw[len(OFFER):-1].decode("ascii").split(" ")
     req(len(parts)==4 and parts[:2]==[capture,head] and HEX64.fullmatch(parts[2])
@@ -152,8 +180,15 @@ def read_packet(fd):
 def result(child,*,reconstruct=False):
     expected=receipt(reconstruct)
     end=time.monotonic()+1200;fd=child.stdout.fileno()
-    req(exact(fd,len(expected),end)==expected,"R6_REMOTE_RESULT");eof(fd,end)
-    req(child.wait(timeout=max(.01,end-time.monotonic()))==0,"R6_REMOTE_EXIT")
+    raw=line(fd,end)
+    code=failure_code(raw)
+    eof(fd,end)
+    rc=child.wait(timeout=max(.01,end-time.monotonic()))
+    if code:
+        req(rc!=0,"R6_FAILURE_EXIT_CONTRADICTION")
+        raise Blocked(code)
+    req(raw==expected,"R6_REMOTE_RESULT")
+    req(rc==0,"R6_REMOTE_EXIT")
     return expected
 @contextlib.contextmanager
 def process(argv):
@@ -169,11 +204,27 @@ def process(argv):
 def relay(argv,raw,capture,head,in_fd,out_fd,*,reconstruct=False):
     with process(argv) as child:
         write_all(child.stdin.fileno(),initial(raw),time.monotonic()+60)
-        offered,_,_=read_offer(child.stdout.fileno(),capture,head)
+        if mode(reconstruct)=="review":
+            child.stdin.close()
+            return result(child,reconstruct=reconstruct)
+        try:offered,_,_=read_offer(child.stdout.fileno(),capture,head)
+        except Blocked as exc:
+            if str(exc)=="R6_EOF":raise Blocked("R6_SSH_OFFER_EOF") from None
+            raise
         write_all(out_fd,offered,time.monotonic()+30)
         packet=read_packet(in_fd)
         write_all(child.stdin.fileno(),packet,time.monotonic()+300);child.stdin.close()
         return result(child,reconstruct=reconstruct)
+
+def review_baseline(supervisor,old,lock):
+    # Keep any internal status text away from the wire's exact receipt.
+    with contextlib.redirect_stdout(sys.stderr):
+        helper=supervisor.overlay.helpers()
+        old["prior_absent"](owned=lock)
+        state=supervisor.baseline(helper)
+        supervisor.preservation(helper,state)
+        req(not helper.ORIGINAL.is_mount() and not supervisor.overlay.CANDIDATE.is_mount(),"R6_REVIEW_MOUNT")
+        old["prior_absent"](owned=lock)
 
 def remote(capture,head,digest,*,reconstruct=False):
     heads(capture,head)
@@ -190,9 +241,14 @@ def remote(capture,head,digest,*,reconstruct=False):
         sys.path.insert(0,str(code))
         import frfinance_m18_15_f3b4_r5 as supervisor
         req(supervisor.MAX_WIRE==MAX_REQUEST,"R6_WIRE_VERSION")
-        value=supervisor.serve(capture,head,LOCK,sys.stdin.fileno(),
-            lambda offered:write_all(sys.stdout.fileno(),offered,time.monotonic()+30),reconstruct=reconstruct)
-        req(value==supervisor_result(reconstruct),"R6_SUPERVISOR_RESULT")
+        if mode(reconstruct)=="review":
+            eof(sys.stdin.fileno(),time.monotonic()+30)
+            # No archive, namespace, database connection or service start.
+            review_baseline(supervisor,old,LOCK)
+        else:
+            value=supervisor.serve(capture,head,LOCK,sys.stdin.fileno(),
+                lambda offered:write_all(sys.stdout.fileno(),offered,time.monotonic()+30),reconstruct=reconstruct)
+            req(value==supervisor_result(reconstruct),"R6_SUPERVISOR_RESULT")
         old["prior_absent"](owned=LOCK)
     finally:
         if code.is_dir() and not code.is_symlink():
@@ -222,15 +278,23 @@ def debian(capture,head,digest,*,reconstruct=False):
     req(type(d) is dict and set(d)=={"audit","bundle"},"R6_DEBIAN_FIELDS")
     raw=unb64(d["bundle"],MAX_BUNDLE);files=decode_bundle(raw,head,digest,reconstruct=reconstruct);old=old_module(files)
     audit=old["load_verified"](unb64(d["audit"],256*1024),old["AUDIT_SHA"],"verified_oci_locator","verified_audit.py")
-    attempts=[];completed=[]
+    attempts=[];completed=[];failed=[]
     def once(dest):
         req(not attempts,"R6_SSH_REPEAT");attempts.append(True)
-        completed.append(relay(ssh_argv(old,dest,files,capture,head,digest,reconstruct=reconstruct),raw,capture,head,sys.stdin.fileno(),sys.__stdout__.fileno(),reconstruct=reconstruct))
+        try:
+            completed.append(relay(ssh_argv(old,dest,files,capture,head,digest,reconstruct=reconstruct),raw,capture,head,sys.stdin.fileno(),sys.__stdout__.fileno(),reconstruct=reconstruct))
+        except Exception as exc:
+            failed.append(safe_reason(exc))
+            raise
         return 0
     audit["ssh_audit"]=once;audit["https_status"]=lambda *a,**kw:None
     with open(os.devnull,"w") as sink,contextlib.redirect_stdout(sink):
         try:rc=audit["debian"]()
         except SystemExit as e:rc=e.code
+        except Exception:
+            if failed:raise Blocked(failed[0]) from None
+            raise
+    if failed:raise Blocked(failed[0])
     req(rc in (None,0) and attempts==[True] and completed==[receipt(reconstruct)],"R6_DEBIAN_RESULT")
     write_all(sys.stdout.fileno(),receipt(reconstruct),time.monotonic()+30)
 
@@ -254,10 +318,28 @@ def native(capture,head,name,*,reconstruct=False):
             req(p.resolve(strict=True)==p and p.is_file() and p.read_bytes()==v and len(v)<=256*1024,"R6_SOURCE_DRIFT");files[n]=v
         return files
     files=source();raw=bundle(head,files,reconstruct=reconstruct);digest=sha(raw);decode_bundle(raw,head,digest,reconstruct=reconstruct);old_module(files)
-    directory=cap.HOME/".local/share/fr-finance/dev-backups";cipher=transfer.private_cipher(directory,name)
+    review=mode(reconstruct)=="review"
+    directory=cap.HOME/".local/share/fr-finance/dev-backups"
+    cipher=None if review else transfer.private_cipher(directory,name)
     _,audit=old.downloaded("FR_Finance_Auditoria_OCI_Readonly",old.AUDIT_SHA);network=old.network_helper()
-    approval={"restore":APPROVAL,"reconstruction":RECONSTRUCTION_APPROVAL,"protected":PROTECTED_APPROVAL}[mode(reconstruct)]
+    approval={"restore":APPROVAL,"reconstruction":RECONSTRUCTION_APPROVAL,"protected":PROTECTED_APPROVAL,"review":REVIEW_APPROVAL}[mode(reconstruct)]
     req(input("Confirme a autorizacao: "+approval+"\n").strip()==approval,"R6_CONFIRMATION")
+    if review:
+        old.recover(network)
+        req(source()==files,"R6_LOCAL_DRIFT")
+        envelope=canonical({"audit":b64(audit),"bundle":b64(raw)})
+        argv=["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",files[SELF].decode("utf-8"),stage_arg("debian",reconstruct),capture,head,digest]
+        with process(argv) as child:
+            write_all(child.stdin.fileno(),initial(envelope),time.monotonic()+60)
+            child.stdin.close()
+            result(child,reconstruct=reconstruct)
+        req(source()==files,"R6_POST_LOCAL_DRIFT")
+        print(REVIEW_RECEIPT.decode("ascii").strip())
+        print("F3B4_R20_REVIEW_DB_CONNECTIONS=NONE")
+        print("F3B4_R20_REVIEW_DB_WRITES=NONE")
+        print("F3B4_R20_REVIEW_RESTORE=NOT_EXECUTED")
+        print("F3B4_R6_PRODUCTION=BLOCKED")
+        return
     env={"HOME":str(cap.HOME),"PATH":str(cap.PREFIX/"bin"),"LC_ALL":"C","PGPASSFILE":"/dev/null",
         "PGCONNECT_TIMEOUT":"5","PGOPTIONS":"-c default_transaction_read_only=on -c lock_timeout=5000 -c statement_timeout=120000"}
     age=str(cap.PREFIX/"bin/age");psql=str(cap.PREFIX/"bin/psql")
@@ -282,8 +364,11 @@ def native(capture,head,name,*,reconstruct=False):
             write_all(child.stdin.fileno(),initial(envelope),time.monotonic()+60)
             offered,nonce,recipient=read_offer(child.stdout.fileno(),capture,head)
             req(supervisor.parse_offer(offered,capture,head)==(nonce,recipient),"R6_OFFER_PARSE")
+            print("F3B4_R6_AUTHENTICATED_OFFER=PASS",flush=True)
             packet=supervisor.request(transfer.seal(age,plain,capture,head,nonce,recipient,env))
-            write_all(child.stdin.fileno(),packet,time.monotonic()+300);child.stdin.close();result(child,reconstruct=reconstruct)
+            write_all(child.stdin.fileno(),packet,time.monotonic()+300);child.stdin.close()
+            print("F3B4_R6_ENCRYPTED_PACKET=DISPATCHED",flush=True)
+            result(child,reconstruct=reconstruct)
     except BaseException:
         print("F3B4_R6_REMOTE_STATE=UNCONFIRMED_REVIEW_NO_RETRY",flush=True);raise
     req(source()==files and transfer.private_cipher(directory,name)==cipher,"R6_POST_LOCAL_DRIFT")
@@ -303,10 +388,15 @@ def main(args):
     elif len(args)==4 and args[0]=="--remote-protected":remote(*args[1:],reconstruct="protected")
     elif len(args)==4 and args[0]=="--debian-protected":debian(*args[1:],reconstruct="protected")
     elif len(args)==4 and args[0]=="--native-protected":native(*args[1:],reconstruct="protected")
+    elif len(args)==4 and args[0]=="--remote-review":remote(*args[1:],reconstruct="review")
+    elif len(args)==4 and args[0]=="--debian-review":debian(*args[1:],reconstruct="review")
+    elif len(args)==2 and args[0]=="--native-review":native(RECONSTRUCTION_CAPTURE,args[1],None,reconstruct="review")
     else:raise Blocked("R6_MODE")
 if __name__=="__main__":
     try:main(sys.argv[1:])
     except BaseException as exc:
-        if isinstance(exc,RuntimeError) and re.fullmatch("[A-Z0-9_]{1,100}",str(exc)):
-            print("F3B4_R6_REASON="+str(exc),file=sys.stderr)
+        if len(sys.argv)>1 and sys.argv[1].startswith(("--remote","--debian")):
+            try:write_all(sys.__stdout__.fileno(),failure(exc),time.monotonic()+5)
+            except BaseException:pass
+        else:print("F3B4_R6_REASON="+safe_reason(exc),file=sys.stderr)
         sys.exit(1)

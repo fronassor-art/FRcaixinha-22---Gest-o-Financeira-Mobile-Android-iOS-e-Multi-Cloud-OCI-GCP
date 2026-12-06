@@ -74,6 +74,49 @@ class Transport(unittest.TestCase):
         with r.process([sys.executable,"-c","import sys;sys.stdout.buffer.write("+repr(r.RECEIPT+b"x")+")"]) as p:
             p.stdin.close()
             with self.assertRaises(r.Blocked):r.result(p)
+    def test_failure_before_offer(self):
+        with self.assertRaisesRegex(r.Blocked,"PRIOR_WORKSPACE"):
+            self.pipe(r.failure(r.Blocked("PRIOR_WORKSPACE")),lambda fd:r.read_offer(fd,HEAD,TARGET))
+    def test_failure_receipt_nonzero(self):
+        raw=r.failure(r.Blocked("R20_RESTORE"))
+        with r.process([sys.executable,"-c","import sys;sys.stdout.buffer.write("+repr(raw)+");sys.exit(1)"]) as p:
+            p.stdin.close()
+            with self.assertRaisesRegex(r.Blocked,"R20_RESTORE"):r.result(p,reconstruct="protected")
+    def test_failure_receipt_zero_rejected(self):
+        raw=r.failure(r.Blocked("R20_RESTORE"))
+        with r.process([sys.executable,"-c","import sys;sys.stdout.buffer.write("+repr(raw)+")"]) as p:
+            p.stdin.close()
+            with self.assertRaisesRegex(r.Blocked,"R6_FAILURE_EXIT_CONTRADICTION"):r.result(p,reconstruct="protected")
+    def test_failure_not_raw_exception(self):
+        self.assertEqual(r.failure(RuntimeError("private SQL text")),r.FAILURE+b"R6_INTERNAL_ERROR\n")
+        with self.assertRaises(r.Blocked):r.failure_code(r.FAILURE+b"secret\n")
+    def test_review_receipt_distinct(self):
+        self.assertNotEqual(r.receipt("review"),r.receipt("protected"))
+        self.assertEqual(r.stage_arg("remote","review"),"--remote-review")
+        with r.process([sys.executable,"-c","import sys;sys.stdout.buffer.write("+repr(r.REVIEW_RECEIPT)+")"]) as p:
+            p.stdin.close();self.assertEqual(r.result(p,reconstruct="review"),r.REVIEW_RECEIPT)
+        with r.process([sys.executable,"-c","import sys;sys.stdout.buffer.write("+repr(r.REVIEW_RECEIPT)+")"]) as p:
+            p.stdin.close()
+            with self.assertRaises(r.Blocked):r.result(p,reconstruct="protected")
+    def test_review_does_not_start_or_restore(self):
+        supervisor=Mock()
+        helper=supervisor.overlay.helpers.return_value
+        helper.ORIGINAL.is_mount.return_value=False
+        supervisor.overlay.CANDIDATE.is_mount.return_value=False
+        prior=Mock()
+        lock=Path("/run/test-fixture-only")
+        r.review_baseline(supervisor,{"prior_absent":prior},lock)
+        self.assertEqual(prior.call_count,2)
+        supervisor.baseline.assert_called_once_with(helper)
+        supervisor.preservation.assert_called_once_with(helper,supervisor.baseline.return_value)
+        supervisor.serve.assert_not_called()
+        supervisor.run_overlay.assert_not_called()
+    def test_review_mount_blocks(self):
+        supervisor=Mock()
+        supervisor.overlay.helpers.return_value.ORIGINAL.is_mount.return_value=True
+        with self.assertRaisesRegex(r.Blocked,"R6_REVIEW_MOUNT"):
+            r.review_baseline(supervisor,{"prior_absent":Mock()},Path("/run/test-fixture-only"))
+        supervisor.serve.assert_not_called()
     def test_no_legacy_mode(self):
         with self.assertRaises(r.Blocked):r.main(["--oracle-restore"])
 if __name__=="__main__":unittest.main()

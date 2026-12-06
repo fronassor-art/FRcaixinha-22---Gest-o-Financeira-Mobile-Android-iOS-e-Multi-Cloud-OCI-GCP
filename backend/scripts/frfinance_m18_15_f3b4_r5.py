@@ -107,7 +107,17 @@ def worker_mode(reconstruct):
 
 def require_result(rc,out,*,reconstruct=False):
     markers={"restore":MARKERS,"reconstruction":RECONSTRUCTION_MARKERS,"protected":PROTECTED_MARKERS}[worker_mode(reconstruct)]
-    req(rc==0 and type(out) is bytes and len(out)<=65536,"R5_WORKER_EXIT")
+    req(type(out) is bytes and len(out)<=65536,"R5_WORKER_EXIT")
+    if rc!=0:
+        # Worker emits only a fixed reason marker, never raw command stderr.
+        # It cannot be interpreted as a successful restore receipt.
+        prefix=b"F3B4_R5_WORKER_FAILURE="
+        failures=[x for x in out.splitlines() if x.startswith(prefix)]
+        if len(failures)==1 and out.splitlines()[-1]==failures[0]:
+            value=failures[0][len(prefix):]
+            if re.fullmatch(rb"(?:R(?:3|4|5|8|19|20)_[A-Z0-9_]{1,80}|PG_STOP_FAILED|PG_STOP_TIMEOUT|PROCESS_TIMEOUT|OUTPUT_LIMIT)",value):
+                raise b.Blocked(value.decode("ascii"))
+        raise b.Blocked("R5_WORKER_EXIT")
     lines=out.decode("ascii").splitlines()
     req(all(lines.count(marker)==1 for marker in markers),"R5_WORKER_MARKERS")
     req(lines[-2:]==list(markers),"R5_WORKER_ORDER")
@@ -237,6 +247,8 @@ if __name__=="__main__":
     try:internal_worker(sys.argv[1:])
     except BaseException as exc:
         # Diagnostics only. Never print archive, report or subprocess args.
-        if isinstance(exc,RuntimeError) and re.fullmatch("[A-Z0-9_]{1,100}",str(exc)):
-            print("F3B4_R5_REASON="+str(exc),file=sys.stderr)
+        value=str(exc) if isinstance(exc,RuntimeError) else ""
+        if not re.fullmatch(r"(?:R(?:3|4|5|8|19|20)_[A-Z0-9_]{1,80}|PG_STOP_FAILED|PG_STOP_TIMEOUT|PROCESS_TIMEOUT|OUTPUT_LIMIT)",value):
+            value="R5_INTERNAL_ERROR"
+        print("F3B4_R5_WORKER_FAILURE="+value,flush=True)
         sys.exit(1)
