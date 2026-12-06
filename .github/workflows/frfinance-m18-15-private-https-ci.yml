@@ -220,3 +220,11 @@ jobs:
           set -euo pipefail
           python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r1.py -v
           grep -Fx 'F3B4_R1_CI_BOUND_TRANSFER_REUSE=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R2 one-shot receiver and restore prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r2.py -v
+          grep -Fx 'F3B4_R2_CI_ONE_SHOT_GLOBALS_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt

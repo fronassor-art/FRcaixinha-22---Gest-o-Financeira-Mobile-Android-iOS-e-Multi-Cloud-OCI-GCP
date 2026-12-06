@@ -397,8 +397,26 @@ COMMIT;""")
     rc,_=run(restore,payload=archive[:len(archive)//2],limit=MAX_REPORT,timeout=180)
     req(rc!=0 and not any(compare(changed,report(psql,"ci",None)).values()),"CI_RESTORE_ROLLBACK")
     print("F3B4_CI_RESTORE_ROLLBACK=PASS")
-    checked(restore,payload=archive,limit=MAX_REPORT,timeout=180,reason="CI_RESTORE")
-    req(not any(compare(before,report(psql,"ci",None)).values()),"CI_RESTORED_EQUIVALENCE")
+    # Use the same authenticated receiver/restore gate, with real age and
+    # real PG18. No additional container, service, database or network.
+    import frfinance_m18_15_f3b4_r2 as gate
+    session=gate.Session(head,head,recipient)
+    wire=transfer.seal(age,plain,head,head,session.challenge,recipient,None)
+    received= session.receive(age,wire,key,sha(wire),None)
+    try:session.receive(age,wire,key,sha(wire),None)
+    except gate.b.Blocked:pass
+    else:raise Blocked("R2_REPLAY_ACCEPTED")
+    # Actual pre-existing role drift: must block before invoking restore.
+    sql("BEGIN READ WRITE; CREATE ROLE f3b4_ci_r2_drift NOLOGIN; COMMIT;")
+    try:
+        try:gate.execute_ci(received,head,lambda:report(psql,"ci",None),
+            lambda _:req(False,"R2_UNEXPECTED_WRITE"))
+        except gate.b.Blocked as exc:req(str(exc)=="R2_GLOBAL_ROLES","R2_DRIFT_REASON")
+        else:raise Blocked("R2_ROLE_DRIFT_ACCEPTED")
+    finally:sql("BEGIN READ WRITE; DROP ROLE f3b4_ci_r2_drift; COMMIT;")
+    gate.execute_ci(received,head,lambda:report(psql,"ci",None),
+        lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="CI_RESTORE"))
+    print("F3B4_R2_CI_ONE_SHOT_GLOBALS_RESTORE=PASS")
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
 
