@@ -254,3 +254,13 @@ def test_static_source_only_has_no_live_db(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "M40230_LIVE_POSTGRESQL=NOT_QUERIED" in output
     assert "M40230_ACTUAL_AUTHENTICATED_RLS=NOT_TESTED" in output
+
+
+def test_r18_static_gate_rejects_direct_auth_connector(tmp_path):
+    source = static.FILES["dependencies"].read_text(encoding="utf-8")
+    changed = tmp_path / "dependencies.py"
+    changed.write_text(source.replace("conn = await connect_auth_runtime()",
+        "conn = await asyncpg.connect(auth_database_url(), timeout=5)", 1), encoding="utf-8")
+    sources = dict(static.FILES)
+    sources["dependencies"] = changed
+    assert static.evaluate(sources).startswith("BLOCKED_")

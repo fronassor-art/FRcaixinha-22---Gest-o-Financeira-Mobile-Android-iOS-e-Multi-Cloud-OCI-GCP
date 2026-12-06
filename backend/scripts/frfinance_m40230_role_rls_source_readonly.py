@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 
 FILES = {
     "dependencies": ROOT / "backend/app/dependencies.py",
@@ -23,10 +25,17 @@ FILES = {
 NEEDED = {
     ("dependencies", "get_current_session"): (
         "raw_token = bearer_token(request)",
-        "await asyncpg.connect(auth_database_url(), timeout=5)",
+        "conn = await connect_auth_runtime()",
         "auth_active_memberships(",
         "auth_refresh_session(",
         "POSTGRES_TOKEN_HASH_REFRESH",
+    ),
+    ("dependencies", "connect_auth_runtime"): (
+        "from .runtime_role_boundary import connect, RuntimeRoleBlocked",
+        "dsn=auth_verifier_database_url() if verifier else auth_database_url()",
+        'await connect(asyncpg.connect,dsn,"frc_ai_verifier" if verifier else "frc_ai_auth"',
+        "dict(os.environ),timeout=5",
+        "except RuntimeRoleBlocked:",
     ),
     ("dependencies", "require_master"): (
         'session.role != "MASTER"',
@@ -93,6 +102,11 @@ def evaluate(paths=None):
             return "BLOCKED_" + group.upper() + "_" + name.upper() + "_SOURCE"
         if not all(s in body for s in snippets):
             return "BLOCKED_" + group.upper() + "_" + name.upper() + "_GUARD"
+    # Keep the anonymous guard and checked runtime connection chain
+    # consistent; a direct or premature connection must fail this gate too.
+    from backend.scripts.frfinance_m40220_anonymous_role_boundaries_readonly import anonymous_guard_source
+    if anonymous_guard_source(paths["dependencies"]) != "PASS_NO_TOKEN_REJECTED_BEFORE_DB":
+        return "BLOCKED_DEPENDENCIES_GET_CURRENT_SESSION_GUARD"
     return "PASS_SOURCE_BOUNDARIES_ONLY_NOT_RUNTIME_RLS"
 
 

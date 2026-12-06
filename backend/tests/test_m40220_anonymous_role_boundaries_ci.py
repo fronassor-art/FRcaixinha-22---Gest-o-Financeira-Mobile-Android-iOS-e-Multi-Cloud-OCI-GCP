@@ -150,3 +150,16 @@ def test_no_actual_asyncpg_connect_call_in_probe_source_ast():
         and node.func.attr == "connect"
         for node in ast.walk(tree)
     )
+
+
+@pytest.mark.parametrize("old,new", (
+    ("conn = await connect_auth_runtime()", "conn = await asyncpg.connect(auth_database_url(), timeout=5)"),
+    ("return await connect(asyncpg.connect,dsn,", "return await asyncpg.connect(dsn); await connect(asyncpg.connect,dsn,"),
+    ("raw_token = bearer_token(request)", "await connect_auth_runtime()\n    raw_token = bearer_token(request)"),
+))
+def test_r18_source_chain_rejects_unsafe_drift(tmp_path, old, new):
+    original = ROOT.joinpath("backend/app/dependencies.py").read_text()
+    assert old in original
+    altered = tmp_path / "deps.py"
+    altered.write_text(original.replace(old, new, 1))
+    assert m.anonymous_guard_source(altered).startswith("BLOCKED_")

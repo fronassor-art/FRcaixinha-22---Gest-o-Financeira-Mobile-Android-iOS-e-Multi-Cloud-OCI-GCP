@@ -9,6 +9,7 @@ RBAC/RLS proof and never grants permission for live finance operations.
 from __future__ import annotations
 
 import argparse
+import ast
 from pathlib import Path
 import sys
 from urllib.error import HTTPError, URLError
@@ -91,9 +92,38 @@ def anonymous_guard_source(path=None):
         end = source.index("\n\ndef require_master(", start)
         session = source[start:end]
         token = session.index("raw_token = bearer_token(request)")
-        connect = session.index("await asyncpg.connect(")
+        connect = session.index("conn = await connect_auth_runtime()")
         if token >= connect:
             return "BLOCKED_AUTH_LOOKUP_BEFORE_TOKEN"
+        tree = ast.parse(session)
+        fn = tree.body[0]
+        # The first executable statement must validate the bearer. The
+        # historical direct connector was replaced by the R18 checked path.
+        statements = [n for n in fn.body if not (
+            isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+            and isinstance(n.value.value, str))]
+        if not statements or ast.unparse(statements[0]) != "raw_token = bearer_token(request)":
+            return "BLOCKED_AUTH_LOOKUP_BEFORE_TOKEN"
+        calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
+        if any(isinstance(n.func, ast.Attribute) and n.func.attr == "connect" for n in calls):
+            return "BLOCKED_AUTH_SOURCE_UNVERIFIED"
+        guarded_calls = [n for n in calls if isinstance(n.func, ast.Name)
+                         and n.func.id == "connect_auth_runtime"]
+        if len(guarded_calls) != 1 or guarded_calls[0].args or guarded_calls[0].keywords:
+            return "BLOCKED_AUTH_SOURCE_UNVERIFIED"
+        helper_start = source.index("async def connect_auth_runtime(")
+        helper_end = source.index("\n\ndef bearer_token(", helper_start)
+        helper = source[helper_start:helper_end]
+        helper_node = ast.parse(helper).body[0]
+        guarded_returns = [ast.unparse(n.value) for n in ast.walk(helper_node)
+                           if isinstance(n, ast.Return) and n.value is not None]
+        if (guarded_returns != ["await connect(asyncpg.connect, dsn, 'frc_ai_verifier' if verifier else 'frc_ai_auth', dict(os.environ), timeout=5)"]
+                or not any(isinstance(n, ast.ImportFrom)
+                           and n.module == "runtime_role_boundary" and n.level == 1
+                           and any(x.name == "connect" and x.asname is None for x in n.names)
+                           for n in ast.walk(helper_node))
+                or "dsn=auth_verifier_database_url() if verifier else auth_database_url()" not in helper):
+            return "BLOCKED_AUTH_SOURCE_UNVERIFIED"
         bearer_start = source.index("def bearer_token(")
         bearer_end = source.index("\n\nasync def get_current_session(", bearer_start)
         bearer = source[bearer_start:bearer_end]
@@ -101,7 +131,7 @@ def anonymous_guard_source(path=None):
                 and "Authorization" in bearer and "request.cookies" in bearer):
             return "BLOCKED_ANONYMOUS_DENIAL_NOT_FOUND"
         return "PASS_NO_TOKEN_REJECTED_BEFORE_DB"
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, UnicodeError, SyntaxError, IndexError):
         return "BLOCKED_AUTH_SOURCE_UNVERIFIED"
 
 
