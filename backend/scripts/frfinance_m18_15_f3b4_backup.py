@@ -690,6 +690,78 @@ ROLLBACK;
     req(len(lines)==2 and all(reason.matches_rule(x) for x in lines),"R14_CI_DEPARSE")
     req(not any(compare(baseline,report(psql,"ci",None)).values()),"R14_CI_ROLLBACK")
     print("F3B4_R14_CI_REASON_DEPARSE_BOUNDARIES_ROLLBACK=PASS")
+    # R15: actual custom archive, COPY decoder and INSERT reconstruction
+    # under the existing non-superuser owner with FORCE RLS. No RLS bypass
+    # during recovery, no trigger disabling, no sequence edits.
+    import frfinance_m18_15_f3b4_r15 as recovery
+    initial=report(psql,"ci",None)
+    sql("""BEGIN READ WRITE;
+CREATE TABLE public.f3b4_r15_parent (id bigint PRIMARY KEY, label text NOT NULL CHECK (length(label)>0));
+CREATE TABLE public.f3b4_r15_child (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ parent_id bigint NOT NULL REFERENCES public.f3b4_r15_parent(id), payload text, binary_value bytea);
+ALTER TABLE public.f3b4_r15_parent OWNER TO frc_ai_auth;
+ALTER TABLE public.f3b4_r15_child OWNER TO frc_ai_auth;
+ALTER TABLE public.f3b4_r15_parent ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.f3b4_r15_parent FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.f3b4_r15_child ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.f3b4_r15_child FORCE ROW LEVEL SECURITY;
+CREATE POLICY f3b4_r15_parent_owner ON public.f3b4_r15_parent TO frc_ai_auth
+ USING (true) WITH CHECK (label <> 'blocked');
+CREATE POLICY f3b4_r15_child_owner ON public.f3b4_r15_child TO frc_ai_auth USING (true) WITH CHECK (true);
+SET LOCAL ROLE frc_ai_auth;
+SET LOCAL row_security=on;
+INSERT INTO public.f3b4_r15_parent VALUES (1,'ok'),(2,'Belém');
+INSERT INTO public.f3b4_r15_child(parent_id,payload,binary_value) VALUES
+ (1,E'quote\\' backslash\\\\ tab\\t LF\\n CR\\r',decode('00275c0aff','hex')),
+ (2,NULL,NULL),(1,'',decode('','hex'));
+COMMIT;""")
+    original=report(psql,"ci",None)
+    expected=parse(original)
+    selected={"f3b4_r15_parent","f3b4_r15_child"}
+    archive15=checked([*dump,"-w","--format=custom","--dbname="+CI_DB,
+        "--table=public.f3b4_r15_parent","--table=public.f3b4_r15_child",
+        "--table=public.f3b4_r15_child_id_seq"],
+        limit=MAX_DUMP,timeout=180,reason="R15_CI_ARCHIVE")
+    tables,seq=recovery.extract([*prefix,"pg_restore"],archive15)
+    subset={"data":{n:expected["data"][n] for n in selected},
+        "sequences":{n:v for n,v in expected["sequences"].items() if n=="f3b4_r15_child_id_seq"}}
+    recovery.coverage(tables,seq,subset)
+    sql("""BEGIN READ WRITE;
+SET LOCAL ROLE frc_ai_auth;
+SET LOCAL row_security=on;
+DELETE FROM public.f3b4_r15_child;
+DELETE FROM public.f3b4_r15_parent;
+COMMIT;""")
+    target=report(psql,"ci",None);current=parse(target)
+    load=recovery.plan(expected,current,expected,[("f3b4_r15_child","f3b4_r15_parent")])
+    req(load==["f3b4_r15_parent","f3b4_r15_child"],"R15_CI_LOAD_ORDER")
+    cols={"f3b4_r15_parent":("id","label"),"f3b4_r15_child":("id","parent_id","payload","binary_value")}
+    inserts=recovery.render(tables,load,cols)
+    start=b"""BEGIN READ WRITE;
+SET LOCAL ROLE frc_ai_auth;
+SET LOCAL row_security=on;
+SET LOCAL search_path=pg_catalog;
+SET LOCAL standard_conforming_strings=on;
+SET LOCAL DateStyle='ISO, YMD';
+SET LOCAL IntervalStyle='postgres';
+SET LOCAL TIME ZONE 'UTC';
+DO $r15role$ BEGIN
+ IF current_user<>'frc_ai_auth' OR current_setting('row_security')<>'on' OR
+ EXISTS (SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))
+ THEN RAISE EXCEPTION 'R15_CI_ROLE_SCOPE'; END IF;
+END $r15role$;
+"""
+    # Negative real transaction: forbidden row must reject and undo the
+    # preceding legitimate insert. No nextval is used in this path.
+    bad=b"INSERT INTO public.f3b4_r15_parent (id,label) VALUES (99,'blocked');\n"
+    rc,_=run(psql,payload=start+inserts+bad+b"COMMIT;\n",limit=MAX_REPORT)
+    req(rc!=0 and not any(compare(target,report(psql,"ci",None)).values()),"R15_CI_RLS_ROLLBACK")
+    checked(psql,payload=start+inserts+b"COMMIT;\n",reason="R15_CI_INSERT_RECOVERY")
+    recovery.verify(expected,expected,parse(report(psql,"ci",None)))
+    # Destroy only the two explicitly created synthetic fixture tables.
+    sql("BEGIN READ WRITE; DROP TABLE public.f3b4_r15_child; DROP TABLE public.f3b4_r15_parent; COMMIT;")
+    req(not any(compare(initial,report(psql,"ci",None)).values()),"R15_CI_FIXTURE_CLEANUP")
+    print("F3B4_R15_CI_DATA_ONLY_RLS_RECOVERY=PASS")
 
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
