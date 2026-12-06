@@ -190,7 +190,8 @@ def safe_ident(r8):
         "PEER_CUSTODY")
     peer_mapping(r8.regular(IDENT,131072))
 
-def namespace(work,parent_net,parent_mount,*,granular=False):
+def namespace(work,parent_net,parent_mount,*,granular=False,restore_operation=None):
+    req(restore_operation is None or not granular,"RESTORE_MODE")
     r8=helpers()
     if granular:
         import frfinance_m18_15_f3b3c_catalog_diagnosis as diag
@@ -241,15 +242,19 @@ def namespace(work,parent_net,parent_mount,*,granular=False):
         cmd=r8.unprivileged("postgres",r8.r3.PG_BIN/"psql",
             "-X","-w","-qAt","-v","ON_ERROR_STOP=1","-h",sock,"-p","5433",
             "-U","frc_ai_owner","-d","frcaixinha_aistudio_dev","-f","-")
-        if granular:
+        if restore_operation is not None:
+            restore_operation(r8,lower,sock,cmd)
+            raw=b"RESTORE_VERIFIED"
+        elif granular:
             rc,output=bounded(cmd,payload=query.encode(),env=ENV,limit=diag.MAX_REPORT,timeout=180)
         else:
             child=subprocess.run(cmd,input=query.encode(),env=ENV,
                 stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=180)
             rc,output=child.returncode,child.stdout
-        req(rc==0,"PG_CATALOG_QUERY")
-        parse(output)
-        raw=output
+        if restore_operation is None:
+            req(rc==0,"PG_CATALOG_QUERY")
+            parse(output)
+            raw=output
     finally:
         if p.poll() is None:
             p.send_signal(signal.SIGINT)
@@ -266,7 +271,10 @@ def namespace(work,parent_net,parent_mount,*,granular=False):
     # Namespace stdout goes exclusively to the parent supervisor. No receipt
     # material is emitted before the controlled stop and rollback checks.
     print("F3B3B_NAMESPACE_ROLLBACK=PASS",flush=True)
-    print("F3B3B_INTERNAL_REPORT="+raw.hex(),flush=True)
+    if restore_operation is None:
+        print("F3B3B_INTERNAL_REPORT="+raw.hex(),flush=True)
+    else:
+        print("F3B4_R3_PRIVATE_OVERLAY_RESTORE=VERIFIED_NOT_PROMOTED",flush=True)
 
 def capture_oracle_checked(r8,*,granular,report_limit,parse,run_bounded):
     r8.f1.vm_identity()

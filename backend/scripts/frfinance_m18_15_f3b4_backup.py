@@ -417,6 +417,20 @@ COMMIT;""")
     gate.execute_ci(received,head,lambda:report(psql,"ci",None),
         lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="CI_RESTORE"))
     print("F3B4_R2_CI_ONE_SHOT_GLOBALS_RESTORE=PASS")
+    # R3 uses the same fixture and proves that real RLS drift blocks
+    # before a restore callback, and then verifies an exact restored state.
+    import frfinance_m18_15_f3b4_r3 as protected
+    sql("BEGIN READ WRITE; ALTER TABLE public.f3b4_ci_identity NO FORCE ROW LEVEL SECURITY; COMMIT;")
+    weak=report(psql,"ci",None)
+    sql("BEGIN READ WRITE; ALTER TABLE public.f3b4_ci_identity FORCE ROW LEVEL SECURITY; COMMIT;")
+    try:protected.execute(archive,weak,lambda:report(psql,"ci",None),
+        lambda _:req(False,"R3_UNEXPECTED_WRITE"))
+    except protected.b.Blocked as exc:req(str(exc)=="R3_RLS_DOWNGRADE","R3_DRIFT_REASON")
+    else:raise Blocked("R3_WEAK_RLS_ACCEPTED")
+    sql("BEGIN READ WRITE; UPDATE public.f3b4_ci_identity SET value='r3-restore' WHERE id=1; COMMIT;")
+    protected.execute(archive,before,lambda:report(psql,"ci",None),
+        lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="CI_R3_RESTORE"))
+    print("F3B4_R3_CI_PROTECTION_RESTORE=PASS")
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
 

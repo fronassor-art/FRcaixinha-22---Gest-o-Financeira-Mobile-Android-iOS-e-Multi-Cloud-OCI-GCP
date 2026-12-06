@@ -228,3 +228,11 @@ jobs:
           set -euo pipefail
           python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r2.py -v
           grep -Fx 'F3B4_R2_CI_ONE_SHOT_GLOBALS_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R3 protected overlay restore operation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r3.py -v
+          grep -Fx 'F3B4_R3_CI_PROTECTION_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt
