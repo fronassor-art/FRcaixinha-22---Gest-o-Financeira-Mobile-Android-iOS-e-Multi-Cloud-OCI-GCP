@@ -275,3 +275,16 @@ echo F3B3C_CI_OBJECT_DIAGNOSIS=3_OF_3_PASS
 # F3B3C operational protocol using only the existing synthetic snapshots.
 F3B3COP="$PWD/backend/scripts/frfinance_m18_15_f3b3c_operational.py"
 python -B "$F3B3COP" --ci-wire "$D/f3b3c-c.jsonl" "$D/f3b3c-d.jsonl"
+
+# F3B4: encrypted shared-snapshot archive and transactional restore, ONLY
+# in the same existing disposable PG18 container after all prior checks.
+AGE_BIN="$(command -v age || true)"
+AGE_KEYGEN="$(command -v age-keygen || true)"
+if [ -z "$AGE_BIN" ] || [ -z "$AGE_KEYGEN" ]; then
+    mkdir -m 0700 "$D/agepkg"
+    (cd "$D/agepkg" && apt-get download age)
+    dpkg-deb -x "$D/agepkg"/age_*.deb "$D/agepkg/extracted"
+    AGE_BIN="$D/agepkg/extracted/usr/bin/age"
+    AGE_KEYGEN="$D/agepkg/extracted/usr/bin/age-keygen"
+fi
+python -B "$PWD/backend/scripts/frfinance_m18_15_f3b4_backup.py" --ci "$CID" "$D" "$(git rev-parse HEAD)" "$AGE_BIN" "$AGE_KEYGEN"

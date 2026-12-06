@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""F3B4: encrypted current logical backup, and restore proof in existing PG18 CI.
+
+Native mode only reads the authoritative database and publishes an encrypted
+file locally. No remote restore, role change, permanent service or cutover.
+CI restore is restricted to the existing synthetic network-none container.
+"""
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import secrets
+import selectors
+import stat
+import struct
+import subprocess
+import sys
+import time
+import warnings
+from datetime import datetime, timezone
+
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import frfinance_m18_15_f3b3a_catalog_capture as cap
+
+APPROVAL="AUTORIZO_F3B4_BACKUP_CIFRADO_ATUAL"
+MAX_DUMP=64*1024*1024
+MAX_REPORT=2*1024*1024
+MAX_FRAME=MAX_DUMP+MAX_REPORT+4096
+MAX_CIPHER=MAX_FRAME+1024*1024
+MAGIC=b"FRFINANCE_F3B4_V1\n"
+SNAPSHOT=re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{8}-[0-9]{1,10}")
+NAME=re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
+SOURCE="frcaixinha_aistudio_dev"
+CI_DB="frfinance_f2b_ci"
+
+class Blocked(RuntimeError):pass
+def req(ok,reason):
+    if not ok:raise Blocked(reason)
+
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+
+def run(argv,*,payload=None,env=None,limit=MAX_REPORT,timeout=180,toc_only=False,local_tty=False):
+    """Bound both directions while running; no plaintext temporary files."""
+    req(0<limit<=MAX_CIPHER and 0<timeout<=600,"PROCESS_LIMIT")
+    req(payload is None or type(payload) is bytes and len(payload)<=MAX_CIPHER,"INPUT_LIMIT")
+    req(not toc_only or "--list" in argv,"TOC_MODE")
+    req(not local_tty or sys.stdin.isatty(),"TTY_MODE")
+    p=subprocess.Popen(argv,env=env,stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,stderr=None if local_tty else subprocess.DEVNULL)
+    result=bytearray();offset=0;end=time.monotonic()+timeout
+    try:
+        with selectors.DefaultSelector() as sel:
+            os.set_blocking(p.stdout.fileno(),False)
+            sel.register(p.stdout,selectors.EVENT_READ)
+            if p.stdin is not None:
+                os.set_blocking(p.stdin.fileno(),False)
+                if payload:sel.register(p.stdin,selectors.EVENT_WRITE)
+                else:p.stdin.close()
+            while sel.get_map():
+                left=end-time.monotonic()
+                req(left>0,"PROCESS_TIMEOUT")
+                events=sel.select(left)
+                req(bool(events),"PROCESS_TIMEOUT")
+                for key,event in events:
+                    if event==selectors.EVENT_WRITE:
+                        try:n=os.write(key.fd,payload[offset:offset+65536])
+                        except BlockingIOError:continue
+                        except BrokenPipeError:
+                            sel.unregister(key.fileobj);p.stdin.close();continue
+                        offset+=n
+                        if offset==len(payload):
+                            sel.unregister(key.fileobj);p.stdin.close()
+                    else:
+                        try:part=os.read(key.fd,min(65536,limit+1-len(result)))
+                        except BlockingIOError:continue
+                        if not part:sel.unregister(key.fileobj)
+                        else:
+                            result.extend(part);req(len(result)<=limit,"OUTPUT_LIMIT")
+        rc=p.wait(timeout=max(.01,end-time.monotonic()))
+        req(rc!=0 or payload is None or offset==len(payload) or toc_only,"PROCESS_INPUT_CLOSED")
+        return rc,bytes(result)
+    finally:
+        if p.poll() is None:p.kill();p.wait(timeout=10)
+        if p.stdin is not None:p.stdin.close()
+        p.stdout.close()
+
+def checked(argv,*,reason,**kw):
+    rc,out=run(argv,**kw)
+    req(rc==0,reason)
+    return out
+
+def snapshot_token(p):
+    deadline=time.monotonic()+20
+    raw=bytearray()
+    with selectors.DefaultSelector() as sel:
+        sel.register(p.stdout,selectors.EVENT_READ)
+        while not raw.endswith(b"\n"):
+            left=deadline-time.monotonic()
+            req(left>0 and bool(sel.select(left)),"SNAPSHOT_TIMEOUT")
+            part=os.read(p.stdout.fileno(),128)
+            req(bool(part),"SNAPSHOT_EOF")
+            raw.extend(part);req(len(raw)<=128,"SNAPSHOT_FRAME")
+    token=raw.decode("ascii").rstrip("\n")
+    req(SNAPSHOT.fullmatch(token),"SNAPSHOT_TOKEN")
+    return token
+
+def capture_sql(mode,token=None):
+    req(mode in ("termux","ci"),"MODE")
+    sql=cap.sql(mode)
+    if token is not None:
+        req(type(token) is str and SNAPSHOT.fullmatch(token),"SNAPSHOT_TOKEN")
+        anchor="BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+        req(sql.count(anchor)==1,"BEGIN_ANCHOR")
+        sql=sql.replace(anchor,anchor+"SET TRANSACTION SNAPSHOT '"+token+"';\n")
+    req(sql.endswith("ROLLBACK;\n") and sql.count("ROLLBACK;")==1,"ROLLBACK_ANCHOR")
+    # row_security=off is PostgreSQL's fail-closed backup setting, NOT a
+    # bypass of RLS: insufficient pre-existing privilege raises an error.
+    # Never alter a role or policy to make a backup pass.
+    return sql[:-len("ROLLBACK;\n")]+r"""
+SET LOCAL row_security=off;
+SELECT NOT EXISTS (SELECT 1 FROM pg_largeobject_metadata)
+    AND NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND (c.relkind IN ('p','f','m') OR c.relispartition
+        OR EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)))
+    AS supported \gset
+\if :supported
+\else
+SELECT 1/0;
+\endif
+SELECT format($f$
+SELECT jsonb_build_object('section','data','name',%L,'count',count(*),
+    'sha256',encode(sha256(convert_to(coalesce(string_agg(h,'' ORDER BY h COLLATE "C"),''),'UTF8')),'hex'))
+FROM (SELECT encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') h
+      FROM ONLY %I.%I t LIMIT 100001) q;
+$f$,c.relname,n.nspname,c.relname)
+FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+WHERE n.nspname='public' AND c.relkind='r'
+ORDER BY c.relname::text COLLATE "C" \gexec
+SELECT format($f$
+SELECT jsonb_build_object('section','sequence','name',%L,
+    'last_value',last_value,'is_called',is_called) FROM %I.%I;
+$f$,c.relname,n.nspname,c.relname)
+FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+WHERE n.nspname='public' AND c.relkind='S'
+ORDER BY c.relname::text COLLATE "C" \gexec
+ROLLBACK;
+"""
+
+def parse(raw):
+    req(type(raw) is bytes and 0<len(raw)<=MAX_REPORT and raw.endswith(b"\n"),"REPORT_FRAME")
+    aggregate=[];data={};seq={}
+    for line in raw.decode("utf-8","strict").splitlines():
+        row=json.loads(line,object_pairs_hook=cap.unique)
+        req(type(row) is dict,"REPORT_OBJECT")
+        section=row.get("section")
+        if section in ("context","catalog"):
+            aggregate.append(cap.canonical(row));continue
+        name=row.get("name")
+        req(type(name) is str and NAME.fullmatch(name),"OBJECT_NAME")
+        if section=="data":
+            req(set(row)=={"section","name","count","sha256"} and name not in data
+                and type(row["count"]) is int and 0<=row["count"]<=100000
+                and type(row["sha256"]) is str and re.fullmatch("[0-9a-f]{64}",row["sha256"]),"DATA_SCOPE")
+            data[name]=(row["count"],row["sha256"])
+        elif section=="sequence":
+            req(set(row)=={"section","name","last_value","is_called"} and name not in seq
+                and type(row["last_value"]) is int and -(2**63)<=row["last_value"]<2**63
+                and type(row["is_called"]) is bool,"SEQUENCE_SCOPE")
+            seq[name]=(row["last_value"],row["is_called"])
+        else:raise Blocked("REPORT_SECTION")
+    context,catalog=cap.parse(b"\n".join(aggregate)+b"\n")
+    req(context["unsupported_relations"]==context["other_user_schemas"]==0
+        and context["tables"]==len(data) and catalog["sequences"][0]==len(seq),"REPORT_COVERAGE")
+    return {"context":context,"catalog":catalog,"data":data,"sequences":seq}
+
+def compare(left,right):
+    a,b=parse(left),parse(right)
+    return {k:sum(a[k].get(n)!=b[k].get(n) for n in a[k].keys()|b[k].keys())
+        for k in ("context","catalog","data","sequences")}
+
+def dump_args(prefix,db,token):
+    req(db in (SOURCE,CI_DB) and SNAPSHOT.fullmatch(token),"DUMP_SCOPE")
+    # Preserve ownership and ACL. Never --no-owner, --no-acl, or --enable-row-security.
+    return [*prefix,"-w","--format=custom","--lock-wait-timeout=5s",
+        "--snapshot="+token,"--dbname="+db]
+
+def restore_args(prefix):
+    # Deliberately no native/Oracle target in this delivery.
+    return [*prefix,"-w","--clean","--if-exists","--single-transaction",
+        "--exit-on-error","--dbname="+CI_DB]
+
+def report(psql,mode,env,token=None):
+    raw=checked(psql,payload=capture_sql(mode,token).encode(),env=env,
+        limit=MAX_REPORT,timeout=180,reason="FINGERPRINT_QUERY")
+    parse(raw)
+    return raw
+
+def snapshot_backup(psql,dump,mode,env,*,during=None):
+    req(mode in ("termux","ci") and (during is None or mode=="ci"),"CAPTURE_MODE")
+    db=SOURCE if mode=="termux" else CI_DB
+    holder=subprocess.Popen(psql,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    try:
+        holder.stdin.write(b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSELECT pg_export_snapshot();\n")
+        holder.stdin.flush()
+        token=snapshot_token(holder)
+        before=report(psql,mode,env,token)
+        if during is not None:during()
+        archive=checked(dump_args(dump,db,token),env=env,limit=MAX_DUMP,
+            timeout=300,reason="PG_DUMP")
+        req(archive.startswith(b"PGDMP"),"DUMP_HEADER")
+        after=report(psql,mode,env,token)
+        req(not any(compare(before,after).values()),"SNAPSHOT_OR_SEQUENCE_DRIFT")
+        holder.stdin.write(b"ROLLBACK;\n\\q\n");holder.stdin.flush();holder.stdin.close()
+        req(holder.wait(timeout=15)==0,"SNAPSHOT_EXIT")
+        return archive,before
+    finally:
+        if holder.poll() is None:holder.terminate()
+        try:holder.wait(timeout=10)
+        except subprocess.TimeoutExpired:holder.kill();holder.wait(timeout=5)
+        holder.stdin.close();holder.stdout.close()
+
+def frame(head,archive,raw):
+    req(type(head) is str and re.fullmatch("[0-9a-f]{40}",head),"HEAD")
+    req(type(archive) is bytes and 5<len(archive)<=MAX_DUMP and archive.startswith(b"PGDMP"),"ARCHIVE")
+    parse(raw)
+    meta=cap.canonical({"head":head,"archive_sha256":sha(archive),"report_sha256":sha(raw),
+        "captured_utc":datetime.now(timezone.utc).isoformat()})
+    result=MAGIC+struct.pack(">II",len(meta),len(raw))+meta+raw+archive
+    req(len(result)<=MAX_FRAME,"FRAME_LIMIT")
+    return result
+
+def unframe(blob,head):
+    req(type(blob) is bytes and len(MAGIC)+8<len(blob)<=MAX_FRAME and blob.startswith(MAGIC),"FRAME")
+    m,n=struct.unpack(">II",blob[len(MAGIC):len(MAGIC)+8]);offset=len(MAGIC)+8
+    req(0<m<=4096 and 0<n<=MAX_REPORT and offset+m+n+5<len(blob),"FRAME_LENGTH")
+    meta=json.loads(blob[offset:offset+m].decode("ascii"),object_pairs_hook=cap.unique)
+    raw=blob[offset+m:offset+m+n];archive=blob[offset+m+n:]
+    req(type(meta) is dict and set(meta)=={"head","archive_sha256","report_sha256","captured_utc"}
+        and meta["head"]==head and sha(archive)==meta["archive_sha256"] and sha(raw)==meta["report_sha256"]
+        and archive.startswith(b"PGDMP") and len(archive)<=MAX_DUMP,"FRAME_INTEGRITY")
+    stamp=datetime.fromisoformat(meta["captured_utc"])
+    req(stamp.tzinfo is not None and stamp.utcoffset().total_seconds()==0,"FRAME_TIMESTAMP")
+    parse(raw)
+    return archive,raw
+
+def encrypt(age,plain,options,env,*,local_tty=False):
+    raw=checked([age,*options],payload=plain,env=env,limit=MAX_CIPHER,timeout=300,reason="AGE_ENCRYPT",local_tty=local_tty)
+    req(raw.startswith(b"age-encryption.org/v1\n"),"AGE_HEADER")
+    return raw
+
+def decrypt(age,cipher,options,env,*,local_tty=False):
+    req(type(cipher) is bytes and len(cipher)<=MAX_CIPHER and cipher.startswith(b"age-encryption.org/v1\n"),"AGE_HEADER")
+    return checked([age,"--decrypt",*options],payload=cipher,env=env,limit=MAX_FRAME,timeout=300,reason="AGE_DECRYPT",local_tty=local_tty)
+
+def persist(directory,cipher):
+    req(type(cipher) is bytes and 24<len(cipher)<=MAX_CIPHER
+        and cipher.startswith(b"age-encryption.org/v1\n"),"AGE_HEADER")
+    st=cap.private_dir(directory,os.geteuid())
+    fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    partial=".f3b4-"+secrets.token_hex(16)+".partial"
+    name="F3B4_backup_"+secrets.token_hex(16)+".age"
+    owned=False
+    try:
+        d=os.fstat(fd);req((d.st_dev,d.st_ino)==(st.st_dev,st.st_ino),"DIRECTORY_DRIFT")
+        f=os.open(partial,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+        owned=True
+        with os.fdopen(f,"wb") as stream:
+            stream.write(cipher);stream.flush();os.fsync(stream.fileno())
+            orig=os.fstat(stream.fileno())
+        with os.fdopen(os.open(partial,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd),"rb") as stream:
+            check=os.fstat(stream.fileno())
+            req(stat.S_ISREG(check.st_mode) and check.st_uid==os.geteuid()
+                and stat.S_IMODE(check.st_mode)==0o600 and check.st_nlink==1
+                and (check.st_dev,check.st_ino)==(orig.st_dev,orig.st_ino)
+                and stream.read(MAX_CIPHER+1)==cipher,"BACKUP_READBACK")
+        os.link(partial,name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
+        os.unlink(partial,dir_fd=fd);owned=False
+        final=os.stat(name,dir_fd=fd,follow_symlinks=False)
+        req((final.st_dev,final.st_ino)==(orig.st_dev,orig.st_ino) and final.st_nlink==1,"PUBLICATION")
+        os.fsync(fd)
+        current=directory.lstat()
+        req((current.st_dev,current.st_ino)==(st.st_dev,st.st_ino),"DIRECTORY_DRIFT")
+        return name
+    finally:
+        if owned:os.unlink(partial,dir_fd=fd)
+        os.close(fd)
+
+def native(head):
+    cap.preflight(head)
+    for name in ("frfinance_m18_15_f3b4_backup.py","frfinance_m18_15_f3b3a_catalog_capture.py","frfinance_m18_15_f3b2_semantic_review.py"):
+        rel="backend/scripts/"+name;p=cap.ROOT/rel
+        req(p.resolve(strict=True)==p and p.read_bytes()==subprocess.check_output(
+            [str(cap.PREFIX/"bin/git"),"show",head+":"+rel],timeout=15),"SOURCE_BLOB")
+    directory=cap.HOME/".local/share/fr-finance/dev-backups"
+    cap.private_dir(directory,os.geteuid())
+    tools={x:str(cap.PREFIX/"bin"/x) for x in ("psql","pg_dump","pg_restore","age")}
+    for tool in tools.values():req(Path(tool).is_file() and os.access(tool,os.X_OK),"TOOL_MISSING")
+    req(input("Confirme a autorizacao: "+APPROVAL+"\n").strip()==APPROVAL,"SPECIFIC_APPROVAL")
+    cap.preflight(head)
+    env={"HOME":str(cap.HOME),"PATH":str(cap.PREFIX/"bin"),"LC_ALL":"C","PGPASSFILE":"/dev/null",
+        "PGCONNECT_TIMEOUT":"5","PGOPTIONS":"-c default_transaction_read_only=on -c lock_timeout=5000 -c statement_timeout=120000"}
+    for tool in ("psql","pg_dump","pg_restore"):
+        ver=checked([tools[tool],"--version"],env=env,limit=256,reason="PG_CLIENT_VERSION").decode("ascii").strip()
+        req(re.fullmatch(re.escape(tool)+r" \(PostgreSQL\) 18(?:\.[0-9]+)?(?: .*)?",ver),"PG18_CLIENT")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error",getpass.GetPassWarning)
+        pw=getpass.getpass("Senha PostgreSQL local (oculta): ")
+    req(bool(pw),"EMPTY_PASSWORD")
+    env["PGPASSWORD"]=pw
+    psql=[tools["psql"],"-X","-w","-qAt","-v","ON_ERROR_STOP=1","-h","127.0.0.1","-p","5433","-U","frc_ai_owner","-d",SOURCE]
+    dump=[tools["pg_dump"],"-h","127.0.0.1","-p","5433","-U","frc_ai_owner"]
+    try:
+        archive,raw=snapshot_backup(psql,dump,"termux",env)
+    finally:
+        env.pop("PGPASSWORD",None);del pw
+    checked([tools["pg_restore"],"--list"],payload=archive,env=env,limit=MAX_REPORT,reason="ARCHIVE_TOC",toc_only=True)
+    cap.preflight(head)
+    plain=frame(head,archive,raw)
+    # age itself obtains the passphrase from the controlling tty. No
+    # passphrase is accepted as an argument, environment variable or file.
+    print("F3B4_AGE=ENTER_PASSPHRASE_LOCALLY",flush=True)
+    cipher=encrypt(tools["age"],plain,["--passphrase"],env,local_tty=True)
+    print("F3B4_AGE=CONFIRM_DECRYPT_LOCALLY",flush=True)
+    verified=decrypt(tools["age"],cipher,[],env,local_tty=True)
+    req(verified==plain and unframe(verified,head)==(archive,raw),"ENCRYPTED_READBACK")
+    cap.preflight(head)
+    name=persist(directory,cipher)
+    print("F3B4_BACKUP="+name)
+    print("F3B4_BACKUP_CUSTODY=0600_ENCRYPTED_READBACK_PASS")
+    print("F3B4_TABLES="+str(len(parse(raw)["data"])))
+    print("F3B4_SEQUENCE_STABILITY=BRACKETED_NOT_WRITE_FREEZE")
+    print("F3B4_RESTORE=NOT_EXECUTED")
+    print("F3B4_DB_WRITES=NONE")
+
+def ci(cid,work,head,age,keygen):
+    req(os.environ.get("GITHUB_ACTIONS")=="true" and os.geteuid()!=0
+        and re.fullmatch("[0-9a-f]{64}",cid),"CI_ONLY")
+    req(work.resolve(strict=True)==work and work.parent==Path("/tmp")
+        and work.name.startswith("frfinance-f2b-integrated-ci-"),"CI_WORK")
+    inspect=checked(["docker","inspect","-f",'{{.HostConfig.NetworkMode}}|{{.HostConfig.Privileged}}|{{.Config.Image}}|{{json .HostConfig.PortBindings}}',cid],
+        reason="CI_INSPECT",limit=4096).decode().strip()
+    req(inspect in ("none|false|postgres:18|{}","none|false|postgres:18|null"),"CI_CONTAINER")
+    prefix=["docker","exec","-i","-u","postgres",cid]
+    psql=[*prefix,"psql","-X","-w","-qAt","-v","ON_ERROR_STOP=1","-p","5433","-d",CI_DB]
+    dump=[*prefix,"pg_dump","-p","5433"]
+    def sql(value):
+        checked(psql,payload=value.encode(),reason="CI_SQL")
+    sql("""BEGIN READ WRITE;
+CREATE TABLE public.f3b4_ci_identity (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, value text NOT NULL);
+INSERT INTO public.f3b4_ci_identity(value) VALUES ('alpha'),('beta');
+ALTER TABLE public.f3b4_ci_identity OWNER TO frc_ai_auth;
+ALTER TABLE public.f3b4_ci_identity ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.f3b4_ci_identity FORCE ROW LEVEL SECURITY;
+CREATE POLICY f3b4_ci_deny ON public.f3b4_ci_identity TO frc_ai_app USING (false);
+GRANT SELECT ON public.f3b4_ci_identity TO frc_ai_app;
+COMMIT;""")
+    archive,before=snapshot_backup(psql,dump,"ci",None,during=lambda:sql(
+        "BEGIN READ WRITE; UPDATE public.f3b4_ci_identity SET value='writer-after-snapshot' WHERE id=1; COMMIT;"))
+    live=report(psql,"ci",None)
+    req(compare(before,live)=={"context":0,"catalog":0,"data":1,"sequences":0},"CI_SHARED_SNAPSHOT")
+    print("F3B4_CI_SHARED_SNAPSHOT=PASS")
+    plain=frame(head,archive,before)
+    key=work/"f3b4-ci-key"
+    req(not key.exists(),"CI_KEY_EXISTS")
+    checked([keygen,"-o",str(key)],reason="CI_KEYGEN")
+    recipient=checked([keygen,"-y",str(key)],reason="CI_RECIPIENT").decode().strip()
+    req(recipient.startswith("age1"),"CI_RECIPIENT")
+    cipher=encrypt(age,plain,["--recipient",recipient],None)
+    restored=decrypt(age,cipher,["--identity",str(key)],None)
+    req(restored==plain and unframe(restored,head)==(archive,before),"CI_AGE_ROUNDTRIP")
+    rc,_=run([age,"--decrypt","--identity",str(key)],payload=cipher[:-16],limit=MAX_FRAME)
+    req(rc!=0,"CI_TRUNCATED_CIPHER")
+    print("F3B4_CI_ENCRYPTION=PASS_TAMPER_REJECTED")
+    sql("BEGIN READ WRITE; INSERT INTO public.f3b4_ci_identity(value) VALUES ('sequence-advance'); COMMIT;")
+    changed=report(psql,"ci",None)
+    req(compare(before,changed)["sequences"]==1,"CI_SEQUENCE_ADVANCE")
+    restore=restore_args(["docker","exec","-i","-u","postgres","-e",
+        "PGOPTIONS=-c default_transaction_read_only=off -c statement_timeout=120000",cid,"pg_restore","-p","5433"])
+    rc,_=run(restore,payload=archive[:len(archive)//2],limit=MAX_REPORT,timeout=180)
+    req(rc!=0 and not any(compare(changed,report(psql,"ci",None)).values()),"CI_RESTORE_ROLLBACK")
+    print("F3B4_CI_RESTORE_ROLLBACK=PASS")
+    checked(restore,payload=archive,limit=MAX_REPORT,timeout=180,reason="CI_RESTORE")
+    req(not any(compare(before,report(psql,"ci",None)).values()),"CI_RESTORED_EQUIVALENCE")
+    print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
+    print("F3B4_CI_ONLY=PASS")
+
+def main(args):
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0));os.umask(0o077)
+    if args==["--review"]:
+        print("F3B4_NATIVE_BACKUP=REQUIRES_APPROVED_SHA_AND_AUTHORIZATION")
+        print("F3B4_ORACLE_RESTORE=NOT_IMPLEMENTED")
+    elif len(args)==3 and args[:2]==["--termux-backup","--expected-head"]:native(args[2])
+    elif len(args)==6 and args[0]=="--ci":ci(args[1],Path(args[2]),args[3],args[4],args[5])
+    else:raise Blocked("MODE")
+    return 0
+
+if __name__=="__main__":
+    try:rc=main(sys.argv[1:])
+    except BaseException as e:
+        print("F3B4_BLOCKED="+type(e).__name__)
+        if isinstance(e,RuntimeError) and re.fullmatch("[A-Z0-9_]{1,100}",str(e)):print("F3B4_REASON="+str(e))
+        rc=1
+    print("F3B4_AUTHORITY=TERMUX_UNCHANGED")
+    print("F3B4_PRODUCTION=BLOCKED")
+    sys.exit(rc)
