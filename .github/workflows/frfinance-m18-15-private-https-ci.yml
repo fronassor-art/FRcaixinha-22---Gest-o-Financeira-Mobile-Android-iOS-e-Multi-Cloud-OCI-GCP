@@ -326,3 +326,12 @@ jobs:
           set -euo pipefail
           python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r18.py -v
           grep -Fx 'F3B4_R18_CI_LIVE_ROLE_BOUNDARY_ROLLBACK=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3C exact source delta and private deployment transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3_deployment_trial.py -v
+          python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b3c_delivery as d;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=d.source_blobs(pathlib.Path.cwd(),h,"/usr/bin/git",definitions="deploy");assert d.decode_bundle(d.bundle(h,f,definitions="deploy"),h,definitions="deploy")==f;print("F3C_DEPLOY_CI_BUNDLE=22_OF_22_PASS")'
+          sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f3_deployment_trial.py --ci-source-layer | tee /tmp/frfinance-f3c-source-layer.txt
+          grep -Fx 'F3C_CI_SOURCE_OVERLAY_ROLLBACK=PASS' /tmp/frfinance-f3c-source-layer.txt
