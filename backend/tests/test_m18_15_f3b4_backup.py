@@ -98,6 +98,47 @@ class Backup(unittest.TestCase):
                 with self.assertRaises(FileExistsError):m.persist(p,b"age-encryption.org/v1\nnew ciphertext")
             self.assertEqual((p/name).read_bytes(),b"old")
             self.assertEqual(len(list(p.iterdir())),1)
+    def test_android_missing_link_publication(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(m.os,"link",None):
+            p=Path(d);cipher=b"age-encryption.org/v1\nAndroid synthetic ciphertext"
+            name=m.persist(p,cipher)
+            self.assertEqual((p/name).read_bytes(),cipher)
+            self.assertEqual((p/name).stat().st_mode&0o777,0o600)
+            self.assertEqual((p/name).stat().st_nlink,1)
+            self.assertEqual(list(p.iterdir()),[p/name])
+    def test_android_missing_link_collision(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(m.os,"link",None):
+            p=Path(d);name="F3B4_backup_"+"a"*32+".age";(p/name).write_bytes(b"old")
+            with patch.object(m.secrets,"token_hex",return_value="a"*32):
+                with self.assertRaises(FileExistsError):
+                    m.persist(p,b"age-encryption.org/v1\nnew ciphertext")
+            self.assertEqual((p/name).read_bytes(),b"old")
+            self.assertEqual(list(p.iterdir()),[p/name])
+    def test_android_missing_link_unsupported_libc(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(m.os,"link",None), patch("ctypes.CDLL",return_value=object()):
+            p=Path(d)
+            with self.assertRaisesRegex(m.Blocked,"ATOMIC_NOREPLACE_UNAVAILABLE"):
+                m.persist(p,b"age-encryption.org/v1\nnew ciphertext")
+            self.assertEqual(list(p.iterdir()),[])
+    def test_android_missing_link_symlink_collision(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(m.os,"link",None):
+            p=Path(d);target=p/"protected";target.write_bytes(b"old")
+            name=p/("F3B4_backup_"+"a"*32+".age");name.symlink_to(target)
+            with patch.object(m.secrets,"token_hex",return_value="a"*32):
+                with self.assertRaises(FileExistsError):
+                    m.persist(p,b"age-encryption.org/v1\nnew ciphertext")
+            self.assertTrue(name.is_symlink());self.assertEqual(target.read_bytes(),b"old")
+            self.assertEqual(set(p.iterdir()),{target,name})
+    def test_publication_preflight_native_fallback(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(m.os,"link",None):
+            p=Path(d);m.publication_preflight(p)
+            self.assertEqual(list(p.iterdir()),[])
+    def test_publication_preflight_blocks_before_capture(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(m.os,"link",None), patch("ctypes.CDLL",return_value=object()):
+            p=Path(d)
+            with self.assertRaisesRegex(m.Blocked,"ATOMIC_NOREPLACE_UNAVAILABLE"):
+                m.publication_preflight(p)
+            self.assertEqual(list(p.iterdir()),[])
     def test_ci_guard(self):
         with patch.dict(os.environ,{"GITHUB_ACTIONS":"false"}):
             with self.assertRaises(m.Blocked):m.ci("a"*64,Path("/tmp"),HEAD,"age","age-keygen")

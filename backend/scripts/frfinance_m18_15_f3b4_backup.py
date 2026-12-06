@@ -255,6 +255,62 @@ def decrypt(age,cipher,options,env,*,local_tty=False):
     req(type(cipher) is bytes and len(cipher)<=MAX_CIPHER and cipher.startswith(b"age-encryption.org/v1\n"),"AGE_HEADER")
     return checked([age,"--decrypt",*options],payload=cipher,env=env,limit=MAX_FRAME,timeout=300,reason="AGE_DECRYPT",local_tty=local_tty)
 
+def publish_noreplace(fd,partial,name):
+    """Atomic publication without replacing an existing backup.
+
+    Android Python can omit os.link (observed in native Termux 3.14.10).
+    Use libc renameat2(RENAME_NOREPLACE), not os.rename/os.replace and not a
+    check-then-rename race. If the kernel/libc/filesystem cannot guarantee
+    no replacement, fail closed before reading the authoritative database.
+    """
+    link=getattr(os,"link",None)
+    if callable(link):
+        link(partial,name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
+        os.unlink(partial,dir_fd=fd)
+        return
+    import ctypes
+    import errno
+    try:
+        fn=ctypes.CDLL(None,use_errno=True).renameat2
+    except AttributeError:
+        raise Blocked("ATOMIC_NOREPLACE_UNAVAILABLE") from None
+    fn.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+    fn.restype=ctypes.c_int
+    ctypes.set_errno(0)
+    if fn(fd,os.fsencode(partial),fd,os.fsencode(name),1)!=0:
+        error=ctypes.get_errno()
+        if error==errno.EEXIST:raise FileExistsError(error,"BACKUP_NAME_COLLISION")
+        if error in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):
+            raise Blocked("ATOMIC_NOREPLACE_UNAVAILABLE")
+        raise OSError(error,"ATOMIC_NOREPLACE_FAILED")
+
+
+def publication_preflight(directory):
+    """Synthetic ciphertext only, on the same filesystem, before SQL."""
+    import tempfile
+    fixture=b"age-encryption.org/v1\nF3B4 synthetic publication preflight"
+    cap.private_dir(directory,os.geteuid())
+    with tempfile.TemporaryDirectory(prefix="f3b4-compat-",dir=directory) as tmp:
+        path=Path(tmp)
+        name=persist(path,fixture)
+        req((path/name).read_bytes()==fixture and len(list(path.iterdir()))==1,
+            "PUBLICATION_PREFLIGHT_READBACK")
+        # Exercise collision behavior on the actual filesystem, without
+        # touching an existing operator backup.
+        fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            partial=".f3b4-collision-probe.partial"
+            f=os.open(partial,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+            with os.fdopen(f,"wb") as stream:
+                stream.write(b"synthetic collision");stream.flush();os.fsync(stream.fileno())
+            try:publish_noreplace(fd,partial,name)
+            except FileExistsError:pass
+            else:raise Blocked("PUBLICATION_COLLISION_ACCEPTED")
+            req((path/name).read_bytes()==fixture,"PUBLICATION_COLLISION_CHANGED")
+        finally:os.close(fd)
+    print("F3B4_PUBLICATION_PREFLIGHT=PASS_ATOMIC_NOREPLACE",flush=True)
+
+
 def persist(directory,cipher):
     req(type(cipher) is bytes and 24<len(cipher)<=MAX_CIPHER
         and cipher.startswith(b"age-encryption.org/v1\n"),"AGE_HEADER")
@@ -276,8 +332,7 @@ def persist(directory,cipher):
                 and stat.S_IMODE(check.st_mode)==0o600 and check.st_nlink==1
                 and (check.st_dev,check.st_ino)==(orig.st_dev,orig.st_ino)
                 and stream.read(MAX_CIPHER+1)==cipher,"BACKUP_READBACK")
-        os.link(partial,name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
-        os.unlink(partial,dir_fd=fd);owned=False
+        publish_noreplace(fd,partial,name);owned=False
         final=os.stat(name,dir_fd=fd,follow_symlinks=False)
         req((final.st_dev,final.st_ino)==(orig.st_dev,orig.st_ino) and final.st_nlink==1,"PUBLICATION")
         os.fsync(fd)
@@ -285,8 +340,11 @@ def persist(directory,cipher):
         req((current.st_dev,current.st_ino)==(st.st_dev,st.st_ino),"DIRECTORY_DRIFT")
         return name
     finally:
-        if owned:os.unlink(partial,dir_fd=fd)
-        os.close(fd)
+        try:
+            if owned:
+                try:os.unlink(partial,dir_fd=fd)
+                except FileNotFoundError:pass
+        finally:os.close(fd)
 
 def native(head):
     cap.preflight(head)
@@ -299,6 +357,7 @@ def native(head):
     tools={x:str(cap.PREFIX/"bin"/x) for x in ("psql","pg_dump","pg_restore","age")}
     for tool in tools.values():req(Path(tool).is_file() and os.access(tool,os.X_OK),"TOOL_MISSING")
     req(input("Confirme a autorizacao: "+APPROVAL+"\n").strip()==APPROVAL,"SPECIFIC_APPROVAL")
+    publication_preflight(directory)
     cap.preflight(head)
     env={"HOME":str(cap.HOME),"PATH":str(cap.PREFIX/"bin"),"LC_ALL":"C","PGPASSFILE":"/dev/null",
         "PGCONNECT_TIMEOUT":"5","PGOPTIONS":"-c default_transaction_read_only=on -c lock_timeout=5000 -c statement_timeout=120000"}
@@ -477,6 +536,8 @@ if __name__=="__main__":
     try:rc=main(sys.argv[1:])
     except BaseException as e:
         print("F3B4_BLOCKED="+type(e).__name__)
+        if isinstance(e,OSError) and isinstance(e.errno,int):print("F3B4_OS_ERRNO="+str(e.errno))
+        if isinstance(e,AttributeError) and isinstance(e.name,str) and re.fullmatch("[A-Za-z_][A-Za-z0-9_]*",e.name):print("F3B4_ATTRIBUTE="+e.name)
         if isinstance(e,RuntimeError) and re.fullmatch("[A-Z0-9_]{1,100}",str(e)):print("F3B4_REASON="+str(e))
         rc=1
     print("F3B4_AUTHORITY=TERMUX_UNCHANGED")
