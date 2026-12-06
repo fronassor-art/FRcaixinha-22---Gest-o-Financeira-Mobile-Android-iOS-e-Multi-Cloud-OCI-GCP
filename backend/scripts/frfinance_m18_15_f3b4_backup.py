@@ -312,7 +312,7 @@ def publication_preflight(directory):
 
 
 def persist(directory,cipher,*,kind="backup"):
-    req(kind in ("backup","catalog_review"),"PUBLICATION_KIND")
+    req(kind in ("backup","catalog_review","recovery_review"),"PUBLICATION_KIND")
     req(type(cipher) is bytes and 24<len(cipher)<=MAX_CIPHER
         and cipher.startswith(b"age-encryption.org/v1\n"),"AGE_HEADER")
     st=cap.private_dir(directory,os.geteuid())
@@ -762,6 +762,15 @@ END $r15role$;
     sql("BEGIN READ WRITE; DROP TABLE public.f3b4_r15_child; DROP TABLE public.f3b4_r15_parent; COMMIT;")
     req(not any(compare(initial,report(psql,"ci",None)).values()),"R15_CI_FIXTURE_CLEANUP")
     print("F3B4_R15_CI_DATA_ONLY_RLS_RECOVERY=PASS")
+    # R16 fingerprint/metadata capture in the same existing disposable PG18.
+    import frfinance_m18_15_f3b4_r16_catalog as loadmeta
+    raw=checked(psql,payload=loadmeta.sql("ci").encode(),limit=loadmeta.LIMIT,timeout=180,reason="R16_CI_QUERY")
+    captured,metadata,role=loadmeta.parse(raw)
+    req(captured==parse(report(psql,"ci",None)) and set(metadata)==set(captured["data"])
+        and role["name"]=="postgres" and role["superuser"],"R16_CI_FINGERPRINT")
+    req(metadata["f3b4_ci_identity"]["force"] and
+        any(c[0]=="id" and c[2]=="d" for c in metadata["f3b4_ci_identity"]["columns"]),"R16_CI_METADATA")
+    print("F3B4_R16_CI_READONLY_METADATA_FINGERPRINTS=PASS")
 
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")

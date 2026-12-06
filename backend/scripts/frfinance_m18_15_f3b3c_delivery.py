@@ -57,6 +57,12 @@ BASE_PINS={
 FILES=frozenset(BASE_PINS)|{MAIN,SELF,OP}
 DEFINITION_FILES=FILES|{STEM+"f3b4_r9.py"}
 DEFINITION_APPROVAL="AUTORIZO_F3B4_R10_CATALOGO_READONLY_E6"
+RECOVERY_APPROVAL="AUTORIZO_F3B4_R16_LEITURA_FINGERPRINTS_E6"
+RECOVERY_FILES=DEFINITION_FILES|{STEM+n for n in ("f3b4_backup.py","f3b4_r1.py","f3b4_r2.py","f3b4_r16_catalog.py")}
+
+def scope_for(definitions):
+    req(definitions is False or definitions is True or definitions=="recovery","DELIVERY_MODE")
+    return RECOVERY_FILES if definitions=="recovery" else (DEFINITION_FILES if definitions else FILES)
 MAX_BUNDLE=1024*1024
 MAX_REPORT=8*1024*1024
 MAX_FRAME=2*MAX_REPORT+8192
@@ -102,7 +108,7 @@ def hexhead(head):
 
 def bundle(head,files,*,definitions=False):
     hexhead(head)
-    scope=DEFINITION_FILES if definitions else FILES
+    scope=scope_for(definitions)
     req(set(files)==scope,"FILE_SCOPE")
     d={"head":head,"files":{n:{"git_blob":blob(v),"sha256":hashlib.sha256(v).hexdigest(),
         "data":b64(v)} for n,v in files.items()}}
@@ -111,7 +117,7 @@ def bundle(head,files,*,definitions=False):
     return raw
 
 def decode_bundle(raw,head,*,definitions=False):
-    scope=DEFINITION_FILES if definitions else FILES
+    scope=scope_for(definitions)
     hexhead(head)
     req(type(raw) is bytes and 0<len(raw)<=MAX_BUNDLE,"BUNDLE_SIZE")
     d=json.loads(raw.decode("ascii"),object_pairs_hook=unique)
@@ -176,6 +182,10 @@ def failure_reason(raw,default):
     return default
 
 def protocol(remote,definitions):
+    if definitions=="recovery":
+        markers=tuple(x.replace("F3B3C_","F3B4_R16_").replace("CATALOG_CAPTURE_REVIEW_REQUIRED","RECOVERY_READONLY_REVIEW_REQUIRED").replace("APPLICATION_ROWS=NOT_READ","APPLICATION_ROWS=FINGERPRINTS_ONLY") for x in SUPERVISOR)
+        outer=tuple(x.replace("F3B3C_","F3B4_R16_").replace("16_OF_16","21_OF_21") for x in REMOTE)
+        return markers+(outer if remote else ()),"F3B4_R16_ORACLE_PRIVATE_REPORT="
     if not definitions:return SUPERVISOR+(REMOTE if remote else ()),PRIVATE
     markers=tuple(x.replace("F3B3C_","F3B4_R10_") for x in SUPERVISOR)
     outer=tuple(x.replace("F3B3C_","F3B4_R10_").replace("16_OF_16","17_OF_17") for x in REMOTE)
@@ -205,7 +215,7 @@ def source_blobs(root,head,git,*,definitions=False):
     req(cmd("rev-parse","HEAD").decode().strip()==head
         and not cmd("status","--porcelain","--untracked-files=no"),"SOURCE_HEAD")
     files={}
-    for n in sorted(DEFINITION_FILES if definitions else FILES):
+    for n in sorted(scope_for(definitions)):
         rel="backend/scripts/"+n
         p=root/rel
         req(p.resolve(strict=True)==p and p.is_file(),"SOURCE_FILE")
@@ -277,8 +287,8 @@ def remote(head,raw,*,definitions=False):
                 with p.open("xb") as f:f.write(value)
                 p.chmod(0o400)
                 req(p.read_bytes()==value,"STAGED_BLOB")
-            rc,out=bounded(["/usr/bin/python3","-I","-B","-S",str(work/MAIN),"--oracle-definitions-private" if definitions else "--oracle-granular-private"],
-                payload=((DEFINITION_APPROVAL if definitions else APPROVAL)+"\n").encode(),limit=MAX_FRAME,timeout=600,group=True)
+            rc,out=bounded(["/usr/bin/python3","-I","-B","-S",str(work/MAIN),"--oracle-recovery-private" if definitions=="recovery" else ("--oracle-definitions-private" if definitions else "--oracle-granular-private")],
+                payload=((RECOVERY_APPROVAL if definitions=="recovery" else (DEFINITION_APPROVAL if definitions else APPROVAL))+"\n").encode(),limit=MAX_FRAME,timeout=600,group=True)
             req(rc==0,failure_reason(out,"SUPERVISOR_EXIT"))
             raw_report=report(out,rc,remote=False,definitions=definitions)
         # Verify there is no remaining process or workspace before removing
@@ -299,7 +309,7 @@ def ssh_capture(dest,head,payload,source,*,definitions=False):
     rc,_=bounded(["/usr/bin/ssh-keygen","-F",dest,"-f",str(KNOWN)],limit=16384,timeout=10)
     req(rc==0,"KNOWN_HOST")
     with socket.create_connection((dest,22),timeout=12):pass
-    command="sudo -n /usr/bin/python3 -I -B -u -c "+shlex.quote(source.decode("utf-8"))+(" --remote-definitions " if definitions else " --remote ")+head
+    command="sudo -n /usr/bin/python3 -I -B -u -c "+shlex.quote(source.decode("utf-8"))+(" --remote-recovery " if definitions=="recovery" else (" --remote-definitions " if definitions else " --remote "))+head
     argv=["/usr/bin/ssh","-F","/dev/null","-T","-o","StrictHostKeyChecking=yes",
         "-o","UserKnownHostsFile="+str(KNOWN),"-o","GlobalKnownHostsFile=/dev/null",
         "-o","IdentitiesOnly=yes","-o","PreferredAuthentications=publickey",
@@ -326,7 +336,7 @@ def debian(head,raw,*,definitions=False):
     def once(dest):
         req(not attempts,"SSH_REPEAT")
         attempts.append(True)
-        try:captured.append(ssh_capture(dest,head,payload,files[SELF],definitions=True) if definitions else ssh_capture(dest,head,payload,files[SELF]))
+        try:captured.append(ssh_capture(dest,head,payload,files[SELF],definitions=definitions) if definitions else ssh_capture(dest,head,payload,files[SELF]))
         except BaseException as e:
             errors.append(str(e) if isinstance(e,Blocked) and re.fullmatch("[A-Z0-9_]{1,100}",str(e)) else "SSH_CAPTURE_FAILED")
             raise
@@ -387,12 +397,12 @@ def native(head):
 def main(args):
     if len(args)==3 and args[:2]==["--termux","--expected-head"]:
         native(hexhead(args[2]))
-    elif len(args)==2 and args[0] in ("--debian","--debian-definitions"):
+    elif len(args)==2 and args[0] in ("--debian","--debian-definitions","--debian-recovery"):
         if args[0]=="--debian":debian(hexhead(args[1]),sys.stdin.buffer.read(2*MAX_BUNDLE+1))
-        else:debian(hexhead(args[1]),sys.stdin.buffer.read(2*MAX_BUNDLE+1),definitions=True)
-    elif len(args)==2 and args[0] in ("--remote","--remote-definitions"):
+        else:debian(hexhead(args[1]),sys.stdin.buffer.read(2*MAX_BUNDLE+1),definitions="recovery" if args[0]=="--debian-recovery" else True)
+    elif len(args)==2 and args[0] in ("--remote","--remote-definitions","--remote-recovery"):
         if args[0]=="--remote":remote(hexhead(args[1]),sys.stdin.buffer.read(MAX_BUNDLE+1))
-        else:remote(hexhead(args[1]),sys.stdin.buffer.read(MAX_BUNDLE+1),definitions=True)
+        else:remote(hexhead(args[1]),sys.stdin.buffer.read(MAX_BUNDLE+1),definitions="recovery" if args[0]=="--remote-recovery" else True)
     elif len(args)==2 and args[0]=="--ci-bundle":
         req(os.environ.get("GITHUB_ACTIONS")=="true","CI_ONLY")
         head=hexhead(args[1]);files=source_blobs(Path.cwd(),head,"/usr/bin/git")
@@ -406,7 +416,7 @@ def interrupted(signum,frame):
 
 # All private modes share one lifecycle policy. A successful private
 # invocation emits only the already validated wire from main(), at both hops.
-PRIVATE_MODES=frozenset(("--remote","--debian","--remote-definitions","--debian-definitions"))
+PRIVATE_MODES=frozenset(("--remote","--debian","--remote-definitions","--debian-definitions","--remote-recovery","--debian-recovery"))
 
 def entrypoint(args):
     mode=args[0] if args else ""

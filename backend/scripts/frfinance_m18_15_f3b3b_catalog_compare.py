@@ -196,7 +196,10 @@ def namespace(work,parent_net,parent_mount,*,granular=False,restore_operation=No
     if granular:
         import frfinance_m18_15_f3b3c_catalog_diagnosis as diag
         from frfinance_m18_15_f3b3c_delivery import bounded
-        if definitions:
+        if definitions=="recovery":
+            import frfinance_m18_15_f3b4_r16_catalog as diag
+            report_limit=diag.LIMIT
+        elif definitions:
             import frfinance_m18_15_f3b4_r9 as diag
             report_limit=diag.LIMIT
         else:report_limit=diag.MAX_REPORT
@@ -298,7 +301,7 @@ def capture_oracle_checked(r8,*,granular,report_limit,parse,run_bounded,definiti
             work=Path(t);work.chmod(0o711)
             cmd=["unshare","--net","--mount","--pid","--fork","--kill-child=SIGKILL",
                 "--mount-proc","--propagation","private","/usr/bin/python3","-I","-B","-S",
-                str(Path(__file__).resolve()),("--namespace-definitions" if definitions else "--namespace-granular") if granular else "--namespace",str(work),
+                str(Path(__file__).resolve()),("--namespace-recovery" if definitions=="recovery" else ("--namespace-definitions" if definitions else "--namespace-granular")) if granular else "--namespace",str(work),
                 os.readlink("/proc/self/ns/net"),os.readlink("/proc/self/ns/mnt")]
             if granular:
                 rc,output=run_bounded(cmd,env=r8.ENV,limit=report_limit*2+8192,timeout=240,group=True)
@@ -331,7 +334,12 @@ def run_oracle(*,granular=False,definitions=False):
     if granular:
         import frfinance_m18_15_f3b3c_catalog_diagnosis as diag
         from frfinance_m18_15_f3b3c_delivery import APPROVAL as granular_approval, bounded
-        if definitions:
+        if definitions=="recovery":
+            from frfinance_m18_15_f3b3c_delivery import RECOVERY_APPROVAL
+            import frfinance_m18_15_f3b4_r16_catalog as diag
+            approval=RECOVERY_APPROVAL
+            report_limit=diag.LIMIT
+        elif definitions:
             from frfinance_m18_15_f3b3c_delivery import DEFINITION_APPROVAL
             import frfinance_m18_15_f3b4_r9 as diag
             approval=DEFINITION_APPROVAL
@@ -360,11 +368,11 @@ def run_oracle(*,granular=False,definitions=False):
     if granular:print("F3B3B_EXISTING_PEER_MAPPING=PASS",flush=True)
     # This line MUST be captured by the exact verified transport, never
     # streamed into the operator chat or terminal. The key stays in Termux.
-    prefix="F3B4_R10" if definitions else ("F3B3C" if granular else "F3B3B")
+    prefix="F3B4_R16" if definitions=="recovery" else ("F3B4_R10" if definitions else ("F3B3C" if granular else "F3B3B"))
     print(prefix+"_ORACLE_PRIVATE_REPORT="+raw.hex(),flush=True)
     print(prefix+"_ORACLE_PRESERVED=PASS",flush=True)
-    print(prefix+"_ORACLE_RESULT=CATALOG_CAPTURE_REVIEW_REQUIRED",flush=True)
-    print(prefix+"_APPLICATION_ROWS=NOT_READ",flush=True)
+    print(prefix+("_ORACLE_RESULT=RECOVERY_READONLY_REVIEW_REQUIRED" if definitions=="recovery" else "_ORACLE_RESULT=CATALOG_CAPTURE_REVIEW_REQUIRED"),flush=True)
+    print(prefix+("_APPLICATION_ROWS=FINGERPRINTS_ONLY" if definitions=="recovery" else "_APPLICATION_ROWS=NOT_READ"),flush=True)
     print(prefix+"_DB_WRITES=NONE",flush=True)
     print(prefix+"_PRODUCTION=BLOCKED",flush=True)
 
@@ -403,14 +411,14 @@ def main(args):
         got=raw.decode("ascii").rstrip("\n")
         req(config_matches("unix_socket_permissions","0700",got)==(args[1]=="accept"),"CI_EXPECTATION")
         print("F3B3B_SOCKET_MODE_CI_"+args[1].upper()+"=PASS")
-    elif args in (["--oracle-capture-private"],["--oracle-granular-private"],["--oracle-definitions-private"]):
+    elif args in (["--oracle-capture-private"],["--oracle-granular-private"],["--oracle-definitions-private"],["--oracle-recovery-private"]):
         def interrupted(signum,frame):
             raise KeyboardInterrupt("F3B3B_INTERRUPTED")
         for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
             signal.signal(sig,interrupted)
-        run_oracle(granular=args!=["--oracle-capture-private"],definitions=args==["--oracle-definitions-private"])
-    elif len(args)==4 and args[0] in ("--namespace","--namespace-granular","--namespace-definitions"):
-        namespace(Path(args[1]),args[2],args[3],granular=args[0]!="--namespace",definitions=args[0]=="--namespace-definitions")
+        run_oracle(granular=args!=["--oracle-capture-private"],definitions="recovery" if args==["--oracle-recovery-private"] else args==["--oracle-definitions-private"])
+    elif len(args)==4 and args[0] in ("--namespace","--namespace-granular","--namespace-definitions","--namespace-recovery"):
+        namespace(Path(args[1]),args[2],args[3],granular=args[0]!="--namespace",definitions="recovery" if args[0]=="--namespace-recovery" else args[0]=="--namespace-definitions")
     else:raise Blocked("MODE")
     return 0
 
