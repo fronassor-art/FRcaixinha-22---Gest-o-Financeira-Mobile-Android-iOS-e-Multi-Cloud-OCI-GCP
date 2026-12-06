@@ -519,6 +519,30 @@ COMMIT;""")
     protected.execute(a,report_expected,lambda:report(psql,"ci",None),
         lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="CI_R6_RESTORE"))
     print("F3B4_R6_CI_TRANSPORT_RESTORE=PASS")
+    # Definition-level evidence from the same existing PG18 fixture.
+    import frfinance_m18_15_f3b4_r9 as definitions
+    def detail():
+        return checked(psql,payload=definitions.sql("ci").encode(),limit=definitions.LIMIT,
+            reason="R9_CI_CATALOG")
+    original=detail()
+    sql("""BEGIN READ WRITE;
+ALTER TABLE public.f3b4_ci_identity ADD CONSTRAINT f3b4_r9_check CHECK (id>0) NOT VALID;
+ALTER TABLE public.f3b4_ci_identity NO FORCE ROW LEVEL SECURITY;
+ALTER POLICY f3b4_ci_deny ON public.f3b4_ci_identity USING (true);
+COMMIT;""")
+    try:
+        review=definitions.review(original,detail())
+        req(review["counts"]["constraints"]=={"candidate_only":1}
+            and review["counts"]["relations"]=={"candidate_rls_weaker":1}
+            and review["counts"]["policies"]=={"definition_changed":1},"R9_CI_DEFINITION_DELTA")
+    finally:
+        sql("""BEGIN READ WRITE;
+ALTER TABLE public.f3b4_ci_identity DROP CONSTRAINT f3b4_r9_check;
+ALTER TABLE public.f3b4_ci_identity FORCE ROW LEVEL SECURITY;
+ALTER POLICY f3b4_ci_deny ON public.f3b4_ci_identity USING (false);
+COMMIT;""")
+    req(not any(definitions.review(original,detail())["counts"].values()),"R9_CI_CLEANUP")
+    print("F3B4_R9_CI_DEFINITION_REVIEW=PASS")
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
 
