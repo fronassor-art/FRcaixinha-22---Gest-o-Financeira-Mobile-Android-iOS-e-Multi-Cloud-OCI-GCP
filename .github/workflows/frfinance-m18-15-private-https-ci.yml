@@ -335,3 +335,6 @@ jobs:
           python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b3c_delivery as d;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=d.source_blobs(pathlib.Path.cwd(),h,"/usr/bin/git",definitions="deploy");assert d.decode_bundle(d.bundle(h,f,definitions="deploy"),h,definitions="deploy")==f;print("F3C_DEPLOY_CI_BUNDLE=22_OF_22_PASS")'
           sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f3_deployment_trial.py --ci-source-layer | tee /tmp/frfinance-f3c-source-layer.txt
           grep -Fx 'F3C_CI_SOURCE_OVERLAY_ROLLBACK=PASS' /tmp/frfinance-f3c-source-layer.txt
+
+      - name: F3D source-only transaction and durable rollback journal
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_source_install.py -v
