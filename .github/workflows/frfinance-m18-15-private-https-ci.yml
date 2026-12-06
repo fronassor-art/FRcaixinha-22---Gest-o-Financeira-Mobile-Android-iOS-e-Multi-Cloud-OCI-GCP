@@ -401,3 +401,15 @@ jobs:
           command -v age-keygen
           python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r23_wal.py -v 2>&1 | tee "$RUNNER_TEMP/r23-wal.txt"
           grep -Fx 'R23_CI_REAL_AGE_CUSTODY=PASS' "$RUNNER_TEMP/r23-wal.txt"
+
+      - name: R24 authenticated envelope and encrypted PG18 WAL replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r24.py -v
+          bash -n backend/scripts/frfinance_m18_15_f3b4_r24_pitr_ci.sh
+          printf 'FROM postgres:18\nRUN apt-get update -qq && apt-get install -y --no-install-recommends python3 age && rm -rf /var/lib/apt/lists/*\n' | docker build -t frfinance-r24-ci -
+          tar -C backend/scripts -cf - frfinance_m18_15_f3b2_semantic_review.py frfinance_m18_15_f3b3a_catalog_capture.py frfinance_m18_15_f3b4_backup.py frfinance_m18_15_f3b4_r23_wal.py frfinance_m18_15_f3b4_r24.py frfinance_m18_15_f3b4_r24_pitr_ci.sh | docker run --rm -i --network none --user postgres --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=768m,mode=1777 -e GITHUB_ACTIONS=true --entrypoint bash frfinance-r24-ci -ec 'mkdir -m 0700 /tmp/frfinance-r24-code; tar -xf - -C /tmp/frfinance-r24-code; exec bash /tmp/frfinance-r24-code/frfinance_m18_15_f3b4_r24_pitr_ci.sh' | tee "$RUNNER_TEMP/r24-pitr.txt"
+          for marker in R24_CI_REAL_WAL_ENCRYPTED=PASS R24_CI_AUTHENTICATED_REPLAY=PASS R24_CI_PITR_FROM_AUTHENTICATED_CIPHERTEXT=PASS R22_CI_RECOVERY_WRITE=REJECTED R24_OPERATIONAL_ARCHIVER=NOT_INSTALLED R24_PRODUCTION=BLOCKED; do
+            grep -Fx "$marker" "$RUNNER_TEMP/r24-pitr.txt"
+          done
