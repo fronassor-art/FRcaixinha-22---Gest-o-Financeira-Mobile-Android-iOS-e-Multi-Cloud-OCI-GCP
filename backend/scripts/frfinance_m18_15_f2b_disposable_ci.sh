@@ -241,3 +241,33 @@ for mode in 0700 0750 0777; do
     python -B "$F3B3B" --ci-socket-mode "$expected" < "$D/f3b3b-mode.txt"
 done
 echo F3B3B_R2_REAL_PG18_MODE=3_OF_3_PASS
+
+# F3B3C: reuse the exact existing network-none PG18 CI fixture only.
+test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$CID")" = none
+F3B3C="$PWD/backend/scripts/frfinance_m18_15_f3b3c_catalog_diagnosis.py"
+python -B "$F3B3C" --ci-sql > "$D/f3b3c.sql"
+object_snapshot() {
+    docker exec -i -u postgres "$CID" psql -X -qAt -v ON_ERROR_STOP=1 -p 5433 -d frfinance_f2b_ci < "$D/f3b3c.sql"
+}
+object_snapshot > "$D/f3b3c-a.jsonl"
+object_snapshot > "$D/f3b3c-b.jsonl"
+python -B "$F3B3C" --ci-compare "$D/f3b3c-a.jsonl" "$D/f3b3c-b.jsonl" match
+docker exec -i -u postgres "$CID" psql -X -q -v ON_ERROR_STOP=1 -p 5433 -d frfinance_f2b_ci <<'SQL'
+BEGIN READ WRITE;
+UPDATE public.f3b2_ci_fixture SET value='synthetic F3B3C row only' WHERE id=1;
+COMMIT;
+SQL
+object_snapshot > "$D/f3b3c-c.jsonl"
+python -B "$F3B3C" --ci-compare "$D/f3b3c-a.jsonl" "$D/f3b3c-c.jsonl" match
+docker exec -i -u postgres "$CID" psql -X -q -v ON_ERROR_STOP=1 -p 5433 -d frfinance_f2b_ci <<'SQL'
+BEGIN READ WRITE;
+ALTER TABLE public.f3b2_ci_fixture FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.f3b2_ci_fixture ADD CONSTRAINT f3b3c_ci_positive CHECK (id>0);
+CREATE INDEX f3b3c_ci_value_idx ON public.f3b2_ci_fixture(value);
+ALTER POLICY f3b2_ci_read ON public.f3b2_ci_fixture USING (false);
+GRANT SELECT ON public.f3b2_ci_fixture TO frc_ai_app;
+COMMIT;
+SQL
+object_snapshot > "$D/f3b3c-d.jsonl"
+python -B "$F3B3C" --ci-compare "$D/f3b3c-c.jsonl" "$D/f3b3c-d.jsonl" five
+echo F3B3C_CI_OBJECT_DIAGNOSIS=3_OF_3_PASS
