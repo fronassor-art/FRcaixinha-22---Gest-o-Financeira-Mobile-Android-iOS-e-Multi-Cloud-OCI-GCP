@@ -390,3 +390,14 @@ jobs:
           for marker in R22_CI_BASE_BACKUP_MANIFEST=PASS R22_CI_MANIFEST_TAMPER=REJECTED R22_CI_TARGET_WAL=ARCHIVED_OUTSIDE_BASE R22_CI_PITR_EXACT_TARGET=PASS R22_CI_RECOVERY_WRITE=REJECTED R22_CI_DISPOSABLE_ONLY=PASS R22_OPERATIONAL_RPO_RTO=NOT_ATTESTED R22_PRODUCTION=BLOCKED; do
             grep -Fx "$marker" "$RUNNER_TEMP/r22-pitr.txt"
           done
+
+      - name: R23 encrypted WAL custody and continuity
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y age
+          command -v age
+          command -v age-keygen
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r23_wal.py -v 2>&1 | tee "$RUNNER_TEMP/r23-wal.txt"
+          grep -Fx 'R23_CI_REAL_AGE_CUSTODY=PASS' "$RUNNER_TEMP/r23-wal.txt"
