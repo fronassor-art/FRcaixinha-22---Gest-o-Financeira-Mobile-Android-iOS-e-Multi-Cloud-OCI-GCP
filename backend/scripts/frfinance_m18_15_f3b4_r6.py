@@ -45,6 +45,12 @@ OLD_FILES=frozenset(STEM+n for n in (
     "private_https_ci.py","f3b3b_catalog_compare.py","f3b3c_delivery.py","f3b3c_operational.py"))
 FILES=OLD_FILES|frozenset(STEM+n for n in (
     "f3b4_backup.py","f3b4_r1.py","f3b4_r2.py","f3b4_r3.py","f3b4_r5.py","f3b4_r6.py"))
+RECONSTRUCTION_FILES=FILES|frozenset(STEM+"f3b4_"+n+".py" for n in ("r9","r10","r12","r13","r14","r15","r16_catalog","r19"))
+RECONSTRUCTION_APPROVAL="AUTORIZO_R19_RECONSTRUCAO_TEMPORARIA_E6_E_LEITURA_TERMUX"
+RECONSTRUCTION_CAPTURE="b33daab0a54705e95563bf3197a2f322d320324d"
+RECONSTRUCTION_RECEIPT=b"F3B4_R19_RESULT=E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED\n"
+def file_scope(reconstruct):return RECONSTRUCTION_FILES if reconstruct else FILES
+def receipt(reconstruct):return RECONSTRUCTION_RECEIPT if reconstruct else RECEIPT
 class Blocked(RuntimeError):pass
 def req(ok,reason):
     if not ok:raise Blocked(reason)
@@ -64,13 +70,13 @@ def unb64(value,limit):
     return raw
 def heads(capture,head):
     req(type(capture) is str and HEX40.fullmatch(capture) and type(head) is str and HEX40.fullmatch(head),"R6_HEAD")
-def bundle(head,files):
-    heads(head,head);req(set(files)==FILES,"R6_FILE_SCOPE")
+def bundle(head,files,*,reconstruct=False):
+    heads(head,head);req(set(files)==file_scope(reconstruct),"R6_FILE_SCOPE")
     return canonical({"head":head,"files":{n:{"blob":blob(v),"sha":sha(v),"data":b64(v)} for n,v in files.items()}})
-def decode_bundle(raw,head,digest):
+def decode_bundle(raw,head,digest,*,reconstruct=False):
     req(type(raw) is bytes and 0<len(raw)<=MAX_BUNDLE and HEX64.fullmatch(digest) and sha(raw)==digest,"R6_BUNDLE_HASH")
     d=json.loads(raw.decode("ascii"),object_pairs_hook=unique)
-    req(type(d) is dict and set(d)=={"head","files"} and d["head"]==head and type(d["files"]) is dict and set(d["files"])==FILES,"R6_BUNDLE_SCOPE")
+    req(type(d) is dict and set(d)=={"head","files"} and d["head"]==head and type(d["files"]) is dict and set(d["files"])==file_scope(reconstruct),"R6_BUNDLE_SCOPE")
     out={}
     for n,v in d["files"].items():
         req(type(v) is dict and set(v)=={"blob","sha","data"},"R6_BLOB_FIELDS")
@@ -130,11 +136,12 @@ def read_packet(fd):
     req(cipher.startswith(b"age-encryption.org/v1\n") and hashlib.sha256(cipher).digest()==prefix[-32:],"R6_PACKET_HASH")
     eof(fd,end)
     return prefix+cipher
-def result(child):
+def result(child,*,reconstruct=False):
+    expected=receipt(reconstruct)
     end=time.monotonic()+1200;fd=child.stdout.fileno()
-    req(exact(fd,len(RECEIPT),end)==RECEIPT,"R6_REMOTE_RESULT");eof(fd,end)
+    req(exact(fd,len(expected),end)==expected,"R6_REMOTE_RESULT");eof(fd,end)
     req(child.wait(timeout=max(.01,end-time.monotonic()))==0,"R6_REMOTE_EXIT")
-    return RECEIPT
+    return expected
 @contextlib.contextmanager
 def process(argv):
     p=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0)
@@ -146,20 +153,20 @@ def process(argv):
             try:p.wait(timeout=15)
             except subprocess.TimeoutExpired:p.kill();p.wait(timeout=15)
         if p.stdout:p.stdout.close()
-def relay(argv,raw,capture,head,in_fd,out_fd):
+def relay(argv,raw,capture,head,in_fd,out_fd,*,reconstruct=False):
     with process(argv) as child:
         write_all(child.stdin.fileno(),initial(raw),time.monotonic()+60)
         offered,_,_=read_offer(child.stdout.fileno(),capture,head)
         write_all(out_fd,offered,time.monotonic()+30)
         packet=read_packet(in_fd)
         write_all(child.stdin.fileno(),packet,time.monotonic()+300);child.stdin.close()
-        return result(child)
+        return result(child,reconstruct=reconstruct)
 
-def remote(capture,head,digest):
+def remote(capture,head,digest,*,reconstruct=False):
     heads(capture,head)
     req(os.geteuid()==0 and platform.machine()=="aarch64" and "VERSION_CODENAME=noble" in Path("/etc/os-release").read_text().splitlines()
         and not sys.stdin.isatty() and not sys.stdout.isatty(),"R6_REMOTE_ENV")
-    files=decode_bundle(read_initial(sys.stdin.fileno()),head,digest);old=old_module(files)
+    files=decode_bundle(read_initial(sys.stdin.fileno()),head,digest,reconstruct=reconstruct);old=old_module(files)
     old["vm_identity"]();old["prior_absent"]();LOCK.mkdir(mode=0o700);code=LOCK/"code"
     try:
         old["prior_absent"](owned=LOCK);code.mkdir(mode=0o700)
@@ -171,23 +178,23 @@ def remote(capture,head,digest):
         import frfinance_m18_15_f3b4_r5 as supervisor
         req(supervisor.MAX_WIRE==MAX_REQUEST,"R6_WIRE_VERSION")
         value=supervisor.serve(capture,head,LOCK,sys.stdin.fileno(),
-            lambda offered:write_all(sys.stdout.fileno(),offered,time.monotonic()+30))
-        req(value=="E6_RESTORE_VERIFIED_NOT_PROMOTED","R6_SUPERVISOR_RESULT")
+            lambda offered:write_all(sys.stdout.fileno(),offered,time.monotonic()+30),reconstruct=reconstruct)
+        req(value==("E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED" if reconstruct else "E6_RESTORE_VERIFIED_NOT_PROMOTED"),"R6_SUPERVISOR_RESULT")
         old["prior_absent"](owned=LOCK)
     finally:
         if code.is_dir() and not code.is_symlink():
             for p in code.iterdir():
-                req(p.name in FILES and p.is_file() and not p.is_symlink(),"R6_STAGE_DRIFT");p.unlink()
+                req(p.name in file_scope(reconstruct) and p.is_file() and not p.is_symlink(),"R6_STAGE_DRIFT");p.unlink()
             code.rmdir()
         LOCK.rmdir()
-    old["prior_absent"]();write_all(sys.stdout.fileno(),RECEIPT,time.monotonic()+30)
+    old["prior_absent"]();write_all(sys.stdout.fileno(),receipt(reconstruct),time.monotonic()+30)
 
-def ssh_argv(old,dest,files,capture,head,digest):
+def ssh_argv(old,dest,files,capture,head,digest,*,reconstruct=False):
     dest=str(ipaddress.IPv4Address(dest))
     old["custody"](old["KEY"],{0o400,0o600});old["custody"](old["KNOWN"],{0o400,0o600,0o644})
     rc,_=old["bounded"](["/usr/bin/ssh-keygen","-F",dest,"-f",str(old["KNOWN"])],limit=16384,timeout=10)
     req(rc==0,"R6_KNOWN_HOST")
-    command="sudo -n /usr/bin/python3 -I -B -u -c "+shlex.quote(files[SELF].decode("utf-8"))+" --remote "+capture+" "+head+" "+digest
+    command="sudo -n /usr/bin/python3 -I -B -u -c "+shlex.quote(files[SELF].decode("utf-8"))+(" --remote-reconstruction " if reconstruct else " --remote ")+capture+" "+head+" "+digest
     return ["/usr/bin/ssh","-F","/dev/null","-T","-o","StrictHostKeyChecking=yes",
         "-o","UserKnownHostsFile="+str(old["KNOWN"]),"-o","GlobalKnownHostsFile=/dev/null",
         "-o","IdentitiesOnly=yes","-o","PreferredAuthentications=publickey",
@@ -195,26 +202,27 @@ def ssh_argv(old,dest,files,capture,head,digest):
         "-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-o","ForwardX11=no",
         "-o","ConnectTimeout=12","-o","ServerAliveInterval=10","-o","ServerAliveCountMax=3",
         "-i",str(old["KEY"]),"ubuntu@"+dest,command]
-def debian(capture,head,digest):
+def debian(capture,head,digest,*,reconstruct=False):
     heads(capture,head)
     req(not sys.stdin.isatty() and not sys.stdout.isatty() and Path(sys.executable).resolve()==Path(DEBIAN).resolve(),"R6_DEBIAN_ENV")
     d=json.loads(read_initial(sys.stdin.fileno()).decode("ascii"),object_pairs_hook=unique)
     req(type(d) is dict and set(d)=={"audit","bundle"},"R6_DEBIAN_FIELDS")
-    raw=unb64(d["bundle"],MAX_BUNDLE);files=decode_bundle(raw,head,digest);old=old_module(files)
+    raw=unb64(d["bundle"],MAX_BUNDLE);files=decode_bundle(raw,head,digest,reconstruct=reconstruct);old=old_module(files)
     audit=old["load_verified"](unb64(d["audit"],256*1024),old["AUDIT_SHA"],"verified_oci_locator","verified_audit.py")
     attempts=[];completed=[]
     def once(dest):
         req(not attempts,"R6_SSH_REPEAT");attempts.append(True)
-        completed.append(relay(ssh_argv(old,dest,files,capture,head,digest),raw,capture,head,sys.stdin.fileno(),sys.__stdout__.fileno()))
+        completed.append(relay(ssh_argv(old,dest,files,capture,head,digest,reconstruct=reconstruct),raw,capture,head,sys.stdin.fileno(),sys.__stdout__.fileno(),reconstruct=reconstruct))
         return 0
     audit["ssh_audit"]=once;audit["https_status"]=lambda *a,**kw:None
     with open(os.devnull,"w") as sink,contextlib.redirect_stdout(sink):
         try:rc=audit["debian"]()
         except SystemExit as e:rc=e.code
-    req(rc in (None,0) and attempts==[True] and completed==[RECEIPT],"R6_DEBIAN_RESULT")
-    write_all(sys.stdout.fileno(),RECEIPT,time.monotonic()+30)
+    req(rc in (None,0) and attempts==[True] and completed==[receipt(reconstruct)],"R6_DEBIAN_RESULT")
+    write_all(sys.stdout.fileno(),receipt(reconstruct),time.monotonic()+30)
 
-def native(capture,head,name):
+def native(capture,head,name,*,reconstruct=False):
+    if reconstruct:req(capture==RECONSTRUCTION_CAPTURE,"R19_CAPTURE")
     heads(capture,head);sys.path.insert(0,str(ROOT/"backend/scripts"))
     import frfinance_m18_15_f3b4_backup as b
     import frfinance_m18_15_f3b4_r1 as transfer
@@ -228,14 +236,15 @@ def native(capture,head,name):
     git("merge-base","--is-ancestor",capture,head)
     def source():
         cap.preflight(head);files={}
-        for n in FILES:
+        for n in file_scope(reconstruct):
             p=ROOT/"backend/scripts"/n;v=git("show",head+":backend/scripts/"+n)
             req(p.resolve(strict=True)==p and p.is_file() and p.read_bytes()==v and len(v)<=256*1024,"R6_SOURCE_DRIFT");files[n]=v
         return files
-    files=source();raw=bundle(head,files);digest=sha(raw);decode_bundle(raw,head,digest);old_module(files)
+    files=source();raw=bundle(head,files,reconstruct=reconstruct);digest=sha(raw);decode_bundle(raw,head,digest,reconstruct=reconstruct);old_module(files)
     directory=cap.HOME/".local/share/fr-finance/dev-backups";cipher=transfer.private_cipher(directory,name)
     _,audit=old.downloaded("FR_Finance_Auditoria_OCI_Readonly",old.AUDIT_SHA);network=old.network_helper()
-    req(input("Confirme a autorizacao: "+APPROVAL+"\n").strip()==APPROVAL,"R6_CONFIRMATION")
+    approval=RECONSTRUCTION_APPROVAL if reconstruct else APPROVAL
+    req(input("Confirme a autorizacao: "+approval+"\n").strip()==approval,"R6_CONFIRMATION")
     env={"HOME":str(cap.HOME),"PATH":str(cap.PREFIX/"bin"),"LC_ALL":"C","PGPASSFILE":"/dev/null",
         "PGCONNECT_TIMEOUT":"5","PGOPTIONS":"-c default_transaction_read_only=on -c lock_timeout=5000 -c statement_timeout=120000"}
     age=str(cap.PREFIX/"bin/age");psql=str(cap.PREFIX/"bin/psql")
@@ -253,7 +262,7 @@ def native(capture,head,name):
     old.recover(network)
     req(source()==files and transfer.private_cipher(directory,name)==cipher,"R6_LOCAL_DRIFT")
     envelope=canonical({"audit":b64(audit),"bundle":b64(raw)})
-    argv=["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",files[SELF].decode("utf-8"),"--debian",capture,head,digest]
+    argv=["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",files[SELF].decode("utf-8"),"--debian-reconstruction" if reconstruct else "--debian",capture,head,digest]
     print("F3B4_R6_DISPATCH=START_NO_RETRY",flush=True)
     try:
         with process(argv) as child:
@@ -261,11 +270,11 @@ def native(capture,head,name):
             offered,nonce,recipient=read_offer(child.stdout.fileno(),capture,head)
             req(supervisor.parse_offer(offered,capture,head)==(nonce,recipient),"R6_OFFER_PARSE")
             packet=supervisor.request(transfer.seal(age,plain,capture,head,nonce,recipient,env))
-            write_all(child.stdin.fileno(),packet,time.monotonic()+300);child.stdin.close();result(child)
+            write_all(child.stdin.fileno(),packet,time.monotonic()+300);child.stdin.close();result(child,reconstruct=reconstruct)
     except BaseException:
         print("F3B4_R6_REMOTE_STATE=UNCONFIRMED_REVIEW_NO_RETRY",flush=True);raise
     req(source()==files and transfer.private_cipher(directory,name)==cipher,"R6_POST_LOCAL_DRIFT")
-    print(RECEIPT.decode("ascii").strip())
+    print(receipt(reconstruct).decode("ascii").strip())
     print("F3B4_R6_BACKUP_FRESHNESS=COMPARED_BEFORE_DISPATCH_NOT_WRITE_FREEZE")
     print("F3B4_R6_DATABASE_AUTHORITY=TERMUX_UNCHANGED")
     print("F3B4_R6_PRODUCTION=BLOCKED")
@@ -275,6 +284,9 @@ def main(args):
     if len(args)==4 and args[0]=="--remote":remote(*args[1:])
     elif len(args)==4 and args[0]=="--debian":debian(*args[1:])
     elif len(args)==4 and args[0]=="--native-existing-backup":native(*args[1:])
+    elif len(args)==4 and args[0]=="--remote-reconstruction":remote(*args[1:],reconstruct=True)
+    elif len(args)==4 and args[0]=="--debian-reconstruction":debian(*args[1:],reconstruct=True)
+    elif len(args)==4 and args[0]=="--native-reconstruction":native(*args[1:],reconstruct=True)
     else:raise Blocked("R6_MODE")
 if __name__=="__main__":
     try:main(sys.argv[1:])

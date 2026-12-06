@@ -338,3 +338,11 @@ jobs:
 
       - name: F3D source-only transaction and durable rollback journal
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_source_install.py -v
+
+      - name: R19 protected temporary typed reconstruction of existing archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r19.py -v
+          python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b4_r6 as r;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f={n:subprocess.check_output(["git","show",h+":backend/scripts/"+n]) for n in r.RECONSTRUCTION_FILES};assert len(f)==30 and all(pathlib.Path("backend/scripts",n).read_bytes()==v for n,v in f.items());raw=r.bundle(h,f,reconstruct=True);assert r.decode_bundle(raw,h,r.sha(raw),reconstruct=True)==f;r.old_module(f);print("R19_CI_BUNDLE=30_OF_30_PASS")'
+          grep -Fx 'F3B4_R19_CI_TYPED_DATA_RECONSTRUCTION=PASS' /tmp/frfinance-f2b-ci-result.txt

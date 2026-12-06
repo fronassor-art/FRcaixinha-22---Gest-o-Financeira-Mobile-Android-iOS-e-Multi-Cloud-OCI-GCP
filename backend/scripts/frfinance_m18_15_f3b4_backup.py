@@ -826,6 +826,31 @@ END $r15role$;
     probe("ALTER TABLE public.f3b4_ci_identity OWNER TO frc_ai_app;","frc_ai_app",("ownership_ok",))
     print("F3B4_R18_CI_LIVE_ROLE_BOUNDARY_ROLLBACK=PASS")
 
+    # R19 reconstructs the exact original archive into typed temporary tables
+    # without changing any public relation, ACL, RLS, trigger or sequence.
+    import frfinance_m18_15_f3b4_r19 as reconstruct
+    baseline=report(psql,"ci",None)
+    result=reconstruct.reconstruct(archive,before,psql,[*prefix,"pg_restore"],None,
+        oracle=False,check=lambda:req(os.environ.get("GITHUB_ACTIONS")=="true","R19_CI_ONLY"))
+    req(result["tables"]==len(parse(before)["data"]) and
+        result["public_catalog_and_data"]=="UNCHANGED","R19_CI_RESULT")
+    req(not any(compare(baseline,report(psql,"ci",None)).values()),"R19_CI_PUBLIC_PRESERVATION")
+    # Real typed reconstruction with same row count but changed bytes must fail.
+    rows,seq=reconstruct.data.extract([*prefix,"pg_restore"],archive,None)
+    _,metadata,_=reconstruct.meta.parse(checked(psql,payload=reconstruct.meta.sql("ci").encode(),
+        limit=reconstruct.meta.LIMIT,reason="R19_CI_META"))
+    name="f3b4_ci_identity"
+    cols,values=rows[name]
+    changed=list(values[0]);changed[cols.index("value")]=b"wrong-fingerprint"
+    rows[name]=(cols,[tuple(changed),*values[1:]])
+    raw=checked(psql,payload=reconstruct.build_sql(rows,metadata,oracle=False),
+        limit=MAX_REPORT,reason="R19_CI_TAMPER_RECONSTRUCTION")
+    try:reconstruct.verify_rows(raw,parse(before))
+    except Blocked as exc:req(str(exc)=="R19_ROW_FINGERPRINT_MISMATCH","R19_CI_TAMPER_REASON")
+    except reconstruct.b.Blocked as exc:req(str(exc)=="R19_ROW_FINGERPRINT_MISMATCH","R19_CI_TAMPER_REASON")
+    else:raise Blocked("R19_CI_TAMPER_ACCEPTED")
+    req(not any(compare(baseline,report(psql,"ci",None)).values()),"R19_CI_TAMPER_PRESERVATION")
+    print("F3B4_R19_CI_TYPED_DATA_RECONSTRUCTION=PASS")
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
 

@@ -190,8 +190,11 @@ def safe_ident(r8):
         "PEER_CUSTODY")
     peer_mapping(r8.regular(IDENT,131072))
 
-def namespace(work,parent_net,parent_mount,*,granular=False,restore_operation=None,definitions=False):
+def namespace(work,parent_net,parent_mount,*,granular=False,restore_operation=None,definitions=False,operation_marker="F3B4_R3_PRIVATE_OVERLAY_RESTORE=VERIFIED_NOT_PROMOTED"):
     req((restore_operation is None or not granular) and (not definitions or granular),"RESTORE_MODE")
+    req(operation_marker in ("F3B4_R3_PRIVATE_OVERLAY_RESTORE=VERIFIED_NOT_PROMOTED",
+        "F3B4_R19_PRIVATE_TYPED_DATA_RECONSTRUCTION=VERIFIED_NOT_PROMOTED"),"OPERATION_MARKER")
+    req(restore_operation is not None or operation_marker=="F3B4_R3_PRIVATE_OVERLAY_RESTORE=VERIFIED_NOT_PROMOTED","OPERATION_SCOPE")
     r8=helpers()
     if granular:
         import frfinance_m18_15_f3b3c_catalog_diagnosis as diag
@@ -281,7 +284,7 @@ def namespace(work,parent_net,parent_mount,*,granular=False,restore_operation=No
     if restore_operation is None:
         print("F3B3B_INTERNAL_REPORT="+raw.hex(),flush=True)
     else:
-        print("F3B4_R3_PRIVATE_OVERLAY_RESTORE=VERIFIED_NOT_PROMOTED",flush=True)
+        print(operation_marker,flush=True)
 
 def capture_oracle_checked(r8,*,granular,report_limit,parse,run_bounded,definitions=False):
     req(not definitions or granular,"DEFINITION_MODE")

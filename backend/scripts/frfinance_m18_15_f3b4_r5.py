@@ -98,11 +98,16 @@ def read_request(fd,timeout=300):
     return decode_request(prefix+payload)
 
 
-def require_result(rc,out):
+RECONSTRUCTION_MARKERS=(MARKERS[0],"F3B4_R19_PRIVATE_TYPED_DATA_RECONSTRUCTION=VERIFIED_NOT_PROMOTED")
+
+def require_result(rc,out,*,reconstruct=False):
+    markers=RECONSTRUCTION_MARKERS if reconstruct else MARKERS
     req(rc==0 and type(out) is bytes and len(out)<=65536,"R5_WORKER_EXIT")
     lines=out.decode("ascii").splitlines()
-    req(all(lines.count(marker)==1 for marker in MARKERS),"R5_WORKER_MARKERS")
-    req(lines[-2:]==list(MARKERS),"R5_WORKER_ORDER")
+    req(all(lines.count(marker)==1 for marker in markers),"R5_WORKER_MARKERS")
+    req(lines[-2:]==list(markers),"R5_WORKER_ORDER")
+    other=MARKERS[1] if reconstruct else RECONSTRUCTION_MARKERS[1]
+    req(other not in lines,"R5_WORKER_CROSS_MODE")
 
 
 def baseline(r8):
@@ -126,7 +131,7 @@ def preservation(r8,state):
     r8.source_check();r8.venv_check()
 
 
-def run_overlay(plain,capture,lock):
+def run_overlay(plain,capture,lock,*,reconstruct=False):
     """Parent on OCI host; no plaintext file or host PG start."""
     b.unframe(plain,capture)
     delivery.prior_absent(owned=lock)
@@ -138,11 +143,11 @@ def run_overlay(plain,capture,lock):
             work.chmod(0o711)
             cmd=["unshare","--net","--mount","--pid","--fork","--kill-child=SIGKILL",
                 "--mount-proc","--propagation","private","/usr/bin/python3","-I","-B","-S",
-                str(Path(__file__).resolve()),"--namespace-worker",capture,str(work),
+                str(Path(__file__).resolve()),"--namespace-reconstruction" if reconstruct else "--namespace-worker",capture,str(work),
                 os.readlink("/proc/self/ns/net"),os.readlink("/proc/self/ns/mnt")]
             try:
                 rc,out=b.run(cmd,payload=plain,env=r8.ENV,limit=65536,timeout=600)
-                require_result(rc,out)
+                require_result(rc,out,reconstruct=reconstruct)
             finally:
                 # Never remove a still-mounted workspace. TemporaryDirectory
                 # cleanup follows only after unshare has exited and mount checks.
@@ -157,7 +162,7 @@ def run_overlay(plain,capture,lock):
     finally:
         preservation(r8,state)
         delivery.prior_absent(owned=lock)
-    return "E6_RESTORE_VERIFIED_NOT_PROMOTED"
+    return "E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED" if reconstruct else "E6_RESTORE_VERIFIED_NOT_PROMOTED"
 
 
 def tool_custody(path):
@@ -166,7 +171,7 @@ def tool_custody(path):
         and st.st_uid==0 and not st.st_mode&0o022 and os.access(p,os.X_OK),"R5_TOOL_CUSTODY")
 
 
-def serve(capture,head,lock,read_fd,write_offer):
+def serve(capture,head,lock,read_fd,write_offer,*,reconstruct=False):
     """Outer authenticated and pinned delivery invokes once, not a CLI.
 
     The digest is transported in the same authenticated SSH stream. A
@@ -196,13 +201,13 @@ def serve(capture,head,lock,read_fd,write_offer):
     # Identity has been unlinked before opening the isolated PostgreSQL.
     req(not Path(tmp).exists(),"R5_IDENTITY_CLEANUP")
     with contextlib.redirect_stdout(sys.stderr):
-        result=run_overlay(plain,capture,lock)
+        result=run_overlay(plain,capture,lock,reconstruct=reconstruct)
     delivery.prior_absent(owned=lock)
     return result
 
 
 def internal_worker(args):
-    req(len(args)==5 and args[0]=="--namespace-worker","R5_INTERNAL_MODE")
+    req(len(args)==5 and args[0] in ("--namespace-worker","--namespace-reconstruction"),"R5_INTERNAL_MODE")
     _,capture,path,net,mount=args
     req(os.geteuid()==0 and os.getpid()==1 and not sys.stdin.isatty()
         and not sys.stdout.isatty() and transfer.HEX40.fullmatch(capture)
@@ -215,7 +220,10 @@ def internal_worker(args):
         signal.signal(sig,interrupted)
     plain=sys.stdin.buffer.read(b.MAX_FRAME+1)
     b.unframe(plain,capture)
-    restore.worker(plain,capture,Path(path),net,mount)
+    if args[0]=="--namespace-reconstruction":
+        import frfinance_m18_15_f3b4_r19 as reconstruction
+        reconstruction.worker(plain,capture,Path(path),net,mount)
+    else:restore.worker(plain,capture,Path(path),net,mount)
 
 
 if __name__=="__main__":
