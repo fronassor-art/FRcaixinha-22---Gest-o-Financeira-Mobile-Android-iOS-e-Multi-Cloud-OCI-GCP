@@ -897,14 +897,18 @@ END $r15role$;
         req(not r20.rows_match(rows,alternate),"R20_CI_DISTINCT_TEXT")
         req(r20.verify_candidate(alternate,{},subset,subset,meta,rows,{},typed_query,check,oracle=False)
             =="TYPED_FINGERPRINTS_MATCH","R20_CI_FORMAT_EQUIVALENCE")
-        for bad in (
-            {name:(columns,[(b"1",b"2026-12-06 07:00:01-03",b"first"),alternate[name][1][0]])},
-            {name:(columns,[(b"1",b"2026-12-06 07:00:00-03",b"changed"),alternate[name][1][0]])},
-            {name:(columns,[(b"1",b"2026-12-06 07:00:00-03",b"first"),(b"2",b"2026-12-06 07:00:00-03",b"")])},
+        print("F3B4_R20_CI_EQUIVALENT_OFFSET=PASS",flush=True)
+        for label,bad in (
+            ("INSTANT",{name:(columns,[(b"1",b"2026-12-06 07:00:01-03",b"first"),alternate[name][1][0]])}),
+            ("TEXT",{name:(columns,[(b"1",b"2026-12-06 07:00:00-03",b"changed"),alternate[name][1][0]])}),
+            ("NULL",{name:(columns,[(b"1",b"2026-12-06 07:00:00-03",b"first"),(b"2",b"2026-12-06 07:00:00-03",b"")])}),
         ):
             try:r20.verify_candidate(bad,{},subset,subset,meta,rows,{},typed_query,check,oracle=False)
-            except Blocked as exc:req(str(exc)=="R19_ROW_FINGERPRINT_MISMATCH","R20_CI_BAD_REASON")
+            # This file runs as __main__; R20 imports it by module name.
+            # Catch the exact verifier exception, not an unrelated RuntimeError.
+            except r20.b.Blocked as exc:req(str(exc)=="R19_ROW_FINGERPRINT_MISMATCH","R20_CI_BAD_REASON")
             else:raise Blocked("R20_CI_BAD_ACCEPTED")
+            print("F3B4_R20_CI_TAMPER_"+label+"=REJECTED",flush=True)
         req(not any(compare(source_raw,report(psql,"ci",None)).values()),"R20_CI_FORMAT_PRESERVATION")
     finally:sql("BEGIN READ WRITE; DROP TABLE public.f3b4_r20_format; COMMIT;")
     req(not any(compare(baseline,report(psql,"ci",None)).values()),"R20_CI_FORMAT_CLEANUP")
