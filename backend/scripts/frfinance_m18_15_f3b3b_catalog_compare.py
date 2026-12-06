@@ -189,8 +189,16 @@ def safe_ident(r8):
         "PEER_CUSTODY")
     peer_mapping(r8.regular(IDENT,131072))
 
-def namespace(work,parent_net,parent_mount):
+def namespace(work,parent_net,parent_mount,*,granular=False):
     r8=helpers()
+    if granular:
+        import frfinance_m18_15_f3b3c_catalog_diagnosis as diag
+        from frfinance_m18_15_f3b3c_delivery import bounded
+        query=diag.sql("oracle")
+        parse=diag.parse
+    else:
+        query=oracle_sql()
+        parse=cap.parse
     req(os.geteuid()==0 and os.getpid()==1 and not sys.stdout.isatty()
         and work.parent==Path("/tmp") and work.name.startswith("frfinance-f2b-r8-f3b3b-")
         and work.resolve(strict=True)==work and work.is_dir()
@@ -229,13 +237,18 @@ def namespace(work,parent_net,parent_mount):
         req(not r8.f1.command(["ss","-ltnH"]).strip()
             and not r8.f1.command(["ss","-lunH"]).strip(),"TCP_LISTENER")
         socket_custody(sock,account.pw_uid,account.pw_gid)
-        child=subprocess.run(r8.unprivileged("postgres",r8.r3.PG_BIN/"psql",
+        cmd=r8.unprivileged("postgres",r8.r3.PG_BIN/"psql",
             "-X","-w","-qAt","-v","ON_ERROR_STOP=1","-h",sock,"-p","5433",
-            "-U","frc_ai_owner","-d","frcaixinha_aistudio_dev","-f","-"),
-            input=oracle_sql().encode(),env=ENV,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=180)
-        req(child.returncode==0,"PG_CATALOG_QUERY")
-        cap.parse(child.stdout)
-        raw=child.stdout
+            "-U","frc_ai_owner","-d","frcaixinha_aistudio_dev","-f","-")
+        if granular:
+            rc,output=bounded(cmd,payload=query.encode(),env=ENV,limit=diag.MAX_REPORT,timeout=180)
+        else:
+            child=subprocess.run(cmd,input=query.encode(),env=ENV,
+                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=180)
+            rc,output=child.returncode,child.stdout
+        req(rc==0,"PG_CATALOG_QUERY")
+        parse(output)
+        raw=output
     finally:
         if p.poll() is None:
             p.send_signal(signal.SIGINT)
@@ -254,12 +267,22 @@ def namespace(work,parent_net,parent_mount):
     print("F3B3B_NAMESPACE_ROLLBACK=PASS",flush=True)
     print("F3B3B_INTERNAL_REPORT="+raw.hex(),flush=True)
 
-def run_oracle():
+def run_oracle(*,granular=False):
     r8=helpers()
+    if granular:
+        import frfinance_m18_15_f3b3c_catalog_diagnosis as diag
+        from frfinance_m18_15_f3b3c_delivery import APPROVAL as granular_approval, bounded
+        approval=granular_approval
+        report_limit=diag.MAX_REPORT
+        parse=diag.parse
+    else:
+        approval=APPROVAL
+        report_limit=LIMIT
+        parse=cap.parse
     req(os.geteuid()==0 and platform.machine()=="aarch64"
         and "VERSION_CODENAME=noble" in Path("/etc/os-release").read_text().splitlines(),"ORACLE_IDENTITY")
     req(not sys.stdin.isatty() and not sys.stdout.isatty(),"PRIVATE_PIPE_REQUIRED")
-    req(sys.stdin.buffer.read(256)==(APPROVAL+"\n").encode(),"SPECIFIC_APPROVAL")
+    req(sys.stdin.buffer.read(256)==(approval+"\n").encode(),"SPECIFIC_APPROVAL")
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     os.umask(0o077)
     r8.f1.vm_identity()
@@ -278,9 +301,12 @@ def run_oracle():
             work=Path(t);work.chmod(0o711)
             cmd=["unshare","--net","--mount","--pid","--fork","--kill-child=SIGKILL",
                 "--mount-proc","--propagation","private","/usr/bin/python3","-I","-B","-S",
-                str(Path(__file__).resolve()),"--namespace",str(work),
+                str(Path(__file__).resolve()),"--namespace-granular" if granular else "--namespace",str(work),
                 os.readlink("/proc/self/ns/net"),os.readlink("/proc/self/ns/mnt")]
-            rc,output=r8.launch_namespace(cmd)
+            if granular:
+                rc,output=bounded(cmd,env=r8.ENV,limit=report_limit*2+8192,timeout=240,group=True)
+            else:
+                rc,output=r8.launch_namespace(cmd)
             lines=output.decode("ascii").splitlines()
             # Only fixed sanitized diagnostics, never arbitrary child stdout.
             for line in lines:
@@ -288,8 +314,8 @@ def run_oracle():
                     print(line,flush=True)
             req(rc==0 and lines.count("F3B3B_NAMESPACE_ROLLBACK=PASS")==1,"NAMESPACE_RESULT")
             reports=[l.removeprefix("F3B3B_INTERNAL_REPORT=") for l in lines if l.startswith("F3B3B_INTERNAL_REPORT=")]
-            req(len(reports)==1 and 0<len(reports[0])<=LIMIT*2 and re.fullmatch("[0-9a-f]+",reports[0]),"NAMESPACE_REPORT")
-            raw=bytes.fromhex(reports[0]);cap.parse(raw)
+            req(len(reports)==1 and 0<len(reports[0])<=report_limit*2 and re.fullmatch("[0-9a-f]+",reports[0]),"NAMESPACE_REPORT")
+            raw=bytes.fromhex(reports[0]);parse(raw)
             req(not (work/"lower").is_mount() and not r8.ORIGINAL.is_mount() and not CANDIDATE.is_mount(),"HOST_MOUNT_LEAK")
     finally:
         req(r8.r4.verify_r3_manifests()==identity and r8.f1.host_snapshot()==baseline
@@ -298,12 +324,13 @@ def run_oracle():
     req(raw is not None,"REPORT_MISSING")
     # This line MUST be captured by the exact verified transport, never
     # streamed into the operator chat or terminal. The key stays in Termux.
-    print("F3B3B_ORACLE_PRIVATE_REPORT="+raw.hex(),flush=True)
-    print("F3B3B_ORACLE_PRESERVED=PASS",flush=True)
-    print("F3B3B_ORACLE_RESULT=CATALOG_CAPTURE_REVIEW_REQUIRED",flush=True)
-    print("F3B3B_APPLICATION_ROWS=NOT_READ",flush=True)
-    print("F3B3B_DB_WRITES=NONE",flush=True)
-    print("F3B3B_PRODUCTION=BLOCKED",flush=True)
+    prefix="F3B3C" if granular else "F3B3B"
+    print(prefix+"_ORACLE_PRIVATE_REPORT="+raw.hex(),flush=True)
+    print(prefix+"_ORACLE_PRESERVED=PASS",flush=True)
+    print(prefix+"_ORACLE_RESULT=CATALOG_CAPTURE_REVIEW_REQUIRED",flush=True)
+    print(prefix+"_APPLICATION_ROWS=NOT_READ",flush=True)
+    print(prefix+"_DB_WRITES=NONE",flush=True)
+    print(prefix+"_PRODUCTION=BLOCKED",flush=True)
 
 def ci_fixture(raw):
     context,entries=cap.parse(raw)
@@ -340,14 +367,14 @@ def main(args):
         got=raw.decode("ascii").rstrip("\n")
         req(config_matches("unix_socket_permissions","0700",got)==(args[1]=="accept"),"CI_EXPECTATION")
         print("F3B3B_SOCKET_MODE_CI_"+args[1].upper()+"=PASS")
-    elif args==["--oracle-capture-private"]:
+    elif args in (["--oracle-capture-private"],["--oracle-granular-private"]):
         def interrupted(signum,frame):
             raise KeyboardInterrupt("F3B3B_INTERRUPTED")
         for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
             signal.signal(sig,interrupted)
-        run_oracle()
-    elif len(args)==4 and args[0]=="--namespace":
-        namespace(Path(args[1]),args[2],args[3])
+        run_oracle(granular=args==["--oracle-granular-private"])
+    elif len(args)==4 and args[0] in ("--namespace","--namespace-granular"):
+        namespace(Path(args[1]),args[2],args[3],granular=args[0]=="--namespace-granular")
     else:raise Blocked("MODE")
     return 0
 

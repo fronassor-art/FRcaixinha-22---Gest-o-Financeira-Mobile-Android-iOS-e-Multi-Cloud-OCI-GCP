@@ -192,3 +192,13 @@ jobs:
           python -B backend/scripts/frfinance_m18_15_f3b3c_catalog_diagnosis.py --review | tee /tmp/frfinance-f3b3c-review.txt
           grep -Fx 'F3B3C_OPERATIONAL_CAPTURE=NOT_IMPLEMENTED_NOT_AUTHORIZED' /tmp/frfinance-f3b3c-review.txt
           grep -Fx 'F3B3C_CI_OBJECT_DIAGNOSIS=3_OF_3_PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3B3C operational delivery, custody and bounded report guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b3c_operational.py -v
+          python -B backend/scripts/frfinance_m18_15_f3b3c_delivery.py --ci-bundle "$(git rev-parse HEAD)" | tee /tmp/frfinance-f3b3c-bundle.txt
+          grep -Fx 'F3B3C_DELIVERY_CI_BUNDLE=16_OF_16_PASS' /tmp/frfinance-f3b3c-bundle.txt
+          python -B backend/scripts/frfinance_m18_15_f3b3c_operational.py --review
+          grep -Fx 'F3B3C_OPERATIONAL_WIRE_REAL_PG18=PASS' /tmp/frfinance-f2b-ci-result.txt

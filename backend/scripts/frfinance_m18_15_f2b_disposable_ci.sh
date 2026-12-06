@@ -271,3 +271,7 @@ SQL
 object_snapshot > "$D/f3b3c-d.jsonl"
 python -B "$F3B3C" --ci-compare "$D/f3b3c-c.jsonl" "$D/f3b3c-d.jsonl" five
 echo F3B3C_CI_OBJECT_DIAGNOSIS=3_OF_3_PASS
+
+# F3B3C operational protocol using only the existing synthetic snapshots.
+F3B3COP="$PWD/backend/scripts/frfinance_m18_15_f3b3c_operational.py"
+python -B "$F3B3COP" --ci-wire "$D/f3b3c-c.jsonl" "$D/f3b3c-d.jsonl"
