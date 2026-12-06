@@ -100,14 +100,18 @@ def read_request(fd,timeout=300):
 
 RECONSTRUCTION_MARKERS=(MARKERS[0],"F3B4_R19_PRIVATE_TYPED_DATA_RECONSTRUCTION=VERIFIED_NOT_PROMOTED")
 
+PROTECTED_MARKERS=(MARKERS[0],"F3B4_R20_PRIVATE_PROTECTED_LOGICAL_RESTORE=VERIFIED_NOT_PROMOTED")
+def worker_mode(reconstruct):
+    req(reconstruct is False or reconstruct is True or reconstruct=="protected","R5_MODE")
+    return "protected" if reconstruct=="protected" else "reconstruction" if reconstruct is True else "restore"
+
 def require_result(rc,out,*,reconstruct=False):
-    markers=RECONSTRUCTION_MARKERS if reconstruct else MARKERS
+    markers={"restore":MARKERS,"reconstruction":RECONSTRUCTION_MARKERS,"protected":PROTECTED_MARKERS}[worker_mode(reconstruct)]
     req(rc==0 and type(out) is bytes and len(out)<=65536,"R5_WORKER_EXIT")
     lines=out.decode("ascii").splitlines()
     req(all(lines.count(marker)==1 for marker in markers),"R5_WORKER_MARKERS")
     req(lines[-2:]==list(markers),"R5_WORKER_ORDER")
-    other=MARKERS[1] if reconstruct else RECONSTRUCTION_MARKERS[1]
-    req(other not in lines,"R5_WORKER_CROSS_MODE")
+    req(all(other[1] not in lines for other in (MARKERS,RECONSTRUCTION_MARKERS,PROTECTED_MARKERS) if other!=markers),"R5_WORKER_CROSS_MODE")
 
 
 def baseline(r8):
@@ -143,7 +147,7 @@ def run_overlay(plain,capture,lock,*,reconstruct=False):
             work.chmod(0o711)
             cmd=["unshare","--net","--mount","--pid","--fork","--kill-child=SIGKILL",
                 "--mount-proc","--propagation","private","/usr/bin/python3","-I","-B","-S",
-                str(Path(__file__).resolve()),"--namespace-reconstruction" if reconstruct else "--namespace-worker",capture,str(work),
+                str(Path(__file__).resolve()),{"restore":"--namespace-worker","reconstruction":"--namespace-reconstruction","protected":"--namespace-protected"}[worker_mode(reconstruct)],capture,str(work),
                 os.readlink("/proc/self/ns/net"),os.readlink("/proc/self/ns/mnt")]
             try:
                 rc,out=b.run(cmd,payload=plain,env=r8.ENV,limit=65536,timeout=600)
@@ -162,7 +166,7 @@ def run_overlay(plain,capture,lock,*,reconstruct=False):
     finally:
         preservation(r8,state)
         delivery.prior_absent(owned=lock)
-    return "E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED" if reconstruct else "E6_RESTORE_VERIFIED_NOT_PROMOTED"
+    return {"restore":"E6_RESTORE_VERIFIED_NOT_PROMOTED","reconstruction":"E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED","protected":"E6_PROTECTED_LOGICAL_RESTORE_VERIFIED_NOT_PROMOTED"}[worker_mode(reconstruct)]
 
 
 def tool_custody(path):
@@ -207,7 +211,7 @@ def serve(capture,head,lock,read_fd,write_offer,*,reconstruct=False):
 
 
 def internal_worker(args):
-    req(len(args)==5 and args[0] in ("--namespace-worker","--namespace-reconstruction"),"R5_INTERNAL_MODE")
+    req(len(args)==5 and args[0] in ("--namespace-worker","--namespace-reconstruction","--namespace-protected"),"R5_INTERNAL_MODE")
     _,capture,path,net,mount=args
     req(os.geteuid()==0 and os.getpid()==1 and not sys.stdin.isatty()
         and not sys.stdout.isatty() and transfer.HEX40.fullmatch(capture)
@@ -223,6 +227,9 @@ def internal_worker(args):
     if args[0]=="--namespace-reconstruction":
         import frfinance_m18_15_f3b4_r19 as reconstruction
         reconstruction.worker(plain,capture,Path(path),net,mount)
+    elif args[0]=="--namespace-protected":
+        import frfinance_m18_15_f3b4_r20 as protected
+        protected.worker(plain,capture,Path(path),net,mount)
     else:restore.worker(plain,capture,Path(path),net,mount)
 
 

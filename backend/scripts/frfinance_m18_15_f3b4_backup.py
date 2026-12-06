@@ -851,6 +851,27 @@ END $r15role$;
     else:raise Blocked("R19_CI_TAMPER_ACCEPTED")
     req(not any(compare(baseline,report(psql,"ci",None)).values()),"R19_CI_TAMPER_PRESERVATION")
     print("F3B4_R19_CI_TYPED_DATA_RECONSTRUCTION=PASS")
+
+    # R20: existing isolated PG18, exact protected catalog snapshot and
+    # full restore using that archive, never the old archive's DDL.
+    import frfinance_m18_15_f3b4_r20 as r20
+    def r20report():
+        raw=checked(psql,payload=loadmeta.sql("ci").encode(),
+            limit=loadmeta.LIMIT,reason="R20_CI_META")
+        parsed,m,role=loadmeta.parse(raw)
+        base=report(psql,"ci",None)
+        req(parse(base)==parsed,"R20_CI_REPORT")
+        return base,m,role
+    def r20dump():
+        return checked([*dump,"-w","--format=custom","--dbname="+CI_DB],
+            limit=MAX_DUMP,timeout=120,reason="R20_CI_DUMP")
+    result=r20.rehearse(archive,before,r20report,r20dump,
+        lambda raw:reconstruct.data.extract([*prefix,"pg_restore"],raw),
+        lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="R20_CI_RESTORE"),
+        lambda:req(os.environ.get("GITHUB_ACTIONS")=="true","R20_CI_ONLY"),oracle=False)
+    req(result["catalog"]=="EXACT_PROTECTED_BASELINE" and
+        not any(compare(baseline,report(psql,"ci",None)).values()),"R20_CI_RESTORE_VERIFY")
+    print("F3B4_R20_CI_PROTECTED_LOGICAL_RESTORE=PASS")
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
 

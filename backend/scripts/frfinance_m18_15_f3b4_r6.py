@@ -49,8 +49,21 @@ RECONSTRUCTION_FILES=FILES|frozenset(STEM+"f3b4_"+n+".py" for n in ("r9","r10","
 RECONSTRUCTION_APPROVAL="AUTORIZO_R19_RECONSTRUCAO_TEMPORARIA_E6_E_LEITURA_TERMUX"
 RECONSTRUCTION_CAPTURE="b33daab0a54705e95563bf3197a2f322d320324d"
 RECONSTRUCTION_RECEIPT=b"F3B4_R19_RESULT=E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED\n"
-def file_scope(reconstruct):return RECONSTRUCTION_FILES if reconstruct else FILES
-def receipt(reconstruct):return RECONSTRUCTION_RECEIPT if reconstruct else RECEIPT
+PROTECTED_FILES=RECONSTRUCTION_FILES|{STEM+"f3b4_r20.py"}
+PROTECTED_APPROVAL="AUTORIZO_R20_RESTORE_INTEGRAL_CATALOGO_E6_ISOLADO_E_LEITURA_TERMUX"
+PROTECTED_RECEIPT=b"F3B4_R20_RESULT=E6_PROTECTED_LOGICAL_RESTORE_VERIFIED_NOT_PROMOTED\n"
+def mode(reconstruct):
+    req(reconstruct is False or reconstruct is True or reconstruct=="protected","R6_MODE")
+    return "protected" if reconstruct=="protected" else "reconstruction" if reconstruct is True else "restore"
+def file_scope(reconstruct):
+    return {"restore":FILES,"reconstruction":RECONSTRUCTION_FILES,"protected":PROTECTED_FILES}[mode(reconstruct)]
+def receipt(reconstruct):
+    return {"restore":RECEIPT,"reconstruction":RECONSTRUCTION_RECEIPT,"protected":PROTECTED_RECEIPT}[mode(reconstruct)]
+def supervisor_result(reconstruct):
+    return {"restore":"E6_RESTORE_VERIFIED_NOT_PROMOTED","reconstruction":"E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED","protected":"E6_PROTECTED_LOGICAL_RESTORE_VERIFIED_NOT_PROMOTED"}[mode(reconstruct)]
+def stage_arg(stage,reconstruct):
+    req(stage in ("remote","debian"),"R6_STAGE")
+    return "--"+stage+{"restore":"","reconstruction":"-reconstruction","protected":"-protected"}[mode(reconstruct)]
 class Blocked(RuntimeError):pass
 def req(ok,reason):
     if not ok:raise Blocked(reason)
@@ -179,7 +192,7 @@ def remote(capture,head,digest,*,reconstruct=False):
         req(supervisor.MAX_WIRE==MAX_REQUEST,"R6_WIRE_VERSION")
         value=supervisor.serve(capture,head,LOCK,sys.stdin.fileno(),
             lambda offered:write_all(sys.stdout.fileno(),offered,time.monotonic()+30),reconstruct=reconstruct)
-        req(value==("E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED" if reconstruct else "E6_RESTORE_VERIFIED_NOT_PROMOTED"),"R6_SUPERVISOR_RESULT")
+        req(value==supervisor_result(reconstruct),"R6_SUPERVISOR_RESULT")
         old["prior_absent"](owned=LOCK)
     finally:
         if code.is_dir() and not code.is_symlink():
@@ -194,7 +207,7 @@ def ssh_argv(old,dest,files,capture,head,digest,*,reconstruct=False):
     old["custody"](old["KEY"],{0o400,0o600});old["custody"](old["KNOWN"],{0o400,0o600,0o644})
     rc,_=old["bounded"](["/usr/bin/ssh-keygen","-F",dest,"-f",str(old["KNOWN"])],limit=16384,timeout=10)
     req(rc==0,"R6_KNOWN_HOST")
-    command="sudo -n /usr/bin/python3 -I -B -u -c "+shlex.quote(files[SELF].decode("utf-8"))+(" --remote-reconstruction " if reconstruct else " --remote ")+capture+" "+head+" "+digest
+    command="sudo -n /usr/bin/python3 -I -B -u -c "+shlex.quote(files[SELF].decode("utf-8"))+(" "+stage_arg("remote",reconstruct)+" ")+capture+" "+head+" "+digest
     return ["/usr/bin/ssh","-F","/dev/null","-T","-o","StrictHostKeyChecking=yes",
         "-o","UserKnownHostsFile="+str(old["KNOWN"]),"-o","GlobalKnownHostsFile=/dev/null",
         "-o","IdentitiesOnly=yes","-o","PreferredAuthentications=publickey",
@@ -222,7 +235,7 @@ def debian(capture,head,digest,*,reconstruct=False):
     write_all(sys.stdout.fileno(),receipt(reconstruct),time.monotonic()+30)
 
 def native(capture,head,name,*,reconstruct=False):
-    if reconstruct:req(capture==RECONSTRUCTION_CAPTURE,"R19_CAPTURE")
+    if mode(reconstruct)!="restore":req(capture==RECONSTRUCTION_CAPTURE,"R19_CAPTURE")
     heads(capture,head);sys.path.insert(0,str(ROOT/"backend/scripts"))
     import frfinance_m18_15_f3b4_backup as b
     import frfinance_m18_15_f3b4_r1 as transfer
@@ -243,7 +256,7 @@ def native(capture,head,name,*,reconstruct=False):
     files=source();raw=bundle(head,files,reconstruct=reconstruct);digest=sha(raw);decode_bundle(raw,head,digest,reconstruct=reconstruct);old_module(files)
     directory=cap.HOME/".local/share/fr-finance/dev-backups";cipher=transfer.private_cipher(directory,name)
     _,audit=old.downloaded("FR_Finance_Auditoria_OCI_Readonly",old.AUDIT_SHA);network=old.network_helper()
-    approval=RECONSTRUCTION_APPROVAL if reconstruct else APPROVAL
+    approval={"restore":APPROVAL,"reconstruction":RECONSTRUCTION_APPROVAL,"protected":PROTECTED_APPROVAL}[mode(reconstruct)]
     req(input("Confirme a autorizacao: "+approval+"\n").strip()==approval,"R6_CONFIRMATION")
     env={"HOME":str(cap.HOME),"PATH":str(cap.PREFIX/"bin"),"LC_ALL":"C","PGPASSFILE":"/dev/null",
         "PGCONNECT_TIMEOUT":"5","PGOPTIONS":"-c default_transaction_read_only=on -c lock_timeout=5000 -c statement_timeout=120000"}
@@ -262,7 +275,7 @@ def native(capture,head,name,*,reconstruct=False):
     old.recover(network)
     req(source()==files and transfer.private_cipher(directory,name)==cipher,"R6_LOCAL_DRIFT")
     envelope=canonical({"audit":b64(audit),"bundle":b64(raw)})
-    argv=["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",files[SELF].decode("utf-8"),"--debian-reconstruction" if reconstruct else "--debian",capture,head,digest]
+    argv=["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",files[SELF].decode("utf-8"),stage_arg("debian",reconstruct),capture,head,digest]
     print("F3B4_R6_DISPATCH=START_NO_RETRY",flush=True)
     try:
         with process(argv) as child:
@@ -287,6 +300,9 @@ def main(args):
     elif len(args)==4 and args[0]=="--remote-reconstruction":remote(*args[1:],reconstruct=True)
     elif len(args)==4 and args[0]=="--debian-reconstruction":debian(*args[1:],reconstruct=True)
     elif len(args)==4 and args[0]=="--native-reconstruction":native(*args[1:],reconstruct=True)
+    elif len(args)==4 and args[0]=="--remote-protected":remote(*args[1:],reconstruct="protected")
+    elif len(args)==4 and args[0]=="--debian-protected":debian(*args[1:],reconstruct="protected")
+    elif len(args)==4 and args[0]=="--native-protected":native(*args[1:],reconstruct="protected")
     else:raise Blocked("R6_MODE")
 if __name__=="__main__":
     try:main(sys.argv[1:])
