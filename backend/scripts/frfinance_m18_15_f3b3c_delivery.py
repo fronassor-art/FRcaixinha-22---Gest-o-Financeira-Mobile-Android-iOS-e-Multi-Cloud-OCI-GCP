@@ -404,14 +404,22 @@ def main(args):
 def interrupted(signum,frame):
     raise KeyboardInterrupt("F3B3C_INTERRUPTED")
 
-if __name__=="__main__":
-    if sys.argv[1:2] in (["--remote"],["--debian"],["--termux"]):
+# All private modes share one lifecycle policy. A successful private
+# invocation emits only the already validated wire from main(), at both hops.
+PRIVATE_MODES=frozenset(("--remote","--debian","--remote-definitions","--debian-definitions"))
+
+def entrypoint(args):
+    mode=args[0] if args else ""
+    if mode in PRIVATE_MODES or mode=="--termux":
         for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):signal.signal(sig,interrupted)
-    try:rc=main(sys.argv[1:])
+    try:rc=main(args)
     except BaseException as e:
         emit("BLOCKED",type(e).__name__)
         if isinstance(e,RuntimeError) and re.fullmatch("[A-Z0-9_]{1,100}",str(e)):
             emit("REASON",str(e))
         rc=1
-    emit("PRODUCTION","BLOCKED") if sys.argv[1:2] not in (["--remote"],["--debian"]) or rc else None
-    sys.exit(rc)
+    if mode not in PRIVATE_MODES or rc:emit("PRODUCTION","BLOCKED")
+    return rc
+
+if __name__=="__main__":
+    sys.exit(entrypoint(sys.argv[1:]))

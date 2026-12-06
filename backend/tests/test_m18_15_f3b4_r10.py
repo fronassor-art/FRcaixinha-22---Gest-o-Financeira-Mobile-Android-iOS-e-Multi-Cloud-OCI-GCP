@@ -50,4 +50,68 @@ class ReviewDelivery(unittest.TestCase):
             self.assertEqual((Path(directory)/name).stat().st_mode&0o777,0o600)
     def test_invalid_kind(self):
         with self.assertRaises(m.b.Blocked):m.b.persist(Path("/unused"),b"x",kind="../bad")
+
+class EntrypointRegression(unittest.TestCase):
+    """Test the actual entrypoint lifecycle, not merely wire()/report()."""
+    def invoke(self,mode,*,failure=None,public=False):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        raw=d.wire(b"fixture",definitions=mode.endswith("-definitions"))
+        out=io.StringIO()
+        def execute(args):
+            self.assertEqual(args,[mode,H])
+            if failure:raise failure
+            if not public:print(raw.decode("ascii"),end="")
+            return 0
+        with patch.object(d,"main",side_effect=execute),patch.object(d.signal,"signal") as signals,contextlib.redirect_stdout(out):
+            rc=d.entrypoint([mode,H])
+        return rc,out.getvalue().encode(),raw,signals
+    def test_remote_definitions_no_trailer(self):
+        rc,out,raw,_=self.invoke("--remote-definitions")
+        self.assertEqual(out,raw)
+        self.assertEqual(d.report(out,rc,definitions=True),b"fixture")
+    def test_debian_definitions_no_trailer(self):
+        rc,out,raw,_=self.invoke("--debian-definitions")
+        self.assertEqual(out,raw)
+        self.assertEqual(d.report(out,rc,definitions=True),b"fixture")
+    def test_both_hops_strict(self):
+        rc,out,_,_=self.invoke("--remote-definitions")
+        left=d.report(out,rc,definitions=True)
+        rc,out,_,_=self.invoke("--debian-definitions")
+        self.assertEqual(d.report(out,rc,definitions=True),left)
+    def test_legacy_modes_no_trailer(self):
+        for mode in ("--remote","--debian"):
+            rc,out,raw,_=self.invoke(mode)
+            self.assertEqual(out,raw)
+            self.assertEqual(d.report(out,rc),b"fixture")
+    def test_all_private_modes_install_signals(self):
+        from unittest.mock import call
+        for mode in d.PRIVATE_MODES:
+            _,_,_,signals=self.invoke(mode)
+            self.assertEqual(signals.call_args_list,[call(sig,d.interrupted) for sig in
+                (d.signal.SIGTERM,d.signal.SIGINT,d.signal.SIGHUP)])
+    def test_failure_no_receipt(self):
+        for mode in d.PRIVATE_MODES:
+            rc,out,_,_=self.invoke(mode,failure=d.Blocked("PRIOR_WORKSPACE"))
+            self.assertEqual(rc,1)
+            self.assertIn(b"F3B3C_DELIVERY_REASON=PRIOR_WORKSPACE\n",out)
+            self.assertIn(b"F3B3C_DELIVERY_PRODUCTION=BLOCKED\n",out)
+            self.assertNotIn(b"PRIVATE_REPORT=",out)
+            with self.assertRaisesRegex(d.Blocked,"PRIOR_WORKSPACE"):
+                d.report(out,rc,definitions=mode.endswith("-definitions"))
+    def test_interruption_no_receipt(self):
+        rc,out,_,_=self.invoke("--remote-definitions",failure=KeyboardInterrupt("F3B3C_INTERRUPTED"))
+        self.assertEqual(rc,1)
+        self.assertNotIn(b"PRIVATE_REPORT=",out)
+    def test_public_mode_retains_status(self):
+        rc,out,_,_=self.invoke("--termux",public=True)
+        self.assertEqual(rc,0)
+        self.assertEqual(out,b"F3B3C_DELIVERY_PRODUCTION=BLOCKED\n")
+    def test_original_bad_trailer_still_rejected(self):
+        for mode in ("--remote-definitions","--debian-definitions"):
+            rc,out,_,_=self.invoke(mode)
+            with self.assertRaisesRegex(d.Blocked,"UNEXPECTED_REMOTE_OUTPUT"):
+                d.report(out+b"F3B3C_DELIVERY_PRODUCTION=BLOCKED\n",rc,definitions=True)
+
 if __name__=="__main__":unittest.main()
