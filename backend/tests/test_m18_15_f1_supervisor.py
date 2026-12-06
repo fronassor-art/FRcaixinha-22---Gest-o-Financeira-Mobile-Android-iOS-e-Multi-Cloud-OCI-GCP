@@ -7,6 +7,7 @@ import stat
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec=importlib.util.spec_from_file_location("f1",Path(__file__).resolve().parents[1]/"scripts/frfinance_m18_15_f1_supervisor.py")
 m=importlib.util.module_from_spec(spec)
@@ -158,6 +159,62 @@ class SupervisorTests(unittest.TestCase):
     def test_timeout(self):
         with self.assertRaises(m.subprocess.TimeoutExpired):
             m.command(["/bin/sleep","5"],limit=.1)
+
+
+class IndexTransportTests(unittest.TestCase):
+    def fixture(self, root):
+        apt=Path(root);(apt/"lists").mkdir()
+        conf=apt/"apt.conf";conf.write_text(f'Dir::State::lists "{apt/"lists"}";\nAcquire::https::Verify-Peer "true";\n')
+        return apt,conf,apt/"sources.list",apt/"keyring.gpg"
+    def test_fixed_mirrors(self):
+        self.assertEqual(m.archive_mirrors("arm64",False),("https://ports.ubuntu.com/ubuntu-ports",))
+        self.assertEqual(m.archive_mirrors("amd64",True),("https://security.ubuntu.com/ubuntu","https://archive.ubuntu.com/ubuntu"))
+        for arch,ci in (("arm64",True),("amd64",False),("wrong",True)):
+            with self.assertRaises(RuntimeError):m.archive_mirrors(arch,ci)
+    def test_first_success(self):
+        with tempfile.TemporaryDirectory() as t:
+            apt,conf,sources,key=self.fixture(t)
+            with patch.object(m,"command",return_value="") as call:
+                self.assertEqual(m.signed_index_update(apt,conf,sources,key,"amd64",True,{}),apt/"lists")
+            self.assertEqual(call.call_count,1)
+            self.assertEqual(sources.read_text().count("https://security.ubuntu.com/ubuntu"),3)
+            self.assertEqual(sources.read_text().count(m.ARCHIVE_FINGERPRINT),3)
+            self.assertIn('Acquire::ForceIPv4 "true";',conf.read_text())
+            self.assertIn('Acquire::https::Verify-Peer "true";',conf.read_text())
+    def test_timeout_fresh_state(self):
+        with tempfile.TemporaryDirectory() as t:
+            apt,conf,sources,key=self.fixture(t)
+            (apt/"lists"/"partial-index").touch()
+            with patch.object(m,"command",side_effect=[m.subprocess.TimeoutExpired("apt-get",120),""]) as call:
+                self.assertEqual(m.signed_index_update(apt,conf,sources,key,"amd64",True,{}),apt/"lists-ci-retry")
+            self.assertEqual(call.call_count,2)
+            self.assertEqual(sources.read_text().count("https://archive.ubuntu.com/ubuntu"),3)
+            self.assertIn(str(apt/"lists-ci-retry"),conf.read_text())
+            self.assertEqual(list((apt/"lists-ci-retry").iterdir()),[])
+            self.assertTrue((apt/"lists"/"partial-index").exists())
+    def test_no_retry_on_apt_rejection(self):
+        with tempfile.TemporaryDirectory() as t:
+            apt,conf,sources,key=self.fixture(t)
+            with patch.object(m,"command",side_effect=RuntimeError("COMMAND_FAILED_APT_GET")) as call:
+                with self.assertRaises(RuntimeError):m.signed_index_update(apt,conf,sources,key,"amd64",True,{})
+            self.assertEqual(call.call_count,1)
+            self.assertFalse((apt/"lists-ci-retry").exists())
+    def test_two_timeouts_fail(self):
+        with tempfile.TemporaryDirectory() as t:
+            apt,conf,sources,key=self.fixture(t)
+            with patch.object(m,"command",side_effect=m.subprocess.TimeoutExpired("apt-get",120)) as call:
+                with self.assertRaises(m.subprocess.TimeoutExpired):m.signed_index_update(apt,conf,sources,key,"amd64",True,{})
+            self.assertEqual(call.call_count,2)
+    def test_oracle_unchanged(self):
+        with tempfile.TemporaryDirectory() as t:
+            apt,conf,sources,key=self.fixture(t)
+            before=conf.read_bytes()
+            with patch.object(m,"command",side_effect=m.subprocess.TimeoutExpired("apt-get",240)) as call:
+                with self.assertRaises(m.subprocess.TimeoutExpired):m.signed_index_update(apt,conf,sources,key,"arm64",False,{})
+            self.assertEqual(call.call_count,1)
+            self.assertEqual(call.call_args.kwargs["limit"],240)
+            self.assertEqual(conf.read_bytes(),before)
+            self.assertEqual(sources.read_text().count("https://ports.ubuntu.com/ubuntu-ports"),3)
 
 
 if __name__=="__main__":

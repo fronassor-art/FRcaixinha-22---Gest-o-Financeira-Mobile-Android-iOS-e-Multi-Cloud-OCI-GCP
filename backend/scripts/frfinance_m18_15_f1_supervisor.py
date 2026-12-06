@@ -223,6 +223,47 @@ def verify_signature_status(raw):
                                  for a in signatures), "ARCHIVE_SIGNER_FINGERPRINT")
 
 
+def archive_mirrors(arch, ci):
+    req((arch,ci) in (("amd64",True),("arm64",False)), "PACKAGE_ARCH_MODE")
+    if ci:
+        return ("https://security.ubuntu.com/ubuntu",
+                "https://archive.ubuntu.com/ubuntu")
+    return ("https://ports.ubuntu.com/ubuntu-ports",)
+
+
+def signed_index_update(apt, conf, sources, keyring, arch, ci, env):
+    # Retry only a timed-out transport, never a rejected APT/signature
+    # check. Each attempt uses fresh index state, still verified by APT
+    # and independently by the caller's pinned gpgv checks.
+    mirrors=archive_mirrors(arch,ci)
+    original_conf=conf.read_text()
+    lists=apt/"lists"
+    anchor=f'Dir::State::lists "{lists}";'
+    req(original_conf.count(anchor)==1,"APT_LISTS_ANCHOR")
+    for index,mirror in enumerate(mirrors):
+        if index:
+            lists=apt/"lists-ci-retry"
+            lists.mkdir(mode=0o755)
+        sources.write_text("".join(
+            f"deb [arch={arch} signed-by={keyring},{ARCHIVE_FINGERPRINT}] {mirror} {suite} universe\n"
+            for suite in ("noble","noble-updates","noble-security")))
+        contents=original_conf.replace(anchor,f'Dir::State::lists "{lists}";')
+        if ci:
+            # Hosted CI only: avoid IPv6 routing stalls and unused metadata.
+            contents+='\nAcquire::ForceIPv4 "true";\nAcquire::IndexTargets::deb::DEP-11::DefaultEnabled "false";\n'
+            conf.write_text(contents)
+        try:
+            print("F1_INDEX_ATTEMPT="+str(index+1),flush=True)
+            command(["apt-get","update"],env=env,limit=120 if ci else 240)
+        except subprocess.TimeoutExpired:
+            if index+1==len(mirrors):
+                raise
+            print("F1_INDEX_RETRY=TIMEOUT_FRESH_LISTS",flush=True)
+            continue
+        return lists
+    raise RuntimeError("APT_INDEX_UNREACHABLE")
+
+
 def acquire(work, arch, ci):
     req((arch,ci) in (("amd64",True),("arm64",False)), "PACKAGE_ARCH_MODE")
     keyring=trusted_keyring(work,ci)
@@ -234,11 +275,7 @@ def acquire(work, arch, ci):
     account = pwd.getpwnam("_apt")
     os.chown(apt / "download", account.pw_uid, account.pw_gid)
     (apt / "status").touch()
-    mirror = "https://ports.ubuntu.com/ubuntu-ports" if arch == "arm64" else "https://archive.ubuntu.com/ubuntu"
     sources = apt / "sources.list"
-    sources.write_text("".join(
-        f"deb [arch={arch} signed-by={keyring},{ARCHIVE_FINGERPRINT}] {mirror} {suite} universe\n"
-        for suite in ("noble", "noble-updates", "noble-security")))
     conf = apt / "apt.conf"
     conf.write_text(f'''
 Dir::Etc::main "/dev/null";
@@ -274,8 +311,8 @@ Acquire::https::Verify-Peer "true";
 Acquire::https::Verify-Host "true";
 ''')
     env = dict(BASE_ENV, APT_CONFIG=str(conf), HOME=str(work))
-    command(["apt-get", "update"], env=env, limit=240)
-    releases = sorted((apt / "lists").glob("*_InRelease"))
+    lists=signed_index_update(apt,conf,sources,keyring,arch,ci,env)
+    releases = sorted(lists.glob("*_InRelease"))
     req(len(releases) == 3, "SIGNED_RELEASE_COUNT")
     for p in releases:
         # Independent verification against the preinstalled Ubuntu archive keyring.
