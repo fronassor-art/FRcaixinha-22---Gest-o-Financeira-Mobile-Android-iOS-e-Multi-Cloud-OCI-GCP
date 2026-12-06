@@ -444,6 +444,22 @@ COMMIT;""")
     protected.execute(a,report_expected,lambda:report(psql,"ci",None),
         lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="CI_R5_RESTORE"))
     print("F3B4_R5_CI_FRAMED_RECEIVE_RESTORE=PASS")
+    import tempfile as tf
+    import frfinance_m18_15_f3b4_r6 as relay
+    session=gate.Session(head,head,recipient)
+    with tf.TemporaryFile() as channel:
+        channel.write(supervisor.offer(head,head,session.challenge,recipient));channel.seek(0)
+        _,nonce,dest=relay.read_offer(channel.fileno(),head,head)
+    packet=supervisor.request(transfer.seal(age,plain,head,head,nonce,dest,None))
+    with tf.TemporaryFile() as channel:
+        channel.write(packet);channel.seek(0);transported=relay.read_packet(channel.fileno())
+    sealed,digest=supervisor.decode_request(transported)
+    verified=session.receive(age,sealed,key,digest,None)
+    a,report_expected=unframe(verified,head)
+    sql("BEGIN READ WRITE; UPDATE public.f3b4_ci_identity SET value='r6-wire' WHERE id=1; COMMIT;")
+    protected.execute(a,report_expected,lambda:report(psql,"ci",None),
+        lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="CI_R6_RESTORE"))
+    print("F3B4_R6_CI_TRANSPORT_RESTORE=PASS")
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
 

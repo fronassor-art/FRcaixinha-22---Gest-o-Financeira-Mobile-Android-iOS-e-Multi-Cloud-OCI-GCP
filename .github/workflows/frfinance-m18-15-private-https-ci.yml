@@ -244,3 +244,11 @@ jobs:
           set -euo pipefail
           python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r5.py -v
           grep -Fx 'F3B4_R5_CI_FRAMED_RECEIVE_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt
+
+
+      - name: F3B4-R6 authenticated delivery and relay protocol guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r6.py -v
+          grep -Fx 'F3B4_R6_CI_TRANSPORT_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt
