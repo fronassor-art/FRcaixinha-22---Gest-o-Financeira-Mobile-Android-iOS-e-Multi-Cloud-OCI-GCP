@@ -170,3 +170,9 @@ jobs:
           grep -Fx 'F3B3B_ORACLE_APPROVAL=SPECIFIC_REQUIRED' /tmp/frfinance-f3b3b-review.txt
           grep -Fx 'F3B3B_PRODUCTION=BLOCKED' /tmp/frfinance-f3b3b-review.txt
           grep -Fx 'F3B3B_CI_COMPARISON=2_OF_2_PASS' /tmp/frfinance-f2b-ci-result.txt
+
+      - name: F3B3B-R2 real PostgreSQL 18 socket permission representation
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Fx 'F3B3B_R2_REAL_PG18_MODE=3_OF_3_PASS' /tmp/frfinance-f2b-ci-result.txt

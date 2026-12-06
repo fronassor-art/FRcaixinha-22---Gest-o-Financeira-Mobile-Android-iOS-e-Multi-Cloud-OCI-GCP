@@ -162,6 +162,22 @@ def command_args(r8,config):
     return [r8.r3.PG_BIN/"postgres","-D",CANDIDATE,
         *[v for k,value in config.items() for v in ("-c",k+"="+value)]]
 
+def config_matches(name,expected,actual):
+    # PG18 postgres -C uses GetConfigOption, which can print the integer
+    # permission mask in decimal rather than SHOW's octal representation.
+    # Accept ONLY the exact equivalents of 0700; no generic numeric coercion.
+    if name=="unix_socket_permissions":
+        return expected=="0700" and actual in ("0700","448")
+    return actual==expected
+
+def socket_custody(sock,uid,gid):
+    directory=sock.lstat()
+    endpoint=(sock/".s.PGSQL.5433").lstat()
+    req(stat.S_ISDIR(directory.st_mode) and stat.S_IMODE(directory.st_mode)==0o700
+        and (directory.st_uid,directory.st_gid)==(uid,gid),"PG_SOCKET_DIRECTORY_CUSTODY")
+    req(stat.S_ISSOCK(endpoint.st_mode) and stat.S_IMODE(endpoint.st_mode)==0o700
+        and (endpoint.st_uid,endpoint.st_gid)==(uid,gid),"PG_SOCKET_CUSTODY")
+
 def helpers():
     import frfinance_m18_15_f2b_oracle_trial as r8
     return r8
@@ -197,7 +213,7 @@ def namespace(work,parent_net,parent_mount):
     args=command_args(r8,config)
     for k,value in config.items():
         got=r8.f1.command(r8.unprivileged("postgres",*args,"-C",k),limit=15).strip()
-        req(got==value,"PG_CONFIG_"+k.upper())
+        req(config_matches(k,value,got),"PG_CONFIG_"+k.upper())
     p=subprocess.Popen(r8.unprivileged("postgres",*args),env=ENV,
         stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     raw=None
@@ -212,6 +228,7 @@ def namespace(work,parent_net,parent_mount):
             time.sleep(.25)
         req(not r8.f1.command(["ss","-ltnH"]).strip()
             and not r8.f1.command(["ss","-lunH"]).strip(),"TCP_LISTENER")
+        socket_custody(sock,account.pw_uid,account.pw_gid)
         child=subprocess.run(r8.unprivileged("postgres",r8.r3.PG_BIN/"psql",
             "-X","-w","-qAt","-v","ON_ERROR_STOP=1","-h",sock,"-p","5433",
             "-U","frc_ai_owner","-d","frcaixinha_aistudio_dev","-f","-"),
@@ -315,6 +332,14 @@ def main(args):
         req(args[3] in wanted and result["catalog_differences"]==wanted[args[3]]
             and not result["context_differences"] and not result["trial_config_differences"],"CI_EXPECTATION")
         print("F3B3B_CI_"+args[3].upper()+"=PASS")
+    elif len(args)==2 and args[0]=="--ci-socket-mode":
+        req(os.environ.get("GITHUB_ACTIONS")=="true","CI_ONLY")
+        req(args[1] in ("accept","reject"),"CI_EXPECTATION")
+        raw=sys.stdin.buffer.read(33)
+        req(0<len(raw)<=32 and re.fullmatch(rb"[0-9]+\n",raw),"CI_MODE_OUTPUT")
+        got=raw.decode("ascii").rstrip("\n")
+        req(config_matches("unix_socket_permissions","0700",got)==(args[1]=="accept"),"CI_EXPECTATION")
+        print("F3B3B_SOCKET_MODE_CI_"+args[1].upper()+"=PASS")
     elif args==["--oracle-capture-private"]:
         def interrupted(signum,frame):
             raise KeyboardInterrupt("F3B3B_INTERRUPTED")

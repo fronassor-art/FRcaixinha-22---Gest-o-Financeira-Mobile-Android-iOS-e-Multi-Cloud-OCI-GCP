@@ -231,3 +231,13 @@ F3B3B="$PWD/backend/scripts/frfinance_m18_15_f3b3b_catalog_compare.py"
 python -B "$F3B3B" --ci-compare "$D/f3b3a-a.jsonl" "$D/f3b3a-c.jsonl" match
 python -B "$F3B3B" --ci-compare "$D/f3b3a-c.jsonl" "$D/f3b3a-d.jsonl" acl_policy
 echo F3B3B_CI_COMPARISON=2_OF_2_PASS
+
+# F3B3B-R2: exercise the actual PostgreSQL 18 -C representation on the
+# same existing network-isolated fixture, no startup/reload or SQL changes.
+test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$CID")" = none
+for mode in 0700 0750 0777; do
+    docker exec -u postgres "$CID" bash -ec 'LC_ALL=C postgres -D "$PGDATA" -c "unix_socket_permissions=$1" -C unix_socket_permissions' _ "$mode" > "$D/f3b3b-mode.txt"
+    if [ "$mode" = 0700 ]; then expected=accept; else expected=reject; fi
+    python -B "$F3B3B" --ci-socket-mode "$expected" < "$D/f3b3b-mode.txt"
+done
+echo F3B3B_R2_REAL_PG18_MODE=3_OF_3_PASS

@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 from pathlib import Path
 import sys
 import tempfile
@@ -128,5 +129,49 @@ class Compare(unittest.TestCase):
         with patch.object(m,"run_oracle") as f:
             self.assertEqual(m.main(["--review"]),0)
         f.assert_not_called()
+
+class SocketMode(unittest.TestCase):
+    def test_decimal_equivalent(self):
+        self.assertTrue(m.config_matches("unix_socket_permissions","0700","448"))
+    def test_octal_equivalent(self):
+        self.assertTrue(m.config_matches("unix_socket_permissions","0700","0700"))
+    def test_reject_other_modes(self):
+        for value in ("0777","511","0750","488","0701","449","0600","384","700","0448","0o700","448 ","+448",""):
+            with self.subTest(value=value):
+                self.assertFalse(m.config_matches("unix_socket_permissions","0700",value))
+    def test_no_expected_mode_drift(self):
+        self.assertFalse(m.config_matches("unix_socket_permissions","0777","0777"))
+    def test_no_other_config_relaxation(self):
+        self.assertFalse(m.config_matches("port","5433","05433"))
+        self.assertFalse(m.config_matches("listen_addresses","","127.0.0.1"))
+        self.assertTrue(m.config_matches("archive_mode","off","off"))
+    def test_actual_socket_custody(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"sock";p.mkdir(mode=0o700)
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+                endpoint=p/".s.PGSQL.5433";sock.bind(str(endpoint));endpoint.chmod(0o700)
+                m.socket_custody(p,os.geteuid(),os.getegid())
+                endpoint.chmod(0o770)
+                with self.assertRaises(m.Blocked):m.socket_custody(p,os.geteuid(),os.getegid())
+                endpoint.chmod(0o700);p.chmod(0o750)
+                with self.assertRaises(m.Blocked):m.socket_custody(p,os.geteuid(),os.getegid())
+    def test_socket_wrong_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"sock";p.mkdir(mode=0o700)
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+                endpoint=p/".s.PGSQL.5433";sock.bind(str(endpoint));endpoint.chmod(0o700)
+                with self.assertRaises(m.Blocked):m.socket_custody(p,os.geteuid()+1,os.getegid())
+    def test_non_socket_and_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"sock";p.mkdir(mode=0o700)
+            endpoint=p/".s.PGSQL.5433";endpoint.touch(mode=0o700)
+            with self.assertRaises(m.Blocked):m.socket_custody(p,os.geteuid(),os.getegid())
+            endpoint.unlink()
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+                target=p/"real";sock.bind(str(target));target.chmod(0o700);endpoint.symlink_to(target)
+                with self.assertRaises(m.Blocked):m.socket_custody(p,os.geteuid(),os.getegid())
+    def test_real_binary_cli_gate(self):
+        with patch.dict(os.environ,{"GITHUB_ACTIONS":"false"}):
+            with self.assertRaises(m.Blocked):m.main(["--ci-socket-mode","accept"])
 
 if __name__=="__main__":unittest.main()
