@@ -32,6 +32,8 @@ jobs:
           trap 'rm -rf -- "$D"' EXIT
           sudo apt-get update -qq
           (cd "$D" && apt-get download caddy)
+          mkdir -m 0700 "$RUNNER_TEMP/frfinance-f1-input"
+          install -m 0600 "$D"/caddy_*.deb "$RUNNER_TEMP/frfinance-f1-input/caddy.deb"
           dpkg-deb -x "$D"/caddy_*.deb "$D/pkg"
           python -B backend/scripts/frfinance_m18_15_private_https_ci.py "$D/pkg/usr/bin/caddy" | tee "$D/result.txt"
           grep -Fx 'PRIVATE_HTTPS_SYNTHETIC_ROUTE_MATRIX=PASS' "$D/result.txt"
@@ -50,7 +52,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f1_supervisor.py --ci | tee /tmp/frfinance-f1-ci-result.txt
+          trap 'rm -f -- "$RUNNER_TEMP/frfinance-f1-input/caddy.deb"; rmdir -- "$RUNNER_TEMP/frfinance-f1-input"' EXIT
+          sudo env GITHUB_ACTIONS=true FR_FINANCE_F1_CI_PACKAGE="$RUNNER_TEMP/frfinance-f1-input/caddy.deb" /usr/bin/python3 -B backend/scripts/frfinance_m18_15_f1_supervisor.py --ci | tee /tmp/frfinance-f1-ci-result.txt
+          grep -Fx 'F1_CI_SIGNED_INDEX=NOBLE_PASS' /tmp/frfinance-f1-ci-result.txt
+          grep -Fx 'F1_CI_SIGNED_INDEX=NOBLE-UPDATES_PASS' /tmp/frfinance-f1-ci-result.txt
+          grep -Fx 'F1_CI_SIGNED_INDEX=NOBLE-SECURITY_PASS' /tmp/frfinance-f1-ci-result.txt
+          grep -Fx 'F1_CI_PACKAGE_SOURCE=SAME_RUNNER_SIGNED_INDEX_CHAIN' /tmp/frfinance-f1-ci-result.txt
           grep -Fx 'F1_SYNTHETIC_ONLY=PASS' /tmp/frfinance-f1-ci-result.txt
           grep -Fx 'PRIVATE_TLS_NEGATIVES=2_OF_2_PASS' /tmp/frfinance-f1-ci-result.txt
       - uses: actions/setup-python@v5

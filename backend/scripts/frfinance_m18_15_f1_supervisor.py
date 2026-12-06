@@ -3,6 +3,8 @@
 No installation, host networking changes, real backend, DB or secret access.
 """
 import hashlib
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import http.client
 import importlib.util
 import json
@@ -264,9 +266,156 @@ def signed_index_update(apt, conf, sources, keyring, arch, ci, env):
     raise RuntimeError("APT_INDEX_UNREACHABLE")
 
 
-def acquire(work, arch, ci):
-    req((arch,ci) in (("amd64",True),("arm64",False)), "PACKAGE_ARCH_MODE")
-    keyring=trusted_keyring(work,ci)
+CI_LISTS=Path("/var/lib/apt/lists")
+CI_SUITES=("noble","noble-updates","noble-security")
+CI_INDEX_MAX=160*1024*1024
+
+def release_index(raw,suite,now):
+    fields={}
+    name=None
+    for line in raw.splitlines():
+        if line.startswith((" ","\t")):
+            req(name is not None,"CI_RELEASE_CONTINUATION")
+            fields[name]+="\n"+line.strip()
+        elif line:
+            req(": " in line or line.endswith(":"),"CI_RELEASE_FIELD")
+            name,value=line.split(":",1)
+            req(name not in fields,"CI_RELEASE_DUPLICATE")
+            fields[name]=value.strip()
+    req(suite in CI_SUITES and fields.get("Origin")=="Ubuntu"
+        and fields.get("Suite")==suite and fields.get("Codename")=="noble"
+        and "amd64" in fields.get("Architectures","").split()
+        and "universe" in fields.get("Components","").split(),"CI_RELEASE_SCOPE")
+    def date(name):
+        value=parsedate_to_datetime(fields[name])
+        req(value.tzinfo is not None,"CI_RELEASE_DATE")
+        return value
+    req(date("Date")<=now+timedelta(seconds=10),"CI_RELEASE_FUTURE")
+    if "Valid-Until" in fields:
+        req(now<=date("Valid-Until"),"CI_RELEASE_EXPIRED")
+    matches=[]
+    for line in fields.get("SHA256","").splitlines():
+        parts=line.split()
+        if len(parts)==3 and parts[2]=="universe/binary-amd64/Packages":
+            sha,size,_=parts
+            req(re.fullmatch("[0-9a-f]{64}",sha) and size.isdecimal()
+                and 0<int(size)<=CI_INDEX_MAX,"CI_INDEX_RECORD")
+            matches.append((sha,int(size)))
+    req(len(matches)==1,"CI_INDEX_RECORD_COUNT")
+    return matches[0]
+
+def ci_index_pair(directory,suite):
+    req(suite in CI_SUITES,"CI_SUITE")
+    suffix="_dists_"+suite+"_InRelease"
+    pairs=[]
+    for release in sorted(directory.glob("*"+suffix)):
+        prefix=release.name[:-len("InRelease")]
+        for ext in ("",".lz4",".xz",".gz",".zst"):
+            index=directory/(prefix+"universe_binary-amd64_Packages"+ext)
+            if index.exists() or index.is_symlink():
+                pairs.append((release,index))
+    req(len(pairs)==1,"CI_INDEX_PAIR_COUNT")
+    return pairs[0]
+
+def copy_ci_input(src,dst,maximum):
+    st=src.lstat()
+    req(stat.S_ISREG(st.st_mode) and 0<st.st_size<=maximum,"CI_INPUT_SCOPE")
+    copy_download(src,dst,st.st_size)
+
+def index_packages(path):
+    # Consume only the already independently authenticated Packages file.
+    # Retain all Caddy versions, reject ambiguous metadata.
+    found={}
+    with path.open("r",encoding="utf-8",errors="strict") as f:
+        fields=[]
+        for line in f:
+            if line.strip():
+                fields.append(line)
+                continue
+            if fields:
+                parse_caddy_stanza("".join(fields),found)
+                fields=[]
+        if fields:
+            parse_caddy_stanza("".join(fields),found)
+    return found
+
+def parse_caddy_stanza(raw,found):
+    if "Package: caddy" not in raw.splitlines() or "Architecture: amd64" not in raw.splitlines():
+        return
+    versions=[l[9:] for l in raw.splitlines() if l.startswith("Version: ")]
+    req(len(versions)==1 and re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]*",versions[0]),"CI_PACKAGE_VERSION")
+    version=versions[0]
+    record=package_record(raw,version,"amd64")
+    req(version not in found or found[version]==record,"CI_PACKAGE_CONFLICT")
+    found[version]=record
+
+def select_ci_package(records):
+    req(bool(records),"CI_PACKAGE_MISSING")
+    merged={}
+    for record in records:
+        for version,meta in record.items():
+            req(version not in merged or merged[version]==meta,"CI_PACKAGE_CONFLICT")
+            merged[version]=meta
+    req(bool(merged),"CI_PACKAGE_MISSING")
+    best=None
+    for version in sorted(merged):
+        if best is None:
+            best=version
+            continue
+        p=subprocess.run(["/usr/bin/dpkg","--compare-versions",version,"gt",best],
+            env=BASE_ENV,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,timeout=10)
+        req(p.returncode in (0,1),"CI_VERSION_COMPARISON")
+        if p.returncode==0:
+            best=version
+    return best,*merged[best]
+
+def verified_ci_package(work,keyring):
+    req(os.environ.get("GITHUB_ACTIONS")=="true" and platform.machine()=="x86_64"
+        and os.geteuid()==0,"CI_PACKAGE_MODE")
+    # Public, untrusted inputs from the existing successful APT step of
+    # THIS runner. No shared cache and no new network acquisition. APT
+    # already checked the releases; independently reproduce their
+    # signatures, freshness, package-index and .deb hash chain here.
+    source=Path(os.environ.get("FR_FINANCE_F1_CI_PACKAGE",""))
+    req(source.is_absolute() and source.name=="caddy.deb"
+        and source.parent.name=="frfinance-f1-input","CI_PACKAGE_INPUT")
+    area=work/"signed-ci"
+    area.mkdir(mode=0o700)
+    records=[]
+    for suite in CI_SUITES:
+        release,index=ci_index_pair(CI_LISTS,suite)
+        slot=area/suite
+        slot.mkdir(mode=0o700)
+        sealed=slot/"InRelease"
+        plain=slot/"Release"
+        copy_ci_input(release,sealed,2*1024*1024)
+        verify_signature_status(command(["gpgv","--homedir",work/"gpg-home",
+            "--status-fd","1","--keyring",keyring,"--output",plain,sealed],limit=30))
+        req(plain.is_file() and 0<plain.stat().st_size<=2*1024*1024,"CI_RELEASE_SIZE")
+        sha,size=release_index(plain.read_text(encoding="utf-8"),suite,datetime.now(timezone.utc))
+        packed=slot/("Packages"+index.suffix if index.suffix in (".lz4",".xz",".gz",".zst") else "Packages.input")
+        copy_ci_input(index,packed,CI_INDEX_MAX)
+        decoded=slot/"Packages.verified"
+        with decoded.open("xb") as output:
+            subprocess.run(["/usr/bin/prlimit","--fsize="+str(size)+":"+str(size),"--",
+                "/usr/lib/apt/apt-helper","cat-file",str(packed)],
+                env=BASE_ENV,stdin=subprocess.DEVNULL,stdout=output,
+                stderr=subprocess.DEVNULL,timeout=90,check=True)
+        verify_package(decoded,sha,size)
+        records.append(index_packages(decoded))
+        print("F1_CI_SIGNED_INDEX="+suite.upper()+"_PASS",flush=True)
+    print("UBUNTU_ARCHIVE_SIGNER_FINGERPRINT=PASS",flush=True)
+    version,sha,size=select_ci_package(records)
+    dest=work/"package.deb"
+    copy_download(source,dest,size)
+    verify_package(dest,sha,size)
+    print("F1_CI_PACKAGE_SOURCE=SAME_RUNNER_SIGNED_INDEX_CHAIN",flush=True)
+    return version,sha,size,dest
+
+
+def acquire_oracle_package(work,keyring,arch,ci):
+    req((arch,ci)==("arm64",False),"ORACLE_PACKAGE_SCOPE")
     # No host APT config, hooks, cached lists, dpkg status, or third-party sources.
     apt = work / "apt"
     apt.mkdir(mode=0o755)
@@ -332,6 +481,16 @@ Acquire::https::Verify-Host "true";
     dest = work / "package.deb"
     copy_download(files[0], dest, size)
     verify_package(dest, sha, size)
+    return version,sha,size,dest
+
+
+def acquire(work, arch, ci):
+    req((arch,ci) in (("amd64",True),("arm64",False)), "PACKAGE_ARCH_MODE")
+    keyring=trusted_keyring(work,ci)
+    if ci:
+        version,sha,size,dest=verified_ci_package(work,keyring)
+    else:
+        version,sha,size,dest=acquire_oracle_package(work,keyring,arch,ci)
     for field, expected in (("Package","caddy"),("Version",version),("Architecture",arch)):
         req(command(["dpkg-deb","--field",dest,field]).strip() == expected, "DEB_CONTROL_MISMATCH")
     extract = work / "extracted"

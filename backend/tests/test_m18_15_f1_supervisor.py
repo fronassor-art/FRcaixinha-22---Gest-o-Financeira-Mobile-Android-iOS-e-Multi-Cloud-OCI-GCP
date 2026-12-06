@@ -1,4 +1,5 @@
 import hashlib
+from datetime import datetime, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -215,6 +216,68 @@ class IndexTransportTests(unittest.TestCase):
             self.assertEqual(call.call_args.kwargs["limit"],240)
             self.assertEqual(conf.read_bytes(),before)
             self.assertEqual(sources.read_text().count("https://ports.ubuntu.com/ubuntu-ports"),3)
+
+
+class SignedRunnerInputs(unittest.TestCase):
+    def release(self, **changes):
+        values={"Origin":"Ubuntu","Suite":"noble-updates","Codename":"noble",
+            "Architectures":"amd64 arm64","Components":"main universe",
+            "Date":"Fri, 04 Dec 2026 00:00:00 UTC",
+            "Valid-Until":"Fri, 11 Dec 2026 00:00:00 UTC",
+            "SHA256":"\n "+SHA+" 123 universe/binary-amd64/Packages"}
+        values.update(changes)
+        return "\n".join(k+": "+v for k,v in values.items())
+    def now(self):
+        return datetime(2026,12,5,tzinfo=timezone.utc)
+    def test_release_auth_scope(self):
+        self.assertEqual(m.release_index(self.release(),"noble-updates",self.now()),(SHA,123))
+    def test_release_wrong_scope(self):
+        for key,value in (("Origin","Other"),("Suite","noble"),("Codename","jammy"),
+                          ("Architectures","arm64"),("Components","main")):
+            with self.subTest(key=key),self.assertRaises(RuntimeError):
+                m.release_index(self.release(**{key:value}),"noble-updates",self.now())
+    def test_release_invalid_time(self):
+        for key,value in (("Date","Sun, 06 Dec 2026 00:00:00 UTC"),
+                          ("Valid-Until","Thu, 03 Dec 2026 00:00:00 UTC")):
+            with self.assertRaises(RuntimeError):
+                m.release_index(self.release(**{key:value}),"noble-updates",self.now())
+    def test_release_hash_must_be_unique(self):
+        for val in ("", "\n bad 123 universe/binary-amd64/Packages",
+                    "\n "+SHA+" 123 universe/binary-amd64/Packages\n "+SHA+" 123 universe/binary-amd64/Packages"):
+            with self.assertRaises(RuntimeError):
+                m.release_index(self.release(SHA256=val),"noble-updates",self.now())
+    def test_exact_pair(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            release=p/"mirror_dists_noble_InRelease";release.touch()
+            index=p/"mirror_dists_noble_universe_binary-amd64_Packages.lz4";index.touch()
+            self.assertEqual(m.ci_index_pair(p,"noble"),(release,index))
+            (p/"mirror_dists_noble_universe_binary-amd64_Packages.xz").touch()
+            with self.assertRaises(RuntimeError):m.ci_index_pair(p,"noble")
+    def test_missing_pair(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):m.ci_index_pair(Path(d),"noble")
+    def test_package_selection_and_conflict(self):
+        records=[{"2.6.2-9":(SHA,123)},{"2.6.2-10":("b"*64,124)},{}]
+        self.assertEqual(m.select_ci_package(records),("2.6.2-10","b"*64,124))
+        with self.assertRaises(RuntimeError):
+            m.select_ci_package([records[0],{"2.6.2-9":("b"*64,123)}])
+    def test_index_parser(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"Packages"
+            p.write_text(RECORD.replace("arm64","amd64")+"\nPackage: unrelated\nArchitecture: amd64\n")
+            self.assertEqual(m.index_packages(p),{"2.6.2-1":(SHA,123)})
+            p.write_text(RECORD.replace("arm64","amd64")+"\n"+RECORD.replace("arm64","amd64").replace(SHA,"b"*64))
+            with self.assertRaises(RuntimeError):m.index_packages(p)
+    def test_input_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);(p/"source").write_bytes(b"abc");(p/"alias").symlink_to(p/"source")
+            with self.assertRaises(RuntimeError):m.copy_ci_input(p/"alias",p/"out",100)
+    def test_ci_gate(self):
+        with patch.dict(m.os.environ,{"GITHUB_ACTIONS":"false"}):
+            with self.assertRaises(RuntimeError):m.verified_ci_package(Path("/unused"),Path("/unused"))
+    def test_oracle_scope(self):
+        with self.assertRaises(RuntimeError):m.acquire_oracle_package(Path("/unused"),Path("/unused"),"amd64",True)
 
 
 if __name__=="__main__":
