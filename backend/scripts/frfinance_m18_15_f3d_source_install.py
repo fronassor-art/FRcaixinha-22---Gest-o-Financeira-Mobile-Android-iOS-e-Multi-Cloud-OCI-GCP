@@ -6,6 +6,8 @@ verify recovery and service-offline evidence, and pin the exact Git bundle.
 No DB, role, service, network, or authority operation exists in this module.
 """
 import base64
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -38,11 +40,18 @@ def validate_pins(old,new):
     req(all(r8.safe_rel(n) and re.fullmatch("[0-9a-f]{40}",v)
         for mapping in (old,new) for n,v in mapping.items()),"F3D_PIN_FORMAT")
 
+def extended_attributes(path):
+    # Operational custody must remain fail closed. Android's synthetic
+    # test adapter is deliberately implemented only in the test module.
+    reader=getattr(os,"listxattr",None)
+    req(callable(reader),"F3D_XATTR_API_UNAVAILABLE")
+    return reader(path,follow_symlinks=False)
+
 def scope(path,uid,*,directory=False,gid=None):
     st=path.lstat()
     req(path.resolve(strict=True)==path and st.st_uid==uid
         and (gid is None or st.st_gid==gid)
-        and not st.st_mode&0o6022 and not os.listxattr(path,follow_symlinks=False)
+        and not st.st_mode&0o6022 and not extended_attributes(path)
         and (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink==1),
         "F3D_FILE_CUSTODY")
     return st
@@ -52,15 +61,53 @@ def syncdir(path):
     try:os.fsync(fd)
     finally:os.close(fd)
 
+def publish_noreplace(tmp,path):
+    req(Path(tmp).parent==path.parent,"F3D_PUBLISH_PARENT")
+    link=getattr(os,"link",None)
+    if callable(link):
+        link(tmp,path,follow_symlinks=False)
+        return
+    # Same no-replace primitive already proven in R7A native backup.
+    fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        try:fn=ctypes.CDLL(None,use_errno=True).renameat2
+        except AttributeError:raise r8.Blocked("F3D_NOREPLACE_UNAVAILABLE") from None
+        fn.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+        fn.restype=ctypes.c_int
+        ctypes.set_errno(0)
+        if fn(fd,os.fsencode(Path(tmp).name),fd,os.fsencode(path.name),1)!=0:
+            error=ctypes.get_errno()
+            if error==errno.EEXIST:raise FileExistsError(error,"F3D_NAME_COLLISION")
+            if error in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):
+                raise r8.Blocked("F3D_NOREPLACE_UNAVAILABLE")
+            raise OSError(error,"F3D_NOREPLACE_FAILED")
+    finally:os.close(fd)
+
 def atomic(path,data,uid,gid,mode,mtime=None,*,create=False):
     fd,tmp=tempfile.mkstemp(prefix=".frfinance-f3d-",dir=path.parent)
     try:
         with os.fdopen(fd,"wb") as out:
             out.write(data);out.flush()
-            os.fchown(out.fileno(),uid,gid);os.fchmod(out.fileno(),mode)
-            if mtime is not None:os.utime(out.fileno(),ns=(mtime,mtime))
+            st=os.fstat(out.fileno())
+            if (st.st_uid,st.st_gid)!=(uid,gid):
+                os.fchown(out.fileno(),uid,gid)
+            st=os.fstat(out.fileno())
+            req((st.st_uid,st.st_gid)==(uid,gid),"F3D_TEMP_OWNER")
+            os.fchmod(out.fileno(),mode)
+            if mtime is not None:
+                if os.utime in os.supports_fd:
+                    os.utime(out.fileno(),ns=(mtime,mtime))
+                else:
+                    # Private, exclusively created same-directory temp file.
+                    # Never publish if the path no longer identifies our fd.
+                    before=os.lstat(tmp)
+                    req((before.st_dev,before.st_ino)==(st.st_dev,st.st_ino),"F3D_TEMP_IDENTITY")
+                    os.utime(tmp,ns=(mtime,mtime))
+                    after=os.lstat(tmp)
+                    req((after.st_dev,after.st_ino)==(st.st_dev,st.st_ino),"F3D_TEMP_IDENTITY")
+                req(os.fstat(out.fileno()).st_mtime_ns==mtime,"F3D_TEMP_MTIME")
             os.fsync(out.fileno())
-        if create:os.link(tmp,path,follow_symlinks=False)
+        if create:publish_noreplace(tmp,path)
         else:os.replace(tmp,path)
         syncdir(path.parent)
     finally:

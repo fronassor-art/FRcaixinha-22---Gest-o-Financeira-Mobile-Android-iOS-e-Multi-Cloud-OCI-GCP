@@ -1,4 +1,5 @@
 import os
+import ctypes
 import json
 import sys
 import stat
@@ -9,11 +10,39 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 import frfinance_m18_15_f3d_source_install as f
 
+def native_fixture_attributes(root,path):
+    # Test-only adapter. Never imported by the installer or OCI supervisor.
+    # Android app-private files may have a mandatory SELinux label.
+    # Read actual attributes via libc, reject every other name; no writes.
+    if not path.is_relative_to(root) or path.resolve(strict=True)!=path:
+        raise f.r8.Blocked("F3D_FIXTURE_SCOPE")
+    fn=ctypes.CDLL(None,use_errno=True).llistxattr
+    fn.argtypes=[ctypes.c_char_p,ctypes.c_void_p,ctypes.c_size_t]
+    fn.restype=ctypes.c_ssize_t
+    raw=os.fsencode(path)
+    n=fn(raw,None,0)
+    if not 0<=n<=65536:raise f.r8.Blocked("F3D_FIXTURE_XATTR_READ")
+    if n==0:return []
+    buf=ctypes.create_string_buffer(n)
+    got=fn(raw,buf,n)
+    if got!=n or not buf.raw.endswith(b"\0"):
+        raise f.r8.Blocked("F3D_FIXTURE_XATTR_DRIFT")
+    return fixture_names(buf.raw[:-1].split(b"\0"))
+
+def fixture_names(names):
+    return [os.fsdecode(v) for v in names if v!=b"security.selinux"]
+
 class SourceInstall(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name).resolve()
+        if not callable(getattr(os,"listxattr",None)):
+            # Restrict the alternative to the disposable fixture. Production
+            # extended_attributes still blocks if its API is unavailable.
+            adapter=patch.object(f,"extended_attributes",side_effect=lambda path:native_fixture_attributes(self.root,path))
+            adapter.start();self.addCleanup(adapter.stop)
+            print("F3D_TEST_FIXTURE_XATTR=LIBC_SELINUX_LABEL_ONLY",flush=True)
         self.base=self.root/"current"
         (self.base/"backend/app/routers").mkdir(parents=True)
         self.j=self.root/"journal.json"
@@ -84,4 +113,34 @@ class SourceInstall(unittest.TestCase):
         self.assertEqual(f.oracle_plan(payload)["new_manifest"],259)
         self.assertEqual(len(old),258)
         self.assertEqual(f.oracle_plan(payload)["apply"],"NOT_AUTHORIZED")
+    def test_noreplace_fallback_and_collision(self):
+        p=self.root/"candidate";p.write_bytes(b"new")
+        dest=self.root/"existing";dest.write_bytes(b"original")
+        with patch.object(f.os,"link",None,create=True):
+            with self.assertRaises(FileExistsError):f.publish_noreplace(str(p),dest)
+            self.assertEqual(dest.read_bytes(),b"original")
+            self.assertEqual(p.read_bytes(),b"new")
+            dest=self.root/"fresh"
+            f.publish_noreplace(str(p),dest)
+        self.assertEqual(dest.read_bytes(),b"new")
+        self.assertFalse(p.exists())
+    def test_nonempty_xattr_blocks(self):
+        with patch.object(f,"extended_attributes",return_value=["user.unexpected"]):
+            with self.assertRaisesRegex(f.r8.Blocked,"F3D_FILE_CUSTODY"):self.tx.install()
+        self.assertFalse(self.j.exists())
+    def test_fixture_libc_reader(self):
+        self.assertEqual(native_fixture_attributes(self.root,self.base),[])
+        self.assertEqual(fixture_names([b"security.selinux",b"user.unexpected"]),["user.unexpected"])
+    def test_fixture_reader_rejects_outside(self):
+        with self.assertRaisesRegex(f.r8.Blocked,"F3D_FIXTURE_SCOPE"):
+            native_fixture_attributes(self.root,self.root.parent)
+
+class OperationalCustody(unittest.TestCase):
+    def test_missing_api_blocks(self):
+        with patch.object(f.os,"listxattr",None,create=True):
+            with self.assertRaisesRegex(f.r8.Blocked,"F3D_XATTR_API_UNAVAILABLE"):
+                f.extended_attributes(Path("/not-read"))
+    def test_real_operational_labels_not_ignored(self):
+        with patch.object(f.os,"listxattr",return_value=["security.selinux"],create=True):
+            self.assertEqual(f.extended_attributes(Path("/not-read")),["security.selinux"])
 if __name__=="__main__":unittest.main()
