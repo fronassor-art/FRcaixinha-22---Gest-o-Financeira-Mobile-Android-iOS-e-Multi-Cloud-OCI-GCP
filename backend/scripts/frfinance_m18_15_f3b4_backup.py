@@ -374,6 +374,21 @@ COMMIT;""")
     rc,_=run([age,"--decrypt","--identity",str(key)],payload=cipher[:-16],limit=MAX_FRAME)
     req(rc!=0,"CI_TRUNCATED_CIPHER")
     print("F3B4_CI_ENCRYPTION=PASS_TAMPER_REJECTED")
+    # Exercise the recipient-bound transfer core using the same CI age
+    # identity and PG18 fixture. No network or additional database.
+    import frfinance_m18_15_f3b4_r1 as transfer
+    challenge=secrets.token_hex(32)
+    wire=transfer.seal(age,plain,head,head,challenge,recipient,None)
+    received=transfer.open_sealed(age,wire,key,head,head,challenge,recipient,None)
+    req(received==plain,"R1_TRANSFER_CONTENT")
+    req(not any(transfer.reuse_differences(received,head,before).values())
+        and transfer.reuse_differences(received,head,live)["data"]==1,"R1_REUSE_PROOF")
+    for wrong in ("0"*64, "f"*64 if challenge!="f"*64 else "e"*64):
+        try:transfer.open_sealed(age,wire,key,head,head,wrong,recipient,None)
+        except transfer.backup.Blocked:pass
+        else:raise Blocked("R1_WRONG_CHALLENGE_ACCEPTED")
+    print("F3B4_R1_CI_BOUND_TRANSFER_REUSE=PASS")
+    archive,before=unframe(received,head)
     sql("BEGIN READ WRITE; INSERT INTO public.f3b4_ci_identity(value) VALUES ('sequence-advance'); COMMIT;")
     changed=report(psql,"ci",None)
     req(compare(before,changed)["sequences"]==1,"CI_SEQUENCE_ADVANCE")
