@@ -194,7 +194,9 @@ def namespace(work,parent_net,parent_mount,*,granular=False,restore_operation=No
     req((restore_operation is None or not granular) and (not definitions or granular),"RESTORE_MODE")
     req(operation_marker in ("F3B4_R3_PRIVATE_OVERLAY_RESTORE=VERIFIED_NOT_PROMOTED",
         "F3B4_R19_PRIVATE_TYPED_DATA_RECONSTRUCTION=VERIFIED_NOT_PROMOTED",
-        "F3B4_R20_PRIVATE_PROTECTED_LOGICAL_RESTORE=VERIFIED_NOT_PROMOTED"),"OPERATION_MARKER")
+        "F3B4_R20_PRIVATE_PROTECTED_LOGICAL_RESTORE=VERIFIED_NOT_PROMOTED",
+        "F3B4_R21_PRIVATE_RETAINED_ARCHIVE=VERIFIED_NOT_PROMOTED",
+        "F3B4_R21_PRIVATE_EXTERNAL_RESTORE=VERIFIED_NOT_PROMOTED"),"OPERATION_MARKER")
     req(restore_operation is not None or operation_marker=="F3B4_R3_PRIVATE_OVERLAY_RESTORE=VERIFIED_NOT_PROMOTED","OPERATION_SCOPE")
     r8=helpers()
     if granular:

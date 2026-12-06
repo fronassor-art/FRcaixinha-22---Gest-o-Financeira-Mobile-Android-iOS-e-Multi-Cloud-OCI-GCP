@@ -51,7 +51,7 @@ def verify_candidate(copied,positions,source,target,metadata,original,original_p
     check()
     return "COPY_BYTES_MATCH" if rows_match(copied,original) else "TYPED_FINGERPRINTS_MATCH"
 
-def rehearse(original_archive,source_raw,read_report,dump,extract,restore,check,*,oracle,typed_query):
+def rehearse(original_archive,source_raw,read_report,dump,extract,restore,check,*,oracle,typed_query,retain=None):
     """All callbacks belong to the already isolated supervisor / PG18 CI.
 
     No concurrent writer is admitted in the private E6 namespace. Guard
@@ -94,12 +94,16 @@ def rehearse(original_archive,source_raw,read_report,dump,extract,restore,check,
     same(before,final)
     req(b.parse(final)["data"]==source["data"]
         and b.parse(final)["sequences"]==source["sequences"],"R20_AUTHORITATIVE_CONTENT")
+    if retain is not None:
+        check()
+        retain(candidate,before)
+        check()
     return {"tables":len(tables),"rows":sum(len(v[1]) for v in tables.values()),
         "sequences":len(seq),"catalog":"EXACT_PROTECTED_BASELINE",
-        "archive":"MEMORY_ONLY_NOT_RETAINED","archive_equivalence":equivalence,"restore":"ISOLATED_LOGICAL",
+        "archive":"MEMORY_ONLY_NOT_RETAINED" if retain is None else "VERIFIED_BYTES_PASSED_TO_RETENTION_CALLBACK","archive_equivalence":equivalence,"restore":"ISOLATED_LOGICAL",
         "authority":"TERMUX_UNCHANGED","production":"BLOCKED"}
 
-def worker(plain,head,work,parent_net,parent_mount):
+def worker(plain,head,work,parent_net,parent_mount,*,retain=None,marker=MARKER):
     req(head==r19.CAPTURE,"R20_CAPTURE")
     archive,source=b.unframe(plain,head)
     def operation(r8,lower,sock,psql):
@@ -134,12 +138,12 @@ def worker(plain,head,work,parent_net,parent_mount):
             return b.checked(psql,payload=sql,env=overlay.ENV,
                 limit=b.MAX_REPORT,timeout=180,reason="R20_TYPED_ARCHIVE_QUERY")
         result=rehearse(archive,source,report,dump,extract,restore,check,
-            oracle=True,typed_query=typed_query)
+            oracle=True,typed_query=typed_query,retain=retain)
         # Only a fixed classification, no raw values, hashes or table names.
         req(result["archive_equivalence"] in ("COPY_BYTES_MATCH","TYPED_FINGERPRINTS_MATCH"),
             "R20_ARCHIVE_EQUIVALENCE")
         req((result["tables"],result["rows"],result["sequences"])==(74,417,2),"R20_RESULT_SCOPE")
-    overlay.namespace(work,parent_net,parent_mount,restore_operation=operation,operation_marker=MARKER)
+    overlay.namespace(work,parent_net,parent_mount,restore_operation=operation,operation_marker=marker)
 
 if __name__=="__main__":
     raise SystemExit("R20_NO_DIRECT_OPERATIONAL_CLI")

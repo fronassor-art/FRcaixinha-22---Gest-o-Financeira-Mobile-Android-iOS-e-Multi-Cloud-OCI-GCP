@@ -21,9 +21,10 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 req = backup.req
 
 
-def private_cipher(directory, name):
+def private_cipher(directory, name, *, protected=False):
     """Only the explicitly selected F3B4 file; never scan/delete old backups."""
-    req(type(name) is str and NAME.fullmatch(name), "R1_BACKUP_NAME")
+    pattern=re.compile(r"F3B4_protected_backup_[0-9a-f]{32}\.age") if protected else NAME
+    req(type(name) is str and pattern.fullmatch(name), "R1_BACKUP_NAME")
     root = backup.cap.private_dir(directory, os.geteuid())
     dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:

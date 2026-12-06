@@ -101,12 +101,14 @@ def read_request(fd,timeout=300):
 RECONSTRUCTION_MARKERS=(MARKERS[0],"F3B4_R19_PRIVATE_TYPED_DATA_RECONSTRUCTION=VERIFIED_NOT_PROMOTED")
 
 PROTECTED_MARKERS=(MARKERS[0],"F3B4_R20_PRIVATE_PROTECTED_LOGICAL_RESTORE=VERIFIED_NOT_PROMOTED")
+EXPORT_MARKERS=(MARKERS[0],"F3B4_R21_PRIVATE_RETAINED_ARCHIVE=VERIFIED_NOT_PROMOTED")
+RETAINED_MARKERS=(MARKERS[0],"F3B4_R21_PRIVATE_EXTERNAL_RESTORE=VERIFIED_NOT_PROMOTED")
 def worker_mode(reconstruct):
-    req(reconstruct is False or reconstruct is True or reconstruct=="protected","R5_MODE")
-    return "protected" if reconstruct=="protected" else "reconstruction" if reconstruct is True else "restore"
+    req(reconstruct is False or reconstruct is True or reconstruct in ("protected","export","retained"),"R5_MODE")
+    return reconstruct if reconstruct in ("protected","export","retained") else "reconstruction" if reconstruct is True else "restore"
 
 def require_result(rc,out,*,reconstruct=False):
-    markers={"restore":MARKERS,"reconstruction":RECONSTRUCTION_MARKERS,"protected":PROTECTED_MARKERS}[worker_mode(reconstruct)]
+    markers={"restore":MARKERS,"reconstruction":RECONSTRUCTION_MARKERS,"protected":PROTECTED_MARKERS,"export":EXPORT_MARKERS,"retained":RETAINED_MARKERS}[worker_mode(reconstruct)]
     req(type(out) is bytes and len(out)<=65536,"R5_WORKER_EXIT")
     if rc!=0:
         # Worker emits only a fixed reason marker, never raw command stderr.
@@ -115,13 +117,13 @@ def require_result(rc,out,*,reconstruct=False):
         failures=[x for x in out.splitlines() if x.startswith(prefix)]
         if len(failures)==1 and out.splitlines()[-1]==failures[0]:
             value=failures[0][len(prefix):]
-            if re.fullmatch(rb"(?:R(?:3|4|5|8|19|20)_[A-Z0-9_]{1,80}|PG_STOP_FAILED|PG_STOP_TIMEOUT|PROCESS_TIMEOUT|OUTPUT_LIMIT)",value):
+            if re.fullmatch(rb"(?:R(?:3|4|5|8|19|20|21)_[A-Z0-9_]{1,80}|PG_STOP_FAILED|PG_STOP_TIMEOUT|PROCESS_TIMEOUT|OUTPUT_LIMIT)",value):
                 raise b.Blocked(value.decode("ascii"))
         raise b.Blocked("R5_WORKER_EXIT")
     lines=out.decode("ascii").splitlines()
     req(all(lines.count(marker)==1 for marker in markers),"R5_WORKER_MARKERS")
     req(lines[-2:]==list(markers),"R5_WORKER_ORDER")
-    req(all(other[1] not in lines for other in (MARKERS,RECONSTRUCTION_MARKERS,PROTECTED_MARKERS) if other!=markers),"R5_WORKER_CROSS_MODE")
+    req(all(other[1] not in lines for other in (MARKERS,RECONSTRUCTION_MARKERS,PROTECTED_MARKERS,EXPORT_MARKERS,RETAINED_MARKERS) if other!=markers),"R5_WORKER_CROSS_MODE")
 
 
 def baseline(r8):
@@ -145,9 +147,15 @@ def preservation(r8,state):
     r8.source_check();r8.venv_check()
 
 
-def run_overlay(plain,capture,lock,*,reconstruct=False):
+def run_overlay(plain,capture,lock,*,reconstruct=False,return_spec=None):
     """Parent on OCI host; no plaintext file or host PG start."""
     b.unframe(plain,capture)
+    exporting=worker_mode(reconstruct)=="export"
+    req(exporting==(return_spec is not None),"R21_EXPORT_SCOPE")
+    ciphertext=None
+    if exporting:
+        import frfinance_m18_15_f3b4_r21 as export
+        export.binding(*return_spec)
     delivery.prior_absent(owned=lock)
     r8=overlay.helpers()
     state=baseline(r8)
@@ -157,11 +165,13 @@ def run_overlay(plain,capture,lock,*,reconstruct=False):
             work.chmod(0o711)
             cmd=["unshare","--net","--mount","--pid","--fork","--kill-child=SIGKILL",
                 "--mount-proc","--propagation","private","/usr/bin/python3","-I","-B","-S",
-                str(Path(__file__).resolve()),{"restore":"--namespace-worker","reconstruction":"--namespace-reconstruction","protected":"--namespace-protected"}[worker_mode(reconstruct)],capture,str(work),
+                str(Path(__file__).resolve()),{"restore":"--namespace-worker","reconstruction":"--namespace-reconstruction","protected":"--namespace-protected","export":"--namespace-export","retained":"--namespace-retained"}[worker_mode(reconstruct)],capture,str(work),
                 os.readlink("/proc/self/ns/net"),os.readlink("/proc/self/ns/mnt")]
+            if exporting:cmd.extend(return_spec)
             try:
                 rc,out=b.run(cmd,payload=plain,env=r8.ENV,limit=65536,timeout=600)
                 require_result(rc,out,reconstruct=reconstruct)
+                if exporting:ciphertext=export.read_cipher(work)
             finally:
                 # Never remove a still-mounted workspace. TemporaryDirectory
                 # cleanup follows only after unshare has exited and mount checks.
@@ -176,7 +186,10 @@ def run_overlay(plain,capture,lock,*,reconstruct=False):
     finally:
         preservation(r8,state)
         delivery.prior_absent(owned=lock)
-    return {"restore":"E6_RESTORE_VERIFIED_NOT_PROMOTED","reconstruction":"E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED","protected":"E6_PROTECTED_LOGICAL_RESTORE_VERIFIED_NOT_PROMOTED"}[worker_mode(reconstruct)]
+    if exporting:
+        req(ciphertext is not None,"R21_EXPORT_MISSING")
+        return "E6_PROTECTED_ARCHIVE_VERIFIED_FOR_EXTERNAL_CUSTODY",ciphertext
+    return {"restore":"E6_RESTORE_VERIFIED_NOT_PROMOTED","reconstruction":"E6_TYPED_DATA_RECONSTRUCTION_VERIFIED_NOT_PROMOTED","protected":"E6_PROTECTED_LOGICAL_RESTORE_VERIFIED_NOT_PROMOTED","retained":"E6_EXTERNAL_ARCHIVE_RESTORE_VERIFIED_NOT_PROMOTED"}[worker_mode(reconstruct)]
 
 
 def tool_custody(path):
@@ -185,7 +198,7 @@ def tool_custody(path):
         and st.st_uid==0 and not st.st_mode&0o022 and os.access(p,os.X_OK),"R5_TOOL_CUSTODY")
 
 
-def serve(capture,head,lock,read_fd,write_offer,*,reconstruct=False):
+def serve(capture,head,lock,read_fd,write_offer,*,reconstruct=False,return_spec=None):
     """Outer authenticated and pinned delivery invokes once, not a CLI.
 
     The digest is transported in the same authenticated SSH stream. A
@@ -208,21 +221,32 @@ def serve(capture,head,lock,read_fd,write_offer,*,reconstruct=False):
         delivery.custody(identity,{0o600})
         recipient=b.checked([KEYGEN,"-y",str(identity)],env=env,limit=256,
             reason="R5_RECIPIENT").decode("ascii").strip()
-        session=gate.Session(capture,head,recipient)
+        challenge=None
+        if worker_mode(reconstruct)=="export":
+            import frfinance_m18_15_f3b4_r6 as wire
+            req(return_spec is not None and return_spec[0]==head,"R21_EXPORT_HEAD")
+            challenge=wire.export_challenge(return_spec,recipient)
+        session=gate.Session(capture,head,recipient,challenge=challenge)
         write_offer(offer(capture,head,session.challenge,recipient))
         cipher,digest=read_request(read_fd)
         plain=session.receive(AGE,cipher,identity,digest,env)
     # Identity has been unlinked before opening the isolated PostgreSQL.
     req(not Path(tmp).exists(),"R5_IDENTITY_CLEANUP")
     with contextlib.redirect_stdout(sys.stderr):
-        result=run_overlay(plain,capture,lock,reconstruct=reconstruct)
+        if worker_mode(reconstruct)=="export":
+            req(return_spec is not None and return_spec[0]==head,"R21_EXPORT_HEAD")
+            result=run_overlay(plain,capture,lock,reconstruct=reconstruct,return_spec=return_spec)
+        else:
+            req(return_spec is None,"R21_EXPORT_SCOPE")
+            result=run_overlay(plain,capture,lock,reconstruct=reconstruct)
     delivery.prior_absent(owned=lock)
     return result
 
 
 def internal_worker(args):
-    req(len(args)==5 and args[0] in ("--namespace-worker","--namespace-reconstruction","--namespace-protected"),"R5_INTERNAL_MODE")
-    _,capture,path,net,mount=args
+    req((len(args)==5 and args[0] in ("--namespace-worker","--namespace-reconstruction","--namespace-protected","--namespace-retained"))
+        or (len(args)==8 and args[0]=="--namespace-export"),"R5_INTERNAL_MODE")
+    _,capture,path,net,mount,*extra=args
     req(os.geteuid()==0 and os.getpid()==1 and not sys.stdin.isatty()
         and not sys.stdout.isatty() and transfer.HEX40.fullmatch(capture)
         and os.readlink("/proc/self/ns/net")!=net
@@ -240,6 +264,12 @@ def internal_worker(args):
     elif args[0]=="--namespace-protected":
         import frfinance_m18_15_f3b4_r20 as protected
         protected.worker(plain,capture,Path(path),net,mount)
+    elif args[0]=="--namespace-export":
+        import frfinance_m18_15_f3b4_r21 as export
+        export.worker(plain,capture,Path(path),net,mount,export.binding(*extra))
+    elif args[0]=="--namespace-retained":
+        import frfinance_m18_15_f3b4_r21 as export
+        export.restore_worker(plain,capture,Path(path),net,mount)
     else:restore.worker(plain,capture,Path(path),net,mount)
 
 
@@ -248,7 +278,7 @@ if __name__=="__main__":
     except BaseException as exc:
         # Diagnostics only. Never print archive, report or subprocess args.
         value=str(exc) if isinstance(exc,RuntimeError) else ""
-        if not re.fullmatch(r"(?:R(?:3|4|5|8|19|20)_[A-Z0-9_]{1,80}|PG_STOP_FAILED|PG_STOP_TIMEOUT|PROCESS_TIMEOUT|OUTPUT_LIMIT)",value):
+        if not re.fullmatch(r"(?:R(?:3|4|5|8|19|20|21)_[A-Z0-9_]{1,80}|PG_STOP_FAILED|PG_STOP_TIMEOUT|PROCESS_TIMEOUT|OUTPUT_LIMIT)",value):
             value="R5_INTERNAL_ERROR"
         print("F3B4_R5_WORKER_FAILURE="+value,flush=True)
         sys.exit(1)

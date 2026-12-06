@@ -72,7 +72,8 @@ def restore_args(r8, sock):
         "--exit-on-error")
 
 
-def worker(plain, head, work, parent_net, parent_mount):
+def worker(plain, head, work, parent_net, parent_mount, *, exact_initial=False,
+           marker="F3B4_R3_PRIVATE_OVERLAY_RESTORE=VERIFIED_NOT_PROMOTED"):
     """Called only by the future authenticated supervisor within PID1.
 
     Archive and fingerprints are private bytes, never written to disk or
@@ -98,5 +99,6 @@ def worker(plain, head, work, parent_net, parent_mount):
             b.checked(restore_args(r8, sock), payload=raw, env=env,
                 limit=b.MAX_REPORT, timeout=300, reason="R3_OVERLAY_RESTORE")
             check()
+        if exact_initial:gate.verify(source,report())
         execute(archive, source, report, restore)
-    overlay.namespace(work, parent_net, parent_mount, restore_operation=operation)
+    overlay.namespace(work, parent_net, parent_mount, restore_operation=operation,operation_marker=marker)

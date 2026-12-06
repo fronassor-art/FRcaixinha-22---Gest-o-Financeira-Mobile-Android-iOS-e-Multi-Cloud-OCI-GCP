@@ -24,8 +24,8 @@ class Session:
     not from the received packet. SHA256 alone is not sender authentication.
     No method returns archive content outside the trusted receiver.
     """
-    def __init__(self, capture_head, delivery_head, recipient):
-        self.challenge = secrets.token_hex(32)
+    def __init__(self, capture_head, delivery_head, recipient, *, challenge=None):
+        self.challenge = secrets.token_hex(32) if challenge is None else challenge
         r1.binding(capture_head, delivery_head, self.challenge, recipient)
         self._binding = (capture_head, delivery_head, self.challenge, recipient)
         self._lock = threading.Lock()

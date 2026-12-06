@@ -312,7 +312,7 @@ def publication_preflight(directory):
 
 
 def persist(directory,cipher,*,kind="backup"):
-    req(kind in ("backup","catalog_review","recovery_review"),"PUBLICATION_KIND")
+    req(kind in ("backup","catalog_review","recovery_review","protected_backup"),"PUBLICATION_KIND")
     req(type(cipher) is bytes and 24<len(cipher)<=MAX_CIPHER
         and cipher.startswith(b"age-encryption.org/v1\n"),"AGE_HEADER")
     st=cap.private_dir(directory,os.geteuid())
@@ -867,13 +867,45 @@ END $r15role$;
             limit=MAX_DUMP,timeout=120,reason="R20_CI_DUMP")
     def typed_query(payload):
         return checked(psql,payload=payload,limit=MAX_REPORT,timeout=180,reason="R20_CI_TYPED_ARCHIVE")
+    import frfinance_m18_15_f3b4_r21 as r21
+    retained=[]
+    spec=(head,secrets.token_hex(32),recipient)
+    import frfinance_m18_15_f3b4_r6 as wire21
+    good=wire21.export_challenge(spec,recipient)
+    other=(head,"f"*64 if spec[1]!="f"*64 else "e"*64,recipient)
+    altered=gate.Session(head,head,recipient,challenge=wire21.export_challenge(other,recipient))
+    original=frame(head,archive,before)
+    inbound=transfer.seal(age,original,head,head,good,recipient,None)
+    try:altered.receive(age,inbound,key,sha(inbound),None)
+    except gate.b.Blocked:pass
+    else:raise Blocked("R21_CI_RECIPIENT_SUBSTITUTION_ACCEPTED")
+    bound=gate.Session(head,head,recipient,challenge=good)
+    req(bound.receive(age,inbound,key,sha(inbound),None)==original,"R21_CI_BOUND_INPUT")
+    def retain(archive_bytes,protected_report):
+        r21.content(before,protected_report,oracle=False)
+        retained.append(r21.wrap(age,archive_bytes,protected_report,spec,None))
     result=r20.rehearse(archive,before,r20report,r20dump,
         lambda raw:reconstruct.data.extract([*prefix,"pg_restore"],raw),
         lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="R20_CI_RESTORE"),
-        lambda:req(os.environ.get("GITHUB_ACTIONS")=="true","R20_CI_ONLY"),oracle=False,typed_query=typed_query)
+        lambda:req(os.environ.get("GITHUB_ACTIONS")=="true","R20_CI_ONLY"),oracle=False,typed_query=typed_query,retain=retain)
     req(result["catalog"]=="EXACT_PROTECTED_BASELINE" and
         not any(compare(baseline,report(psql,"ci",None)).values()),"R20_CI_RESTORE_VERIFY")
     print("F3B4_R20_CI_PROTECTED_LOGICAL_RESTORE=PASS")
+    req(len(retained)==1,"R21_CI_RETAIN_COUNT")
+    # Same existing CI work directory and key. Persist ciphertext only.
+    path=r21.store_cipher(work,retained[0])
+    try:
+        retained_plain=r21.unwrap(age,r21.read_cipher(work),key,spec,None,before,oracle=False)
+        stored,protected_report=unframe(retained_plain,head)
+        req(not any(compare(protected_report,report(psql,"ci",None)).values()),"R21_CI_BEFORE")
+        r21_restore=lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="R21_CI_RESTORE")
+        protected.execute(stored,protected_report,lambda:report(psql,"ci",None),r21_restore)
+        req(not any(compare(protected_report,report(psql,"ci",None)).values()),"R21_CI_AFTER")
+        try:r21.unwrap(age,retained[0],key,(head,"f"*64 if spec[1]!="f"*64 else "e"*64,recipient),None,before,oracle=False)
+        except r21.b.Blocked:pass
+        else:raise Blocked("R21_CI_RETURN_BINDING_ACCEPTED")
+    finally:path.unlink()
+    print("F3B4_R21_CI_ENCRYPTED_EXTERNAL_ARCHIVE_RESTORE=PASS")
 
     # R20-R2 regression: an actual PG18 typed timestamp field can have
     # distinct text for the same instant. No normalization of arbitrary data.
