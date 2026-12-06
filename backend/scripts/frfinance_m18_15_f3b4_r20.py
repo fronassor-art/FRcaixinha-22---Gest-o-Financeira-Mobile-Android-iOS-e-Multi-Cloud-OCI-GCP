@@ -38,7 +38,20 @@ def stable_metadata(tables):
         result[name]={**row,"triggers":sorted(items)}
     return result
 
-def rehearse(original_archive,source_raw,read_report,dump,extract,restore,check,*,oracle):
+def verify_candidate(copied,positions,source,target,metadata,original,original_positions,typed_query,check,*,oracle):
+    # No byte normalization in Python: PostgreSQL interprets its own
+    # types using the existing R19 temporary-table transaction. Counts,
+    # column scope, sequence values and full typed fingerprints are mandatory
+    # even when COPY bytes happen to be identical.
+    r19.preflight(source,target,metadata,copied,positions,oracle=oracle)
+    req(positions==original_positions,"R20_ARCHIVE_SEQUENCE")
+    check()
+    raw=typed_query(r19.build_sql(copied,metadata,oracle=oracle))
+    r19.verify_rows(raw,source)
+    check()
+    return "COPY_BYTES_MATCH" if rows_match(copied,original) else "TYPED_FINGERPRINTS_MATCH"
+
+def rehearse(original_archive,source_raw,read_report,dump,extract,restore,check,*,oracle,typed_query):
     """All callbacks belong to the already isolated supervisor / PG18 CI.
 
     No concurrent writer is admitted in the private E6 namespace. Guard
@@ -58,8 +71,8 @@ def rehearse(original_archive,source_raw,read_report,dump,extract,restore,check,
     req(type(candidate) is bytes and 5<len(candidate)<=b.MAX_DUMP
         and candidate.startswith(b"PGDMP"),"R20_ARCHIVE")
     copied,positions=extract(candidate)
-    r19.data.coverage(copied,positions,target)
-    req(rows_match(copied,tables) and positions==seq,"R20_ARCHIVE_CONTENT")
+    equivalence=verify_candidate(copied,positions,source,target,metadata,tables,seq,
+        typed_query,check,oracle=oracle)
     check()
     current,meta_now,role_now=read_report()
     same(before,current)
@@ -83,7 +96,7 @@ def rehearse(original_archive,source_raw,read_report,dump,extract,restore,check,
         and b.parse(final)["sequences"]==source["sequences"],"R20_AUTHORITATIVE_CONTENT")
     return {"tables":len(tables),"rows":sum(len(v[1]) for v in tables.values()),
         "sequences":len(seq),"catalog":"EXACT_PROTECTED_BASELINE",
-        "archive":"MEMORY_ONLY_NOT_RETAINED","restore":"ISOLATED_LOGICAL",
+        "archive":"MEMORY_ONLY_NOT_RETAINED","archive_equivalence":equivalence,"restore":"ISOLATED_LOGICAL",
         "authority":"TERMUX_UNCHANGED","production":"BLOCKED"}
 
 def worker(plain,head,work,parent_net,parent_mount):
@@ -117,7 +130,14 @@ def worker(plain,head,work,parent_net,parent_mount):
             env["PGOPTIONS"]="-c default_transaction_read_only=off -c statement_timeout=120000 -c lock_timeout=2000"
             b.checked(r3.restore_args(r8,sock),payload=raw,env=env,
                 limit=b.MAX_REPORT,timeout=180,reason="R20_RESTORE")
-        result=rehearse(archive,source,report,dump,extract,restore,check,oracle=True)
+        def typed_query(sql):
+            return b.checked(psql,payload=sql,env=overlay.ENV,
+                limit=b.MAX_REPORT,timeout=180,reason="R20_TYPED_ARCHIVE_QUERY")
+        result=rehearse(archive,source,report,dump,extract,restore,check,
+            oracle=True,typed_query=typed_query)
+        # Only a fixed classification, no raw values, hashes or table names.
+        req(result["archive_equivalence"] in ("COPY_BYTES_MATCH","TYPED_FINGERPRINTS_MATCH"),
+            "R20_ARCHIVE_EQUIVALENCE")
         req((result["tables"],result["rows"],result["sequences"])==(74,417,2),"R20_RESULT_SCOPE")
     overlay.namespace(work,parent_net,parent_mount,restore_operation=operation,operation_marker=MARKER)
 

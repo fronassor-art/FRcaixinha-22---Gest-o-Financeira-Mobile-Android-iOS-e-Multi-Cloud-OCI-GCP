@@ -354,3 +354,4 @@ jobs:
           python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r20.py -v
           python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b4_r6 as r;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f={n:subprocess.check_output(["git","show",h+":backend/scripts/"+n]) for n in r.PROTECTED_FILES};assert len(f)==31 and all(pathlib.Path("backend/scripts",n).read_bytes()==v for n,v in f.items());raw=r.bundle(h,f,reconstruct="protected");assert r.decode_bundle(raw,h,r.sha(raw),reconstruct="protected")==f;r.old_module(f);print("R20_CI_BUNDLE=31_OF_31_PASS")'
           grep -Fx 'F3B4_R20_CI_PROTECTED_LOGICAL_RESTORE=PASS' /tmp/frfinance-f2b-ci-result.txt
+          grep -Fx 'F3B4_R20_CI_TYPED_ARCHIVE_EQUIVALENCE=PASS' /tmp/frfinance-f2b-ci-result.txt

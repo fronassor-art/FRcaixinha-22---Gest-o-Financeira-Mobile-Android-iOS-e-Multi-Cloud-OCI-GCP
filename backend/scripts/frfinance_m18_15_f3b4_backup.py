@@ -865,13 +865,48 @@ END $r15role$;
     def r20dump():
         return checked([*dump,"-w","--format=custom","--dbname="+CI_DB],
             limit=MAX_DUMP,timeout=120,reason="R20_CI_DUMP")
+    def typed_query(payload):
+        return checked(psql,payload=payload,limit=MAX_REPORT,timeout=180,reason="R20_CI_TYPED_ARCHIVE")
     result=r20.rehearse(archive,before,r20report,r20dump,
         lambda raw:reconstruct.data.extract([*prefix,"pg_restore"],raw),
         lambda raw:checked(restore,payload=raw,limit=MAX_REPORT,timeout=180,reason="R20_CI_RESTORE"),
-        lambda:req(os.environ.get("GITHUB_ACTIONS")=="true","R20_CI_ONLY"),oracle=False)
+        lambda:req(os.environ.get("GITHUB_ACTIONS")=="true","R20_CI_ONLY"),oracle=False,typed_query=typed_query)
     req(result["catalog"]=="EXACT_PROTECTED_BASELINE" and
         not any(compare(baseline,report(psql,"ci",None)).values()),"R20_CI_RESTORE_VERIFY")
     print("F3B4_R20_CI_PROTECTED_LOGICAL_RESTORE=PASS")
+
+    # R20-R2 regression: an actual PG18 typed timestamp field can have
+    # distinct text for the same instant. No normalization of arbitrary data.
+    # Use existing CI only; create and remove a single synthetic fixture.
+    sql("""CREATE TABLE public.f3b4_r20_format
+        (id integer PRIMARY KEY, stamp timestamptz NOT NULL, label text);
+        INSERT INTO public.f3b4_r20_format VALUES
+        (1,'2026-12-06 10:00:00+00','first'),(2,'2026-12-06 10:00:00+00',NULL);""")
+    try:
+        source_raw,metadata,role=r20report()
+        expected=parse(source_raw)
+        name="f3b4_r20_format"
+        meta={name:metadata[name]}
+        subset={**expected,"data":{name:expected["data"][name]},"sequences":{}}
+        columns=("id","stamp","label")
+        rows={name:(columns,[(b"1",b"2026-12-06 10:00:00+00",b"first"),(b"2",b"2026-12-06 10:00:00+00",None)])}
+        alternate={name:(columns,[(b"2",b"2026-12-06 07:00:00-03",None),(b"1",b"2026-12-06 07:00:00-03",b"first")])}
+        check=lambda:req(os.environ.get("GITHUB_ACTIONS")=="true","R20_CI_ONLY")
+        req(not r20.rows_match(rows,alternate),"R20_CI_DISTINCT_TEXT")
+        req(r20.verify_candidate(alternate,{},subset,subset,meta,rows,{},typed_query,check,oracle=False)
+            =="TYPED_FINGERPRINTS_MATCH","R20_CI_FORMAT_EQUIVALENCE")
+        for bad in (
+            {name:(columns,[(b"1",b"2026-12-06 07:00:01-03",b"first"),alternate[name][1][0]])},
+            {name:(columns,[(b"1",b"2026-12-06 07:00:00-03",b"changed"),alternate[name][1][0]])},
+            {name:(columns,[(b"1",b"2026-12-06 07:00:00-03",b"first"),(b"2",b"2026-12-06 07:00:00-03",b"")])},
+        ):
+            try:r20.verify_candidate(bad,{},subset,subset,meta,rows,{},typed_query,check,oracle=False)
+            except Blocked as exc:req(str(exc)=="R19_ROW_FINGERPRINT_MISMATCH","R20_CI_BAD_REASON")
+            else:raise Blocked("R20_CI_BAD_ACCEPTED")
+        req(not any(compare(source_raw,report(psql,"ci",None)).values()),"R20_CI_FORMAT_PRESERVATION")
+    finally:sql("DROP TABLE public.f3b4_r20_format;")
+    req(not any(compare(baseline,report(psql,"ci",None)).values()),"R20_CI_FORMAT_CLEANUP")
+    print("F3B4_R20_CI_TYPED_ARCHIVE_EQUIVALENCE=PASS")
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
 
