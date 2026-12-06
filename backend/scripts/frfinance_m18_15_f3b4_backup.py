@@ -311,13 +311,14 @@ def publication_preflight(directory):
     print("F3B4_PUBLICATION_PREFLIGHT=PASS_ATOMIC_NOREPLACE",flush=True)
 
 
-def persist(directory,cipher):
+def persist(directory,cipher,*,kind="backup"):
+    req(kind in ("backup","catalog_review"),"PUBLICATION_KIND")
     req(type(cipher) is bytes and 24<len(cipher)<=MAX_CIPHER
         and cipher.startswith(b"age-encryption.org/v1\n"),"AGE_HEADER")
     st=cap.private_dir(directory,os.geteuid())
     fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     partial=".f3b4-"+secrets.token_hex(16)+".partial"
-    name="F3B4_backup_"+secrets.token_hex(16)+".age"
+    name="F3B4_"+kind+"_"+secrets.token_hex(16)+".age"
     owned=False
     try:
         d=os.fstat(fd);req((d.st_dev,d.st_ino)==(st.st_dev,st.st_ino),"DIRECTORY_DRIFT")
@@ -543,6 +544,16 @@ ALTER POLICY f3b4_ci_deny ON public.f3b4_ci_identity USING (false);
 COMMIT;""")
     req(not any(definitions.review(original,detail())["counts"].values()),"R9_CI_CLEANUP")
     print("F3B4_R9_CI_DEFINITION_REVIEW=PASS")
+    import frfinance_m18_15_f3b4_r10 as catalog_delivery
+    from frfinance_m18_15_f3b3c_delivery import wire,report as parse_wire
+    actual=detail()
+    raw=parse_wire(wire(actual,definitions=True),0,definitions=True)
+    req(raw==actual,"R10_CI_WIRE")
+    record=catalog_delivery.evidence(head,head,actual,raw)
+    req(catalog_delivery.decode_evidence(record,head,head)["production"]=="BLOCKED","R10_CI_EVIDENCE")
+    encrypted=encrypt(age,record,["--recipient",recipient],None)
+    req(decrypt(age,encrypted,["--identity",str(key)],None)==record,"R10_CI_ENCRYPTED_EVIDENCE")
+    print("F3B4_R10_CI_PRIVATE_DEFINITION_DELIVERY=PASS")
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
 

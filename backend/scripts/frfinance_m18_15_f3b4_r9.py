@@ -76,6 +76,14 @@ def parse(raw):
 def encoded(rows):
     return Counter(cap.canonical(row) for row in rows)
 
+def validation_only(x,y):
+    if x[:3]!=y[:3] or x[5:]!=y[5:] or x[4]==y[4]:return False
+    if x[3]==y[3]:return True
+    weak,strong=(x,y) if not x[4] else (y,x)
+    # PG can append the validation marker to the deparsed definition.
+    # Only accept this exact difference for CHECK and FOREIGN KEY.
+    return weak[2] in ("c","f") and weak[3]==strong[3]+" NOT VALID"
+
 def review(source,target):
     ac,ae,a=parse(source);zc,ze,z=parse(target)
     counts={}
@@ -90,7 +98,7 @@ def review(source,target):
             elif not right:summary["source_only"]+=1
             elif name=="constraints":
                 x,y=left[0],right[0]
-                if x[:4]==y[:4] and x[5:]==y[5:] and x[4]!=y[4]:
+                if validation_only(x,y):
                     summary["source_unvalidated" if not x[4] else "candidate_unvalidated"]+=1
                 else:summary["definition_changed"]+=1
             elif name=="acl":

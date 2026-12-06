@@ -55,6 +55,8 @@ BASE_PINS={
     STEM+"private_https_ci.py":"97a40e5b3bb765e32fe0b03a78d619b1ad67ff25",
 }
 FILES=frozenset(BASE_PINS)|{MAIN,SELF,OP}
+DEFINITION_FILES=FILES|{STEM+"f3b4_r9.py"}
+DEFINITION_APPROVAL="AUTORIZO_F3B4_R10_CATALOGO_READONLY_E6"
 MAX_BUNDLE=1024*1024
 MAX_REPORT=8*1024*1024
 MAX_FRAME=2*MAX_REPORT+8192
@@ -98,21 +100,23 @@ def hexhead(head):
     req(type(head) is str and re.fullmatch("[0-9a-f]{40}",head),"HEAD")
     return head
 
-def bundle(head,files):
+def bundle(head,files,*,definitions=False):
     hexhead(head)
-    req(set(files)==FILES and len(FILES)==16,"FILE_SCOPE")
+    scope=DEFINITION_FILES if definitions else FILES
+    req(set(files)==scope,"FILE_SCOPE")
     d={"head":head,"files":{n:{"git_blob":blob(v),"sha256":hashlib.sha256(v).hexdigest(),
         "data":b64(v)} for n,v in files.items()}}
     raw=canonical(d)
-    decode_bundle(raw,head)
+    decode_bundle(raw,head,definitions=definitions)
     return raw
 
-def decode_bundle(raw,head):
+def decode_bundle(raw,head,*,definitions=False):
+    scope=DEFINITION_FILES if definitions else FILES
     hexhead(head)
     req(type(raw) is bytes and 0<len(raw)<=MAX_BUNDLE,"BUNDLE_SIZE")
     d=json.loads(raw.decode("ascii"),object_pairs_hook=unique)
     req(type(d) is dict and set(d)=={"head","files"} and d["head"]==head
-        and type(d["files"]) is dict and set(d["files"])==FILES,"BUNDLE_SCOPE")
+        and type(d["files"]) is dict and set(d["files"])==scope,"BUNDLE_SCOPE")
     files={}
     for name,entry in d["files"].items():
         req(type(entry) is dict and set(entry)=={"git_blob","sha256","data"},"BLOB_FIELDS")
@@ -171,37 +175,44 @@ def failure_reason(raw,default):
             if match:return match.group(1).decode("ascii")
     return default
 
-def report(raw,rc,*,remote=True):
+def protocol(remote,definitions):
+    if not definitions:return SUPERVISOR+(REMOTE if remote else ()),PRIVATE
+    markers=tuple(x.replace("F3B3C_","F3B4_R10_") for x in SUPERVISOR)
+    outer=tuple(x.replace("F3B3C_","F3B4_R10_").replace("16_OF_16","17_OF_17") for x in REMOTE)
+    return markers+(outer if remote else ()),"F3B4_R10_ORACLE_PRIVATE_REPORT="
+
+def report(raw,rc,*,remote=True,definitions=False):
     req(rc==0,failure_reason(raw,"REMOTE_EXIT"))
     req(type(raw) is bytes and 0<len(raw)<=MAX_FRAME and raw.endswith(b"\n"),"REMOTE_FRAME")
     lines=raw.decode("ascii").splitlines()
-    required=SUPERVISOR+(REMOTE if remote else ())
+    required,private=protocol(remote,definitions)
     for line in required:req(lines.count(line)==1,"REMOTE_MARKER")
-    secret=[l[len(PRIVATE):] for l in lines if l.startswith(PRIVATE)]
+    secret=[l[len(private):] for l in lines if l.startswith(private)]
     req(len(secret)==1 and 0<len(secret[0])<=MAX_REPORT*2
         and len(secret[0])%2==0 and re.fullmatch("[0-9a-f]+",secret[0]),"PRIVATE_REPORT")
-    req(len(lines)==len(required)+1 and all(l in required or l.startswith(PRIVATE) for l in lines),"UNEXPECTED_REMOTE_OUTPUT")
+    req(len(lines)==len(required)+1 and all(l in required or l.startswith(private) for l in lines),"UNEXPECTED_REMOTE_OUTPUT")
     return bytes.fromhex(secret[0])
 
-def wire(raw,*,remote=True):
+def wire(raw,*,remote=True,definitions=False):
     req(type(raw) is bytes and 0<len(raw)<=MAX_REPORT,"REPORT_SIZE")
-    return ("\n".join(SUPERVISOR+(REMOTE if remote else ()))+"\n"+PRIVATE+raw.hex()+"\n").encode("ascii")
+    markers,private=protocol(remote,definitions)
+    return ("\n".join(markers)+"\n"+private+raw.hex()+"\n").encode("ascii")
 
-def source_blobs(root,head,git):
+def source_blobs(root,head,git,*,definitions=False):
     hexhead(head)
     def cmd(*args):
         return subprocess.check_output([str(git),"-C",str(root),*args],stderr=subprocess.DEVNULL,timeout=20)
     req(cmd("rev-parse","HEAD").decode().strip()==head
         and not cmd("status","--porcelain","--untracked-files=no"),"SOURCE_HEAD")
     files={}
-    for n in sorted(FILES):
+    for n in sorted(DEFINITION_FILES if definitions else FILES):
         rel="backend/scripts/"+n
         p=root/rel
         req(p.resolve(strict=True)==p and p.is_file(),"SOURCE_FILE")
         value=cmd("show",head+":"+rel)
         req(len(value)<=256*1024 and p.read_bytes()==value,"SOURCE_DRIFT")
         files[n]=value
-    bundle(head,files)
+    bundle(head,files,definitions=definitions)
     return files
 
 def downloaded(stem,pin):
@@ -248,12 +259,12 @@ def prior_absent(owned=None):
         except (FileNotFoundError,ProcessLookupError):continue
         req(name not in ("postgres","postmaster") and not name.startswith("postgres:"),"PG_ALREADY_RUNNING")
 
-def remote(head,raw):
+def remote(head,raw,*,definitions=False):
     req(os.geteuid()==0 and platform.machine()=="aarch64"
         and "VERSION_CODENAME=noble" in Path("/etc/os-release").read_text().splitlines()
         and not sys.stdin.isatty() and not sys.stdout.isatty(),"REMOTE_ENV")
     resource.setrlimit(resource.RLIMIT_CORE,(0,0));os.umask(0o077)
-    files=decode_bundle(raw,head)
+    files=decode_bundle(raw,head,definitions=definitions)
     vm_identity();prior_absent()
     lock=Path("/run/frfinance-f3b3b-f3b3c-lock")
     lock.mkdir(mode=0o700)
@@ -266,29 +277,29 @@ def remote(head,raw):
                 with p.open("xb") as f:f.write(value)
                 p.chmod(0o400)
                 req(p.read_bytes()==value,"STAGED_BLOB")
-            rc,out=bounded(["/usr/bin/python3","-I","-B","-S",str(work/MAIN),"--oracle-granular-private"],
-                payload=(APPROVAL+"\n").encode(),limit=MAX_FRAME,timeout=600,group=True)
+            rc,out=bounded(["/usr/bin/python3","-I","-B","-S",str(work/MAIN),"--oracle-definitions-private" if definitions else "--oracle-granular-private"],
+                payload=((DEFINITION_APPROVAL if definitions else APPROVAL)+"\n").encode(),limit=MAX_FRAME,timeout=600,group=True)
             req(rc==0,failure_reason(out,"SUPERVISOR_EXIT"))
-            raw_report=report(out,rc,remote=False)
+            raw_report=report(out,rc,remote=False,definitions=definitions)
         # Verify there is no remaining process or workspace before removing
         # the lock and releasing the report. No cleanup by killing services.
         prior_absent(owned=lock)
     finally:lock.rmdir()
     # Only after verified supervisor exit and temporary directory cleanup.
-    sys.stdout.buffer.write(wire(raw_report));sys.stdout.buffer.flush()
+    sys.stdout.buffer.write(wire(raw_report,definitions=definitions));sys.stdout.buffer.flush()
 
 def custody(path,allowed):
     st=path.lstat()
     req(path.resolve(strict=True)==path and stat.S_ISREG(st.st_mode) and st.st_uid==0
         and st.st_nlink==1 and stat.S_IMODE(st.st_mode) in allowed,"SSH_CUSTODY")
 
-def ssh_capture(dest,head,payload,source):
+def ssh_capture(dest,head,payload,source,*,definitions=False):
     dest=str(ipaddress.IPv4Address(dest))
     custody(KEY,{0o400,0o600});custody(KNOWN,{0o400,0o600,0o644})
     rc,_=bounded(["/usr/bin/ssh-keygen","-F",dest,"-f",str(KNOWN)],limit=16384,timeout=10)
     req(rc==0,"KNOWN_HOST")
     with socket.create_connection((dest,22),timeout=12):pass
-    command="sudo -n /usr/bin/python3 -I -B -u -c "+shlex.quote(source.decode("utf-8"))+" --remote "+head
+    command="sudo -n /usr/bin/python3 -I -B -u -c "+shlex.quote(source.decode("utf-8"))+(" --remote-definitions " if definitions else " --remote ")+head
     argv=["/usr/bin/ssh","-F","/dev/null","-T","-o","StrictHostKeyChecking=yes",
         "-o","UserKnownHostsFile="+str(KNOWN),"-o","GlobalKnownHostsFile=/dev/null",
         "-o","IdentitiesOnly=yes","-o","PreferredAuthentications=publickey",
@@ -296,9 +307,9 @@ def ssh_capture(dest,head,payload,source):
         "-o","ConnectTimeout=12","-o","ServerAliveInterval=10","-o","ServerAliveCountMax=3",
         "-i",str(KEY),"ubuntu@"+dest,command]
     rc,out=bounded(argv,payload=payload,limit=MAX_FRAME,timeout=730)
-    return report(out,rc)
+    return report(out,rc,definitions=definitions)
 
-def debian(head,raw):
+def debian(head,raw,*,definitions=False):
     req(not sys.stdin.isatty() and not sys.stdout.isatty()
         and Path(sys.executable).resolve()==Path(DEBIAN_PY).resolve(),"DEBIAN_ENV")
     req(0<len(raw)<=2*MAX_BUNDLE,"DEBIAN_INPUT")
@@ -306,7 +317,7 @@ def debian(head,raw):
     d=json.loads(raw.decode("ascii"),object_pairs_hook=unique)
     req(type(d) is dict and set(d)=={"audit","bundle"},"DEBIAN_FIELDS")
     payload=unb64(d["bundle"],MAX_BUNDLE)
-    files=decode_bundle(payload,head)
+    files=decode_bundle(payload,head,definitions=definitions)
     audit=load_verified(unb64(d["audit"],256*1024),AUDIT_SHA,"verified_oci_locator","verified_audit.py")
     req(callable(audit.get("debian")) and callable(audit.get("ssh_audit")),"AUDIT_INTERFACE")
     captured=[]
@@ -315,7 +326,7 @@ def debian(head,raw):
     def once(dest):
         req(not attempts,"SSH_REPEAT")
         attempts.append(True)
-        try:captured.append(ssh_capture(dest,head,payload,files[SELF]))
+        try:captured.append(ssh_capture(dest,head,payload,files[SELF],definitions=True) if definitions else ssh_capture(dest,head,payload,files[SELF]))
         except BaseException as e:
             errors.append(str(e) if isinstance(e,Blocked) and re.fullmatch("[A-Z0-9_]{1,100}",str(e)) else "SSH_CAPTURE_FAILED")
             raise
@@ -332,7 +343,7 @@ def debian(head,raw):
             raise
     req(not errors,errors[0] if errors else "SSH_CAPTURE_FAILED")
     req(rc in (None,0) and len(captured)==1 and len(attempts)==1,"DEBIAN_LOCATOR_OR_SSH")
-    sys.stdout.buffer.write(wire(captured[0]));sys.stdout.buffer.flush()
+    sys.stdout.buffer.write(wire(captured[0],definitions=definitions));sys.stdout.buffer.flush()
 
 def native(head):
     prefix=Path("/data/data/com.termux/files/usr")
@@ -376,10 +387,12 @@ def native(head):
 def main(args):
     if len(args)==3 and args[:2]==["--termux","--expected-head"]:
         native(hexhead(args[2]))
-    elif len(args)==2 and args[0]=="--debian":
-        debian(hexhead(args[1]),sys.stdin.buffer.read(2*MAX_BUNDLE+1))
-    elif len(args)==2 and args[0]=="--remote":
-        remote(hexhead(args[1]),sys.stdin.buffer.read(MAX_BUNDLE+1))
+    elif len(args)==2 and args[0] in ("--debian","--debian-definitions"):
+        if args[0]=="--debian":debian(hexhead(args[1]),sys.stdin.buffer.read(2*MAX_BUNDLE+1))
+        else:debian(hexhead(args[1]),sys.stdin.buffer.read(2*MAX_BUNDLE+1),definitions=True)
+    elif len(args)==2 and args[0] in ("--remote","--remote-definitions"):
+        if args[0]=="--remote":remote(hexhead(args[1]),sys.stdin.buffer.read(MAX_BUNDLE+1))
+        else:remote(hexhead(args[1]),sys.stdin.buffer.read(MAX_BUNDLE+1),definitions=True)
     elif len(args)==2 and args[0]=="--ci-bundle":
         req(os.environ.get("GITHUB_ACTIONS")=="true","CI_ONLY")
         head=hexhead(args[1]);files=source_blobs(Path.cwd(),head,"/usr/bin/git")

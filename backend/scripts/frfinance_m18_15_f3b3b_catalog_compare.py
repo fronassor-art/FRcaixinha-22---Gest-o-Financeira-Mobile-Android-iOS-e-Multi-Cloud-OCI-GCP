@@ -190,12 +190,16 @@ def safe_ident(r8):
         "PEER_CUSTODY")
     peer_mapping(r8.regular(IDENT,131072))
 
-def namespace(work,parent_net,parent_mount,*,granular=False,restore_operation=None):
-    req(restore_operation is None or not granular,"RESTORE_MODE")
+def namespace(work,parent_net,parent_mount,*,granular=False,restore_operation=None,definitions=False):
+    req((restore_operation is None or not granular) and (not definitions or granular),"RESTORE_MODE")
     r8=helpers()
     if granular:
         import frfinance_m18_15_f3b3c_catalog_diagnosis as diag
         from frfinance_m18_15_f3b3c_delivery import bounded
+        if definitions:
+            import frfinance_m18_15_f3b4_r9 as diag
+            report_limit=diag.LIMIT
+        else:report_limit=diag.MAX_REPORT
         query=diag.sql("oracle")
         parse=diag.parse
     else:
@@ -246,7 +250,7 @@ def namespace(work,parent_net,parent_mount,*,granular=False,restore_operation=No
             restore_operation(r8,lower,sock,cmd)
             raw=b"RESTORE_VERIFIED"
         elif granular:
-            rc,output=bounded(cmd,payload=query.encode(),env=ENV,limit=diag.MAX_REPORT,timeout=180)
+            rc,output=bounded(cmd,payload=query.encode(),env=ENV,limit=report_limit,timeout=180)
         else:
             child=subprocess.run(cmd,input=query.encode(),env=ENV,
                 stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=180)
@@ -276,7 +280,8 @@ def namespace(work,parent_net,parent_mount,*,granular=False,restore_operation=No
     else:
         print("F3B4_R3_PRIVATE_OVERLAY_RESTORE=VERIFIED_NOT_PROMOTED",flush=True)
 
-def capture_oracle_checked(r8,*,granular,report_limit,parse,run_bounded):
+def capture_oracle_checked(r8,*,granular,report_limit,parse,run_bounded,definitions=False):
+    req(not definitions or granular,"DEFINITION_MODE")
     r8.f1.vm_identity()
     baseline=r8.f1.host_snapshot()
     req(baseline[0]==r8.r3.FIREWALL_PIN and baseline[1][-1]==r8.r3.CONTROL_PIN,"HOST_BASELINE")
@@ -293,7 +298,7 @@ def capture_oracle_checked(r8,*,granular,report_limit,parse,run_bounded):
             work=Path(t);work.chmod(0o711)
             cmd=["unshare","--net","--mount","--pid","--fork","--kill-child=SIGKILL",
                 "--mount-proc","--propagation","private","/usr/bin/python3","-I","-B","-S",
-                str(Path(__file__).resolve()),"--namespace-granular" if granular else "--namespace",str(work),
+                str(Path(__file__).resolve()),("--namespace-definitions" if definitions else "--namespace-granular") if granular else "--namespace",str(work),
                 os.readlink("/proc/self/ns/net"),os.readlink("/proc/self/ns/mnt")]
             if granular:
                 rc,output=run_bounded(cmd,env=r8.ENV,limit=report_limit*2+8192,timeout=240,group=True)
@@ -320,13 +325,20 @@ def capture_oracle_checked(r8,*,granular,report_limit,parse,run_bounded):
     return raw
 
 
-def run_oracle(*,granular=False):
+def run_oracle(*,granular=False,definitions=False):
+    req(not definitions or granular,"DEFINITION_MODE")
     r8=helpers()
     if granular:
         import frfinance_m18_15_f3b3c_catalog_diagnosis as diag
         from frfinance_m18_15_f3b3c_delivery import APPROVAL as granular_approval, bounded
-        approval=granular_approval
-        report_limit=diag.MAX_REPORT
+        if definitions:
+            from frfinance_m18_15_f3b3c_delivery import DEFINITION_APPROVAL
+            import frfinance_m18_15_f3b4_r9 as diag
+            approval=DEFINITION_APPROVAL
+            report_limit=diag.LIMIT
+        else:
+            approval=granular_approval
+            report_limit=diag.MAX_REPORT
         parse=diag.parse
     else:
         approval=APPROVAL
@@ -344,11 +356,11 @@ def run_oracle(*,granular=False):
     scope=contextlib.redirect_stdout(sys.stderr) if granular else contextlib.nullcontext()
     with scope:
         raw=capture_oracle_checked(r8,granular=granular,report_limit=report_limit,
-            parse=parse,run_bounded=bounded if granular else None)
+            parse=parse,run_bounded=bounded if granular else None,definitions=definitions)
     if granular:print("F3B3B_EXISTING_PEER_MAPPING=PASS",flush=True)
     # This line MUST be captured by the exact verified transport, never
     # streamed into the operator chat or terminal. The key stays in Termux.
-    prefix="F3B3C" if granular else "F3B3B"
+    prefix="F3B4_R10" if definitions else ("F3B3C" if granular else "F3B3B")
     print(prefix+"_ORACLE_PRIVATE_REPORT="+raw.hex(),flush=True)
     print(prefix+"_ORACLE_PRESERVED=PASS",flush=True)
     print(prefix+"_ORACLE_RESULT=CATALOG_CAPTURE_REVIEW_REQUIRED",flush=True)
@@ -391,14 +403,14 @@ def main(args):
         got=raw.decode("ascii").rstrip("\n")
         req(config_matches("unix_socket_permissions","0700",got)==(args[1]=="accept"),"CI_EXPECTATION")
         print("F3B3B_SOCKET_MODE_CI_"+args[1].upper()+"=PASS")
-    elif args in (["--oracle-capture-private"],["--oracle-granular-private"]):
+    elif args in (["--oracle-capture-private"],["--oracle-granular-private"],["--oracle-definitions-private"]):
         def interrupted(signum,frame):
             raise KeyboardInterrupt("F3B3B_INTERRUPTED")
         for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
             signal.signal(sig,interrupted)
-        run_oracle(granular=args==["--oracle-granular-private"])
-    elif len(args)==4 and args[0] in ("--namespace","--namespace-granular"):
-        namespace(Path(args[1]),args[2],args[3],granular=args[0]=="--namespace-granular")
+        run_oracle(granular=args!=["--oracle-capture-private"],definitions=args==["--oracle-definitions-private"])
+    elif len(args)==4 and args[0] in ("--namespace","--namespace-granular","--namespace-definitions"):
+        namespace(Path(args[1]),args[2],args[3],granular=args[0]!="--namespace",definitions=args[0]=="--namespace-definitions")
     else:raise Blocked("MODE")
     return 0
 
