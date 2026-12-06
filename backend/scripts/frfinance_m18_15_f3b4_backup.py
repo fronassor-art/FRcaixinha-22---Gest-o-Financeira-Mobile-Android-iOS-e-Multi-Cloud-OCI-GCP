@@ -878,10 +878,12 @@ END $r15role$;
     # R20-R2 regression: an actual PG18 typed timestamp field can have
     # distinct text for the same instant. No normalization of arbitrary data.
     # Use existing CI only; create and remove a single synthetic fixture.
-    sql("""CREATE TABLE public.f3b4_r20_format
+    sql("""BEGIN READ WRITE;
+        CREATE TABLE public.f3b4_r20_format
         (id integer PRIMARY KEY, stamp timestamptz NOT NULL, label text);
         INSERT INTO public.f3b4_r20_format VALUES
-        (1,'2026-12-06 10:00:00+00','first'),(2,'2026-12-06 10:00:00+00',NULL);""")
+        (1,'2026-12-06 10:00:00+00','first'),(2,'2026-12-06 10:00:00+00',NULL);
+        COMMIT;""")
     try:
         source_raw,metadata,role=r20report()
         expected=parse(source_raw)
@@ -904,7 +906,7 @@ END $r15role$;
             except Blocked as exc:req(str(exc)=="R19_ROW_FINGERPRINT_MISMATCH","R20_CI_BAD_REASON")
             else:raise Blocked("R20_CI_BAD_ACCEPTED")
         req(not any(compare(source_raw,report(psql,"ci",None)).values()),"R20_CI_FORMAT_PRESERVATION")
-    finally:sql("DROP TABLE public.f3b4_r20_format;")
+    finally:sql("BEGIN READ WRITE; DROP TABLE public.f3b4_r20_format; COMMIT;")
     req(not any(compare(baseline,report(psql,"ci",None)).values()),"R20_CI_FORMAT_CLEANUP")
     print("F3B4_R20_CI_TYPED_ARCHIVE_EQUIVALENCE=PASS")
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
