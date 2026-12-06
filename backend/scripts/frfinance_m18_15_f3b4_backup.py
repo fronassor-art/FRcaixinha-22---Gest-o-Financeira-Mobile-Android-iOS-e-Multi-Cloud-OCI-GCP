@@ -554,6 +554,74 @@ COMMIT;""")
     encrypted=encrypt(age,record,["--recipient",recipient],None)
     req(decrypt(age,encrypted,["--identity",str(key)],None)==record,"R10_CI_ENCRYPTED_EVIDENCE")
     print("F3B4_R10_CI_PRIVATE_DEFINITION_DELIVERY=PASS")
+    # Exact R11 security correction candidate, synthetic objects only.
+    # Same existing isolated PG18, one transaction, no persistence.
+    import frfinance_m18_15_f3b4_r12 as repair
+    ddl="""BEGIN READ WRITE;
+CREATE ROLE frc_ai_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
+CREATE ROLE frcaixinha_verifier_role NOLOGIN NOSUPERUSER NOBYPASSRLS;
+GRANT frcaixinha_verifier_role TO frc_ai_verifier;
+CREATE TABLE public.credentials (user_id uuid PRIMARY KEY,password_hash text NOT NULL,private_note text);
+ALTER TABLE public.credentials OWNER TO frc_ai_owner;
+REVOKE ALL ON public.credentials FROM PUBLIC,frc_ai_app,frc_ai_auth,frc_ai_verifier;
+INSERT INTO public.credentials VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','synthetic','not-visible');
+GRANT SELECT (user_id,password_hash) ON public.credentials TO frcaixinha_verifier_role;
+"""
+    for name,arity in repair.SIGNATURES.items():
+        sig="public."+name+"("+",".join(["uuid"]*arity)+")"
+        ddl+="CREATE FUNCTION "+sig+" RETURNS boolean LANGUAGE sql AS 'SELECT true';\n"
+        ddl+="ALTER FUNCTION "+sig+" OWNER TO frc_ai_owner;\nGRANT EXECUTE ON FUNCTION "+sig+" TO PUBLIC;\n"
+        if name.startswith("rls_"):ddl+="GRANT EXECUTE ON FUNCTION "+sig+" TO frc_ai_app;\n"
+    ddl+=repair.CANDIDATE_SQL+"""
+DO $r12$
+DECLARE f record;
+BEGIN
+ FOR f IN SELECT oid,proname FROM pg_proc WHERE pronamespace='public'::regnamespace
+ AND proname IN ('ensure_tenant_canonical_ledger_accounts','rls_is_master','rls_is_tenant_admin',
+ 'rls_user_active_tenants','rls_user_membership_ids','trg_tenant_create_default_ledger_accounts') LOOP
+ IF EXISTS (SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+ WHERE p.oid=f.oid AND a.grantee=0 AND a.privilege_type='EXECUTE') OR
+ has_function_privilege('frc_ai_auth',f.oid,'EXECUTE') OR has_function_privilege('frc_ai_verifier',f.oid,'EXECUTE') OR
+ has_function_privilege('frc_ai_app',f.oid,'EXECUTE') IS DISTINCT FROM (f.proname LIKE 'rls_%')
+ THEN RAISE EXCEPTION 'R12_CI_ACL'; END IF;
+ END LOOP;
+ IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid='public.credentials'::regclass AND relrowsecurity AND relforcerowsecurity)
+ OR (SELECT count(*) FROM pg_policy WHERE polrelid='public.credentials'::regclass)<>2
+ THEN RAISE EXCEPTION 'R12_CI_RLS'; END IF;
+END $r12$;
+SET LOCAL ROLE frc_ai_owner;
+DO $owner$ BEGIN
+ IF (SELECT count(*) FROM public.credentials)<>1 THEN RAISE EXCEPTION 'R12_CI_OWNER_SELECT'; END IF;
+ UPDATE public.credentials SET password_hash='synthetic-rotated';
+ IF NOT FOUND THEN RAISE EXCEPTION 'R12_CI_OWNER_UPDATE'; END IF;
+END $owner$;
+RESET ROLE;
+SET LOCAL ROLE frc_ai_verifier;
+DO $verifier$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM public.credentials WHERE password_hash='synthetic-rotated')
+ THEN RAISE EXCEPTION 'R12_CI_VERIFIER_READ'; END IF;
+ BEGIN PERFORM private_note FROM public.credentials; RAISE EXCEPTION 'R12_CI_EXTRA_COLUMN'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ BEGIN UPDATE public.credentials SET password_hash='forbidden'; RAISE EXCEPTION 'R12_CI_VERIFIER_WRITE'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+END $verifier$;
+RESET ROLE;
+SET LOCAL ROLE frc_ai_app;
+DO $app$ BEGIN
+ IF NOT public.rls_is_master(NULL::uuid) THEN RAISE EXCEPTION 'R12_CI_HELPER'; END IF;
+ BEGIN PERFORM password_hash FROM public.credentials; RAISE EXCEPTION 'R12_CI_APP_READ'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ BEGIN PERFORM public.ensure_tenant_canonical_ledger_accounts(NULL::uuid); RAISE EXCEPTION 'R12_CI_LEDGER_DIRECT'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+END $app$;
+RESET ROLE;
+SET LOCAL ROLE frc_ai_auth;
+DO $auth$ BEGIN
+ BEGIN PERFORM password_hash FROM public.credentials; RAISE EXCEPTION 'R12_CI_AUTH_READ'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+END $auth$;
+RESET ROLE;
+ROLLBACK;"""
+    baseline=report(psql,"ci",None)
+    sql(ddl)
+    req(not any(compare(baseline,report(psql,"ci",None)).values()),"R12_CI_ROLLBACK")
+    print("F3B4_R12_CI_SECURITY_CANDIDATE_ROLLBACK=PASS")
+
     print("F3B4_CI_RESTORE_CATALOG_DATA_SEQUENCE=PASS")
     print("F3B4_CI_ONLY=PASS")
 
