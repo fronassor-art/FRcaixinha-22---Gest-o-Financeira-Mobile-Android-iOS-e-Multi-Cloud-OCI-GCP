@@ -53,6 +53,34 @@ def verify_files(base,pins):
         p=base/name
         req(p.resolve(strict=True)==p and r8.blob(r8.regular(p))==pin,"F3C_SOURCE_BLOB")
 
+def verify_checkout(base,head,git,pins):
+    """Native checkout scope is Git's pinned tree, not untracked local files.
+    No extra file is transmitted; installed Oracle scope remains strict.
+    """
+    d.hexhead(head)
+    def cmd(*args):
+        return subprocess.check_output([str(git),"-C",str(base),*args],
+            stderr=subprocess.DEVNULL,timeout=30)
+    req(cmd("rev-parse","HEAD").decode("ascii").strip()==head
+        and not cmd("status","--porcelain","--untracked-files=no"),"F3C_LOCAL_HEAD")
+    # Requirements are part of the 259-blob contract, as is the app subtree.
+    scopes=["backend/app",*sorted(n for n in pins if not n.startswith(PREFIX))]
+    raw=cmd("ls-tree","-r","-z","--full-tree",head,"--",*scopes)
+    req(0<len(raw)<=1024*1024 and raw.endswith(b"\0"),"F3C_LOCAL_TREE")
+    actual={}
+    for line in raw[:-1].split(b"\0"):
+        match=re.fullmatch(rb"100644 blob ([0-9a-f]{40})\t([^\x00\t\r\n]+)",line)
+        req(match is not None,"F3C_LOCAL_TREE_ENTRY")
+        name=match[2].decode("utf-8","strict")
+        req(r8.safe_rel(name) and name not in actual,"F3C_LOCAL_TREE_PATH")
+        actual[name]=match[1].decode("ascii")
+    req(actual==pins,"F3C_LOCAL_TRACKED_SCOPE")
+    for name,pin in pins.items():
+        p=base/name
+        req(p.resolve(strict=True)==p and r8.blob(r8.regular(p))==pin,"F3C_LOCAL_BLOB")
+    req(cmd("rev-parse","HEAD").decode("ascii").strip()==head
+        and not cmd("status","--porcelain","--untracked-files=no"),"F3C_LOCAL_HEAD_DRIFT")
+
 def prepare_upper(upper,folder):
     # Upper contains exactly the four candidate blobs, not a second checkout.
     for rel,(alias,pin) in delta().items():
@@ -217,12 +245,14 @@ def native(head):
     import frfinance_m18_15_f3b3c_operational as op
     cap=op.cap;cap.preflight(head)
     files=d.source_blobs(cap.ROOT,head,cap.PREFIX/"bin/git",definitions="deploy")
-    verify_files(cap.ROOT,expected())
+    verify_checkout(cap.ROOT,head,cap.PREFIX/"bin/git",expected())
+    print("F3C_LOCAL_TRACKED_BLOBS=259_OF_259_PASS",flush=True)
     _,audit=d.downloaded("FR_Finance_Auditoria_OCI_Readonly",d.AUDIT_SHA)
     network=d.network_helper()
     req(input("Confirme a autorizacao: "+d.DEPLOY_APPROVAL+"\n").strip()==d.DEPLOY_APPROVAL,"F3C_CONFIRMATION")
     d.recover(network);cap.preflight(head)
     req(d.source_blobs(cap.ROOT,head,cap.PREFIX/"bin/git",definitions="deploy")==files,"F3C_LOCAL_DRIFT")
+    verify_checkout(cap.ROOT,head,cap.PREFIX/"bin/git",expected())
     env=d.canonical({"audit":d.b64(audit),"bundle":d.b64(d.bundle(head,files,definitions="deploy"))})
     print("F3C_DISPATCH=PRIVATE_TRIAL_NO_RETRY",flush=True)
     try:
@@ -234,7 +264,7 @@ def native(head):
         print("F3C_REMOTE_STATE=UNCONFIRMED_NO_RETRY",flush=True);raise
     cap.preflight(head)
     req(d.source_blobs(cap.ROOT,head,cap.PREFIX/"bin/git",definitions="deploy")==files,"F3C_LOCAL_DRIFT")
-    verify_files(cap.ROOT,expected())
+    verify_checkout(cap.ROOT,head,cap.PREFIX/"bin/git",expected())
     print("F3C_RESULT="+result.decode("ascii"))
 
 def ci_worker(work,parent):
