@@ -270,6 +270,9 @@ def remote(head,raw):
                 payload=(APPROVAL+"\n").encode(),limit=MAX_FRAME,timeout=600,group=True)
             req(rc==0,failure_reason(out,"SUPERVISOR_EXIT"))
             raw_report=report(out,rc,remote=False)
+        # Verify there is no remaining process or workspace before removing
+        # the lock and releasing the report. No cleanup by killing services.
+        prior_absent(owned=lock)
     finally:lock.rmdir()
     # Only after verified supervisor exit and temporary directory cleanup.
     sys.stdout.buffer.write(wire(raw_report));sys.stdout.buffer.flush()

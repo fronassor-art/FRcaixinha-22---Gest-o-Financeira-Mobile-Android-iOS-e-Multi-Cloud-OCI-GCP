@@ -101,6 +101,37 @@ class Wire(unittest.TestCase):
             with patch.object(w,"DEBIAN_PY",sys.executable),patch.object(w.sys.stdin,"isatty",return_value=False),patch.object(w.sys.stdout,"isatty",return_value=False),patch.object(w.resource,"setrlimit"),patch.object(w.os,"umask"),patch.object(w,"load_verified",return_value=audit),patch.object(w,"ssh_capture",return_value=fixture()) as ssh:
                 with self.assertRaisesRegex(w.Blocked,"SSH_REPEAT"):w.debian(HEAD,envelope)
             ssh.assert_called_once()
+    def test_granular_supervisor_diagnostics_are_not_wire(self):
+        raw=fixture()
+        fake=io.TextIOWrapper(io.BytesIO((w.APPROVAL+"\n").encode()))
+        out=io.StringIO();err=io.StringIO()
+        def checked(*args,**kwargs):
+            print("R8_SOURCE_GIT_AND_CUSTODY=258_OF_258_PASS")
+            print("R8_RECEIPT_CHAIN_AND_IDENTITY=PASS_NOT_FULL_MANIFEST_EQUIVALENCE")
+            print("R8_R7_CONTENT_AND_CUSTODY=41810_ENTRIES_40522_FILES_PASS")
+            print("R3_PRIVATE_VALUE=not-a-wire-field")
+            return raw
+        with patch.object(m.prior,"helpers"),patch.object(m.prior.os,"geteuid",return_value=0),patch.object(m.prior.platform,"machine",return_value="aarch64"),patch.object(m.prior.Path,"read_text",return_value="VERSION_CODENAME=noble\n"),patch.object(m.prior.sys,"stdin",fake),patch.object(m.prior.resource,"setrlimit"),patch.object(m.prior.os,"umask"),patch.object(m.prior,"capture_oracle_checked",side_effect=checked) as capture,contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+            m.prior.run_oracle(granular=True)
+        capture.assert_called_once()
+        self.assertEqual(w.report(out.getvalue().encode("ascii"),0,remote=False),raw)
+        self.assertIn("R8_SOURCE_GIT_AND_CUSTODY",err.getvalue())
+        self.assertNotIn("not-a-wire-field",out.getvalue())
+        self.assertNotIn(w.PRIVATE,err.getvalue())
+    def test_granular_failed_check_never_emits_report(self):
+        fake=io.TextIOWrapper(io.BytesIO((w.APPROVAL+"\n").encode()))
+        out=io.StringIO();err=io.StringIO()
+        def failed(*args,**kwargs):
+            print("R8_SOURCE_GIT_AND_CUSTODY=258_OF_258_PASS")
+            raise m.prior.Blocked("HOST_OR_PGDATA_DRIFT")
+        with patch.object(m.prior,"helpers"),patch.object(m.prior.os,"geteuid",return_value=0),patch.object(m.prior.platform,"machine",return_value="aarch64"),patch.object(m.prior.Path,"read_text",return_value="VERSION_CODENAME=noble\n"),patch.object(m.prior.sys,"stdin",fake),patch.object(m.prior.resource,"setrlimit"),patch.object(m.prior.os,"umask"),patch.object(m.prior,"capture_oracle_checked",side_effect=failed),contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+            with self.assertRaisesRegex(m.prior.Blocked,"HOST_OR_PGDATA_DRIFT"):
+                m.prior.run_oracle(granular=True)
+        self.assertEqual(out.getvalue(),"")
+    def test_wire_still_rejects_real_helper_noise(self):
+        raw=w.wire(fixture(),remote=False)
+        with self.assertRaisesRegex(w.Blocked,"UNEXPECTED_REMOTE_OUTPUT"):
+            w.report(b"R8_SOURCE_GIT_AND_CUSTODY=258_OF_258_PASS\n"+raw,0,remote=False)
     def test_granular_rejects_previous_approval(self):
         fake=io.TextIOWrapper(io.BytesIO((m.prior.APPROVAL+"\n").encode()))
         with patch.object(m.prior,"helpers") as helper,patch.object(m.prior.os,"geteuid",return_value=0),patch.object(m.prior.platform,"machine",return_value="aarch64"),patch.object(m.prior.Path,"read_text",return_value="VERSION_CODENAME=noble\n"),patch.object(m.prior.sys,"stdin",fake),patch.object(m.prior.sys.stdout,"isatty",return_value=False):

@@ -7,6 +7,7 @@ digests travel back over authenticated SSH, captured (not printed) by the
 delivery. No application row queries, permanent service, or cutover.
 """
 import hashlib
+import contextlib
 import hmac
 import json
 import os
@@ -267,6 +268,50 @@ def namespace(work,parent_net,parent_mount,*,granular=False):
     print("F3B3B_NAMESPACE_ROLLBACK=PASS",flush=True)
     print("F3B3B_INTERNAL_REPORT="+raw.hex(),flush=True)
 
+def capture_oracle_checked(r8,*,granular,report_limit,parse,run_bounded):
+    r8.f1.vm_identity()
+    baseline=r8.f1.host_snapshot()
+    req(baseline[0]==r8.r3.FIREWALL_PIN and baseline[1][-1]==r8.r3.CONTROL_PIN,"HOST_BASELINE")
+    identity=r8.r4.verify_r3_manifests()
+    r8.history_check(identity)
+    r8.source_check();r8.venv_check()
+    runtime,_=r8.runtime_values()
+    r8.tls_ca()
+    safe_ident(r8)
+    if not granular:print("F3B3B_EXISTING_PEER_MAPPING=PASS",flush=True)
+    raw=None
+    try:
+        with tempfile.TemporaryDirectory(prefix="frfinance-f2b-r8-f3b3b-",dir="/tmp") as t:
+            work=Path(t);work.chmod(0o711)
+            cmd=["unshare","--net","--mount","--pid","--fork","--kill-child=SIGKILL",
+                "--mount-proc","--propagation","private","/usr/bin/python3","-I","-B","-S",
+                str(Path(__file__).resolve()),"--namespace-granular" if granular else "--namespace",str(work),
+                os.readlink("/proc/self/ns/net"),os.readlink("/proc/self/ns/mnt")]
+            if granular:
+                rc,output=run_bounded(cmd,env=r8.ENV,limit=report_limit*2+8192,timeout=240,group=True)
+            else:
+                rc,output=r8.launch_namespace(cmd)
+            lines=output.decode("ascii").splitlines()
+            # Only fixed sanitized diagnostics, never arbitrary child stdout.
+            for line in lines:
+                if re.fullmatch(r"F3B3B_(?:BLOCKED|REASON)=[A-Za-z0-9_]{1,100}",line):
+                    print(line,flush=True)
+            if granular and rc!=0:
+                from frfinance_m18_15_f3b3c_delivery import failure_reason
+                raise Blocked(failure_reason(output,"NAMESPACE_RESULT"))
+            req(rc==0 and lines.count("F3B3B_NAMESPACE_ROLLBACK=PASS")==1,"NAMESPACE_RESULT")
+            reports=[l.removeprefix("F3B3B_INTERNAL_REPORT=") for l in lines if l.startswith("F3B3B_INTERNAL_REPORT=")]
+            req(len(reports)==1 and 0<len(reports[0])<=report_limit*2 and re.fullmatch("[0-9a-f]+",reports[0]),"NAMESPACE_REPORT")
+            raw=bytes.fromhex(reports[0]);parse(raw)
+            req(not (work/"lower").is_mount() and not r8.ORIGINAL.is_mount() and not CANDIDATE.is_mount(),"HOST_MOUNT_LEAK")
+    finally:
+        req(r8.r4.verify_r3_manifests()==identity and r8.f1.host_snapshot()==baseline
+            and r8.r3.protected_bytes(r8.r3.RUNTIME,runtime=True)==runtime,"HOST_OR_PGDATA_DRIFT")
+        r8.source_check();r8.venv_check()
+    req(raw is not None,"REPORT_MISSING")
+    return raw
+
+
 def run_oracle(*,granular=False):
     r8=helpers()
     if granular:
@@ -285,43 +330,14 @@ def run_oracle(*,granular=False):
     req(sys.stdin.buffer.read(256)==(approval+"\n").encode(),"SPECIFIC_APPROVAL")
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     os.umask(0o077)
-    r8.f1.vm_identity()
-    baseline=r8.f1.host_snapshot()
-    req(baseline[0]==r8.r3.FIREWALL_PIN and baseline[1][-1]==r8.r3.CONTROL_PIN,"HOST_BASELINE")
-    identity=r8.r4.verify_r3_manifests()
-    r8.history_check(identity)
-    r8.source_check();r8.venv_check()
-    runtime,_=r8.runtime_values()
-    r8.tls_ca()
-    safe_ident(r8)
-    print("F3B3B_EXISTING_PEER_MAPPING=PASS",flush=True)
-    raw=None
-    try:
-        with tempfile.TemporaryDirectory(prefix="frfinance-f2b-r8-f3b3b-",dir="/tmp") as t:
-            work=Path(t);work.chmod(0o711)
-            cmd=["unshare","--net","--mount","--pid","--fork","--kill-child=SIGKILL",
-                "--mount-proc","--propagation","private","/usr/bin/python3","-I","-B","-S",
-                str(Path(__file__).resolve()),"--namespace-granular" if granular else "--namespace",str(work),
-                os.readlink("/proc/self/ns/net"),os.readlink("/proc/self/ns/mnt")]
-            if granular:
-                rc,output=bounded(cmd,env=r8.ENV,limit=report_limit*2+8192,timeout=240,group=True)
-            else:
-                rc,output=r8.launch_namespace(cmd)
-            lines=output.decode("ascii").splitlines()
-            # Only fixed sanitized diagnostics, never arbitrary child stdout.
-            for line in lines:
-                if re.fullmatch(r"F3B3B_(?:BLOCKED|REASON)=[A-Za-z0-9_]{1,100}",line):
-                    print(line,flush=True)
-            req(rc==0 and lines.count("F3B3B_NAMESPACE_ROLLBACK=PASS")==1,"NAMESPACE_RESULT")
-            reports=[l.removeprefix("F3B3B_INTERNAL_REPORT=") for l in lines if l.startswith("F3B3B_INTERNAL_REPORT=")]
-            req(len(reports)==1 and 0<len(reports[0])<=report_limit*2 and re.fullmatch("[0-9a-f]+",reports[0]),"NAMESPACE_REPORT")
-            raw=bytes.fromhex(reports[0]);parse(raw)
-            req(not (work/"lower").is_mount() and not r8.ORIGINAL.is_mount() and not CANDIDATE.is_mount(),"HOST_MOUNT_LEAK")
-    finally:
-        req(r8.r4.verify_r3_manifests()==identity and r8.f1.host_snapshot()==baseline
-            and r8.r3.protected_bytes(r8.r3.RUNTIME,runtime=True)==runtime,"HOST_OR_PGDATA_DRIFT")
-        r8.source_check();r8.venv_check()
-    req(raw is not None,"REPORT_MISSING")
+    # Helper diagnostics are not protocol records. Keep them off the
+    # private stdout channel in granular mode. No check is skipped; the
+    # protocol is emitted only after capture and the final preservation checks.
+    scope=contextlib.redirect_stdout(sys.stderr) if granular else contextlib.nullcontext()
+    with scope:
+        raw=capture_oracle_checked(r8,granular=granular,report_limit=report_limit,
+            parse=parse,run_bounded=bounded if granular else None)
+    if granular:print("F3B3B_EXISTING_PEER_MAPPING=PASS",flush=True)
     # This line MUST be captured by the exact verified transport, never
     # streamed into the operator chat or terminal. The key stays in Termux.
     prefix="F3B3C" if granular else "F3B3B"
