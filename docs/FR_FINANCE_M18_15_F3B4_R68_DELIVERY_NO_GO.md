@@ -21,3 +21,11 @@ composição R63, SSH R68 e publicação local atômica 0600 do recibo v2.
 O recibo não é R58, não autoriza R59 automaticamente e não prova write freeze.
 Se o backup mudou, falha sem retry e sem criar nova captura automaticamente.
 CI adiciona testes de recibo, drift e publicação. Operação real ainda não executada.
+
+## Integração ao executor R59
+R59 aceita recibo R68 v2 sem conversão para R58 v1, mantendo suporte histórico.
+Valida custódia 0600, hash, esquema, UTC, ancestralidade, pin R68 e bundle;
+reabre as três capturas cifradas existentes e confere cada frame, sem PG.
+Reusa review/apply R41, digest de revisão, manutenção e rollback R59.
+O recibo é prova local de ensaio isolado, não restauração persistente nem cutover.
+Sem autorização de operação, sem novas funções de produto, sem mudança SQL.

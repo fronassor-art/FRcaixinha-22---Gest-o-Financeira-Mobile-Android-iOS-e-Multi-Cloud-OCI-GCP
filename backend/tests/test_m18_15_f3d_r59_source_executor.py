@@ -106,4 +106,44 @@ class Transport(unittest.TestCase):
     def test_apply_requires_digest(self):
         with self.assertRaises(r.Blocked):
             r.main(["--native-apply","a"*40,"install","backup","b"*64,"receipt","c"*64,"-"])
+    def r68_fixture(self):
+        import frfinance_m18_15_f3b4_r68_delivery as delivery
+        p=delivery.spec("a"*40,dict(zip(delivery.ROLES,(delivery.REF,delivery.PROTECTED,"b"*40))),
+            dict(zip(delivery.ROLES,("c"*64,"d"*64,"e"*64))))
+        return delivery.local_record(delivery.receipt(p,"f"*64,"1"*64),
+            dict(zip(delivery.ROLES,("2"*64,"3"*64,"4"*64))))
+
+    def test_r68_receipt_bundle_and_no_legacy_relabel(self):
+        root=Path(__file__).resolve().parents[2]
+        head=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip()
+        files=r.source(root,head,"git")
+        record=self.r68_fixture()
+        e={"record":record,"receipt_sha256":r.sha(r.canonical(record))}
+        raw=r.pack(head,files,e)
+        self.assertEqual(r.unpack(raw,head,r.sha(raw)),(files,e))
+        for bad in ({**record,"version":1},{**record,"freshness":"WRITE_FREEZE"},
+                    {**record,"production":"ACTIVE"},{**record,"verified_utc":"2026-12-07"},
+                    {**record,"remote":{**record["remote"],"result":"E6_EXTERNAL_ARCHIVE_RESTORE_VERIFIED_NOT_PROMOTED"}}):
+            with self.assertRaises(r.Blocked):
+                r.recovery({"record":bad,"receipt_sha256":r.sha(r.canonical(bad))})
+        with self.assertRaises(r.Blocked):r.recovery({**e,"receipt_sha256":"a"*64})
+
+    def test_r68_receipt_custody_and_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp).resolve()
+            record=self.r68_fixture();raw=r.canonical(record)
+            name="F3B4_r68_recovery_"+"a"*32+".json"
+            path=directory/name;path.write_bytes(raw);path.chmod(0o600)
+            self.assertEqual(r.read_r68(directory,name,r.sha(raw)),record)
+            with self.assertRaises(r.Blocked):r.read_r68(directory,name,"a"*64)
+            path.chmod(0o644)
+            with self.assertRaises(r.Blocked):r.read_r68(directory,name,r.sha(raw))
+            path.chmod(0o600);other=directory/("F3B4_r68_recovery_"+"b"*32+".json")
+            other.symlink_to(path)
+            with self.assertRaises((r.Blocked,OSError)):r.read_r68(directory,other.name,r.sha(raw))
+
+    def test_r68_apply_requires_separate_digest(self):
+        with self.assertRaises(r.Blocked):
+            r.main(["--native-apply-r68","a"*40,"install","ref","protected","fresh","receipt","c"*64,"-"])
+
 if __name__=="__main__":unittest.main()

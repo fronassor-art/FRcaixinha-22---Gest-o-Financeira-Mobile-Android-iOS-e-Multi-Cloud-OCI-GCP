@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """R59: authenticated source-only install and rollback under R41.
 
-Requires the exact retained-restore receipt R58, fresh review digest, explicit
+Requires the exact retained-restore receipt R58 or fresh composed R68 v2,\nreview digest, explicit
 operator maintenance authorization, existing exclusive lock, and service
 start exclusions. No DB, network, unit change, start, reload or cutover.
 Local receipt and cooperative maintenance are NOT production attestation.
@@ -73,9 +73,51 @@ FILES=set(PINS)|{SELF}
 HEX64=re.compile("[0-9a-f]{64}")
 def valid64(v):
     return type(v) is str and HEX64.fullmatch(v) is not None and v!="0"*64
+R68=STEM+"f3b4_r68_delivery.py"
+R68_ROLES=("reference","protected","fresh")
+R68_RESULT="E6_FRESH_PROTECTED_COMPOSE_VERIFIED_NOT_PROMOTED"
+R68_REFERENCE="b33daab0a54705e95563bf3197a2f322d320324d"
+R68_PROTECTED="e9b3c599729bc463b11ce246f722e269ad2842c1"
+PINS[R68]="8a4a288556abae7c71d71a844358c907622c809c"
+FILES.add(R68)
+
+
+def v2_record(record):
+    from datetime import datetime
+    req(type(record) is dict and set(record)=={"version","remote","cipher_sha256",
+        "verified_utc","freshness","authority","production"} and type(record["version"]) is int
+        and record["version"]==2 and record["freshness"]=="PRE_POST_MATCH_NOT_WRITE_FREEZE"
+        and record["authority"]=="TERMUX_UNCHANGED" and record["production"]=="BLOCKED",
+        "R59_R68_RECORD")
+    remote=record["remote"]
+    req(type(remote) is dict and set(remote)=={"version","result","spec","bundle_sha256",
+        "nonce","authority","production"} and type(remote["version"]) is int and remote["version"]==2
+        and remote["result"]==R68_RESULT and remote["authority"]=="TERMUX_UNCHANGED"
+        and remote["production"]=="BLOCKED" and valid64(remote["bundle_sha256"])
+        and valid64(remote["nonce"]),"R59_R68_REMOTE")
+    p=remote["spec"]
+    req(type(p) is dict and set(p)=={"source_head","captures","frame_sha256"},"R59_R68_SPEC")
+    def hex40(v):return type(v) is str and re.fullmatch("[0-9a-f]{40}",v) and v!="0"*40
+    req(hex40(p["source_head"]) and type(p["captures"]) is dict
+        and set(p["captures"])==set(R68_ROLES) and all(hex40(v) for v in p["captures"].values())
+        and p["captures"]["reference"]==R68_REFERENCE and p["captures"]["protected"]==R68_PROTECTED
+        and p["captures"]["fresh"] not in (R68_REFERENCE,R68_PROTECTED),"R59_R68_CAPTURE")
+    for hashes in (p["frame_sha256"],record["cipher_sha256"]):
+        req(type(hashes) is dict and set(hashes)==set(R68_ROLES)
+            and all(valid64(v) for v in hashes.values()) and len(set(hashes.values()))==3,"R59_R68_HASHES")
+    try:stamp=datetime.fromisoformat(record["verified_utc"])
+    except (TypeError,ValueError):raise Blocked("R59_R68_TIME") from None
+    req(stamp.tzinfo is not None and stamp.utcoffset().total_seconds()==0,"R59_R68_TIME")
+    return record
+
+
 def recovery(value):
     req(type(value) is dict and set(value)=={"record","receipt_sha256"},"R59_RECOVERY_SCOPE")
     record=value["record"]
+    if type(record) is dict and type(record.get("version")) is int and record["version"]==2:
+        v2_record(record)
+        req(valid64(value["receipt_sha256"]) and sha(canonical(record))==value["receipt_sha256"],"R59_R68_RECEIPT_HASH")
+        return {"record":record,"receipt_sha256":value["receipt_sha256"]}
     req(type(record) is dict and set(record)=={"version","source_head","restore_head",
         "cipher_sha256","frame_sha256","reference_sha256","bundle_sha256","verified_utc","result"}
         and type(record["version"]) is int and record["version"]==1
@@ -246,7 +288,8 @@ def remote(head,digest,operation,approved,token,raw):
             old_pins,new_pins=f.pins()
             tx=f.SourceTransaction(r8.BASE,JOURNAL,old_pins,new_pins,payload,0,987,0)
             with open(os.devnull,"w") as sink,contextlib.redirect_stdout(sink):
-                r58.validate(evidence["record"])
+                if evidence["record"]["version"]==1:r58.validate(evidence["record"])
+                else:v2_record(evidence["record"])
                 full_source(tx)
                 def snapshot():
                     before=maintenance(r8,inventory)
@@ -267,7 +310,7 @@ def remote(head,digest,operation,approved,token,raw):
     old["prior_absent"]()
     sys.stdout.buffer.write(result);sys.stdout.buffer.flush()
 
-SAFE_REASON=re.compile(r"(?:R(?:3|4|8|27|41|54|58|59)_[A-Z0-9_]{1,80}|F3D_[A-Z0-9_]{1,80}|F3C_[A-Z0-9_]{1,80}|PRIOR_WORKSPACE|PG_ALREADY_RUNNING|PG_NOT_OFFLINE|PG_PID_PRESENT|HOST_LISTENER|VM_IDENTITY|PROCESS_TIMEOUT|SERVICE_NOT_OFFLINE|MISSING_UNIT_ACTIVE|SYSTEMCTL_QUERY|UNIT_LOAD_UNKNOWN|R27_REVIEW_FAILED)")
+SAFE_REASON=re.compile(r"(?:R(?:3|4|8|27|41|54|58|59|68)_[A-Z0-9_]{1,80}|F3D_[A-Z0-9_]{1,80}|F3C_[A-Z0-9_]{1,80}|PRIOR_WORKSPACE|PG_ALREADY_RUNNING|PG_NOT_OFFLINE|PG_PID_PRESENT|HOST_LISTENER|VM_IDENTITY|PROCESS_TIMEOUT|SERVICE_NOT_OFFLINE|MISSING_UNIT_ACTIVE|SYSTEMCTL_QUERY|UNIT_LOAD_UNKNOWN|R27_REVIEW_FAILED)")
 def safe_reason(exc):
     value=str(exc)
     return value if SAFE_REASON.fullmatch(value) else "R27_REVIEW_FAILED"
@@ -379,10 +422,97 @@ def native(head,operation,name,expected,receipt_name,receipt_pin,approved):
     local,read=inspect_backup(record["restore_head"],name,expected)
     req(local["frame_sha256"]==record["frame_sha256"],"R59_RECOVERY_FRAME")
     evidence=recovery({"record":record,"receipt_sha256":receipt_pin})
-    raw=pack(head,files,evidence);digest=sha(raw)
     def preserved():
         return (collect()==files and sha(read())==expected
                 and r58.read_record(directory,receipt_name,receipt_pin)==record)
+    dispatch_native(head,operation,approved,token,files,evidence,audit,delivery,preserved)
+
+def read_r68(directory,name,pin):
+    """Reuse R58 custody primitives but never reinterpret a v2 record as v1."""
+    import frfinance_m18_15_f3b4_r58_bound_restore as custody
+    req(type(name) is str and re.fullmatch("F3B4_r68_recovery_[0-9a-f]{32}\\.json",name)
+        and valid64(pin),"R59_R68_RECEIPT_NAME")
+    first=custody.directory(directory)
+    fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        d=os.fstat(fd);req((d.st_dev,d.st_ino)==(first.st_dev,first.st_ino),"R59_R68_DIRECTORY")
+        with os.fdopen(os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd),"rb") as stream:
+            st=os.fstat(stream.fileno())
+            req(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid()
+                and stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1
+                and 0<st.st_size<=8192,"R59_R68_CUSTODY")
+            raw=stream.read(8193);end=os.fstat(stream.fileno())
+        last=os.stat(name,dir_fd=fd,follow_symlinks=False)
+        req(custody.identity(st)==custody.identity(end)==custody.identity(last)
+            and len(raw)==st.st_size and sha(raw)==pin,"R59_R68_RECEIPT_DRIFT")
+        record=v2_record(json.loads(raw,object_pairs_hook=unique))
+        req(canonical(record)==raw,"R59_R68_CANONICAL")
+        again=custody.directory(directory)
+        req((again.st_dev,again.st_ino)==(d.st_dev,d.st_ino),"R59_R68_DIRECTORY")
+        return record
+    finally:os.close(fd)
+
+
+def native_r68(head,operation,reference_name,protected_name,fresh_name,receipt_name,receipt_pin,approved):
+    """Only source install/rollback. No PG connection and no new backup."""
+    req(Path.cwd()==ROOT and os.environ.get("PREFIX")==str(PREFIX) and Path.home()==ROOT.parent
+        and os.geteuid()!=0 and sys.stdin.isatty(),"R27_NATIVE_ENV")
+    import frfinance_m18_15_f3d_source_install as f
+    import frfinance_m18_15_f3b3a_catalog_capture as cap
+    import frfinance_m18_15_f3b3c_delivery as delivery
+    cap.preflight(head)
+    def collect():
+        cap.preflight(head)
+        f.trial.verify_checkout(ROOT,head,PREFIX/"bin/git",f.pins()[1])
+        return source(ROOT,head,PREFIX/"bin/git")
+    files=collect()
+    # R68 itself is pinned by R59 source(), before import.
+    import frfinance_m18_15_f3b4_r68_delivery as r68
+    import frfinance_m18_15_f3b4_backup as backup
+    import frfinance_m18_15_f3b4_r1 as transfer
+    directory=cap.HOME/".local/share/fr-finance/dev-backups"
+    record=read_r68(directory,receipt_name,receipt_pin)
+    p=record["remote"]["spec"];captures=p["captures"]
+    names=dict(zip(R68_ROLES,(reference_name,protected_name,fresh_name)))
+    req(len(set(names.values()))==3,"R59_R68_BACKUP_NAMES")
+    def git(*args):
+        return subprocess.check_output([str(PREFIX/"bin/git"),"-C",str(ROOT),*args],
+            stderr=subprocess.DEVNULL,timeout=30)
+    git("merge-base","--is-ancestor",p["source_head"],head)
+    historical=git("show",p["source_head"]+":backend/scripts/"+R68)
+    req(blob(historical)==PINS[R68] and historical==files[R68],"R59_R68_CODE_PIN")
+    history=r68.collect_native(head,captures)
+    raw=r68.bundle(p["source_head"],{n:history[n] for n in r68.PINS},captures,p["frame_sha256"])
+    req(sha(raw)==record["remote"]["bundle_sha256"],"R59_R68_BUNDLE")
+    def read(role):
+        return check_cipher(transfer.private_cipher(directory,names[role],protected=role=="protected"),
+            record["cipher_sha256"][role])
+    ciphertexts={role:read(role) for role in R68_ROLES}
+    _,audit=delivery.downloaded("FR_Finance_Auditoria_OCI_Readonly",delivery.AUDIT_SHA)
+    token=authorization(operation,approved)
+    req(input("Confirme a autorizacao: "+token+"\n").strip()==token,"R59_CONFIRMATION")
+    # Inspect all three selected encrypted files independently; no PostgreSQL
+    # login. Exact frame and cipher hashes are bound to the original receipt.
+    env={"HOME":str(cap.HOME),"PATH":str(PREFIX/"bin"),"LC_ALL":"C"}
+    reports={}
+    for role in R68_ROLES:
+        print("R59_"+role.upper()+"_PASSPHRASE=ENTER_LOCALLY",flush=True)
+        plain=backup.decrypt(str(PREFIX/"bin/age"),ciphertexts[role],[],env,local_tty=True)
+        req(sha(plain)==p["frame_sha256"][role],"R59_R68_FRAME")
+        _,reports[role]=backup.unframe(plain,captures[role])
+        del plain
+    import frfinance_m18_15_f3b4_r63_fresh_compose as compose
+    compose.plan(reports["reference"],reports["protected"],reports["fresh"])
+    evidence=recovery({"record":record,"receipt_sha256":receipt_pin})
+    def preserved():
+        return (collect()==files and r68.collect_native(head,captures)==history
+            and all(read(k)==ciphertexts[k] for k in R68_ROLES)
+            and read_r68(directory,receipt_name,receipt_pin)==record)
+    dispatch_native(head,operation,approved,token,files,evidence,audit,delivery,preserved)
+
+
+def dispatch_native(head,operation,approved,token,files,evidence,audit,delivery,preserved):
+    raw=pack(head,files,evidence);digest=sha(raw)
     req(preserved(),"R59_LOCAL_DRIFT")
     envelope=canonical({"audit":b64(audit),"bundle":b64(raw)})
     argv=["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",
@@ -398,6 +528,8 @@ def native(head,operation,name,expected,receipt_name,receipt_pin,approved):
     print(out.decode(),end="")
     print("R59_RECOVERY_RECEIPT=VERIFIED_LOCAL\nR59_NETWORK_CHANGES=NONE\nR59_DB_CONNECTIONS=NONE\nR59_DB_WRITES=NONE\nR59_SERVICE_RESTARTS=NONE")
 
+
+
 def main(args):
     resource.setrlimit(resource.RLIMIT_CORE,(0,0));os.umask(0o077)
     if len(args)==7 and args[0]=="--native-plan":
@@ -405,6 +537,11 @@ def main(args):
     elif len(args)==8 and args[0]=="--native-apply":
         req(valid64(args[-1]),"R59_APPLY_DIGEST")
         native(*args[1:])
+    elif len(args)==8 and args[0]=="--native-plan-r68":
+        native_r68(*args[1:],"-")
+    elif len(args)==9 and args[0]=="--native-apply-r68":
+        req(valid64(args[-1]),"R59_APPLY_DIGEST")
+        native_r68(*args[1:])
     elif len(args)==6 and args[0]=="--remote-source":
         remote(*args[1:],sys.stdin.buffer.read(MAX+1))
     elif len(args)==6 and args[0]=="--debian-source":
