@@ -46,9 +46,21 @@ def check_metadata(badging, signing, version, cert):
             "V2_SIGNATURE")
     require([line for line in signing.splitlines() if line.startswith("Number of signers:")] ==
             ["Number of signers: 1"], "SIGNER_COUNT")
-    digests = re.findall(r"^(?:Signer|Signer #1):? certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$",
-                         signing, re.MULTILINE)
-    require(len(digests) == 1 and digests[0].lower() == cert, "CERT_MISMATCH")
+    # New build-tools report scheme-qualified signers (e.g. "V2 Signer:").
+    # Keep legacy output support, but reject mixed formats, repeated scheme
+    # rows, malformed certificate lines and any differing certificate.
+    rows = [line for line in signing.splitlines()
+            if "certificate SHA-256 digest:" in line]
+    parsed = [re.fullmatch(
+        r"(?:(V(?:1|2|3(?:\.[12])?|4)) )?(Signer(?: #1)?):? certificate SHA-256 digest:[ \t]*([0-9a-fA-F]{64})[ \t]*",
+        line) for line in rows]
+    require(bool(parsed) and all(parsed), "CERT_MISMATCH")
+    schemes = [m.group(1) for m in parsed]
+    require(all(m.group(3).lower() == cert for m in parsed), "CERT_MISMATCH")
+    if None in schemes:
+        require(schemes == [None], "CERT_MISMATCH")
+    else:
+        require("V2" in schemes and len(schemes) == len(set(schemes)), "CERT_MISMATCH")
 
 
 def unique(pairs):

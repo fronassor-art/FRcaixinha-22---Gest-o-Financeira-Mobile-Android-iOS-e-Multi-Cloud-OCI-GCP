@@ -24,6 +24,28 @@ class ReleaseArtifact(unittest.TestCase):
         r.check_metadata(BADGING, SIGNING, VERSION, CERT)
         r.check_metadata(BADGING, SIGNING.replace("Signer #1", "Signer:"), VERSION, CERT)
 
+    def test_scheme_qualified_signer_from_build_tools(self):
+        report = SIGNING.replace("Signer #1", "V2 Signer:")
+        r.check_metadata(BADGING, report, VERSION, CERT)
+        r.check_metadata(BADGING, report + "V3 Signer: certificate SHA-256 digest: " + CERT + "\n", VERSION, CERT)
+
+    def test_scheme_qualified_signer_mismatch_and_ambiguity(self):
+        report = SIGNING.replace("Signer #1", "V2 Signer:")
+        line = report.splitlines()[-1] + "\n"
+        cases = [
+            report.replace(CERT, "c" * 64),
+            report + line,
+            report + "V3 Signer: certificate SHA-256 digest: " + "c" * 64 + "\n",
+            report.replace("V2 Signer:", "V3 Signer:"),
+            report + SIGNING.splitlines()[-1] + "\n",
+            report.replace("V2 Signer:", "V2 Signer #2:"),
+            report + "V3 Signer: certificate SHA-256 digest: invalid\n",
+        ]
+        for bad in cases:
+            with self.subTest(report=bad):
+                with self.assertRaisesRegex(ValueError, "CERT_MISMATCH"):
+                    r.check_metadata(BADGING, bad, VERSION, CERT)
+
     def test_debug_package(self):
         with self.assertRaisesRegex(ValueError, "PACKAGE_OR_VERSION"):
             r.check_metadata(BADGING.replace("com.frcaixinha.app", "com.frcaixinha.app.aistudio"),
