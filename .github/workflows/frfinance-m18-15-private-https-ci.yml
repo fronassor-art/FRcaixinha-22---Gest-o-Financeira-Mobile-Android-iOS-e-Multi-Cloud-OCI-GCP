@@ -477,6 +477,9 @@ jobs:
       - name: R67 private E6 supervisor worker binding and preservation tests
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r67_supervisor.py -v
 
+      - name: R68 pinned SSH delivery framing and staging cleanup (offline only)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r68_delivery.py -v
+
       - name: R63 protected archive composition and real PG18 transactional restore (CI only)
         shell: bash
         run: |
