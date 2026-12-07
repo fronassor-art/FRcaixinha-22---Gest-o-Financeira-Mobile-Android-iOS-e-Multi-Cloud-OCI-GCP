@@ -413,3 +413,9 @@ jobs:
           for marker in R24_CI_REAL_WAL_ENCRYPTED=PASS R24_CI_AUTHENTICATED_REPLAY=PASS R24_CI_PITR_FROM_AUTHENTICATED_CIPHERTEXT=PASS R22_CI_RECOVERY_WRITE=REJECTED R24_OPERATIONAL_ARCHIVER=NOT_INSTALLED R24_PRODUCTION=BLOCKED; do
             grep -Fx "$marker" "$RUNNER_TEMP/r24-pitr.txt"
           done
+
+      - name: R25 capacity scenarios and retention range review
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r25.py -v
