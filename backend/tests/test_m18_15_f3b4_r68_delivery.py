@@ -87,4 +87,36 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn("ubuntu@192.0.2.1",argv)
         self.assertIn("--remote "+self.head,argv[-1])
 
+    def test_local_record_not_historical_receipt(self):
+        raw=r.receipt(self.p,r.sha(self.raw),"e"*64)
+        value=r.local_record(raw,self.hashes)
+        self.assertEqual(value["remote"]["spec"],self.p)
+        self.assertEqual(value["freshness"],"PRE_POST_MATCH_NOT_WRITE_FREEZE")
+        self.assertEqual(value["production"],"BLOCKED")
+        with self.assertRaises(r.Blocked):r.local_record(raw,{"fresh":"a"*64})
+        with self.assertRaises(r.Blocked):r.local_record(raw.replace(b"BLOCKED",b"ACTIVE"),self.hashes)
+
+    def test_fresh_drift_prevents_receipt(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        backup=SimpleNamespace(report=Mock(return_value=b"report"),compare=Mock(side_effect=[{},{"data":["sessions"]}]))
+        with self.assertRaisesRegex(r.Blocked,"R68_FRESH_DRIFT"):
+            r.check_fresh(backup,["psql"],{},b"expected")
+        self.assertEqual(backup.report.call_count,2)
+
+    def test_record_publication_readback(self):
+        from types import SimpleNamespace
+        def publish(fd,src,dst):
+            os.link(src,dst,src_dir_fd=fd,dst_dir_fd=fd);os.unlink(src,dir_fd=fd)
+        backup=SimpleNamespace(cap=SimpleNamespace(private_dir=lambda p,u:p.lstat()),publish_noreplace=publish)
+        with tempfile.TemporaryDirectory() as root:
+            directory=Path(root)
+            record=r.local_record(r.receipt(self.p,r.sha(self.raw),"e"*64),self.hashes)
+            name,pin=r.persist_record(directory,record,backup)
+            raw=(directory/name).read_bytes()
+            self.assertEqual(r.sha(raw),pin)
+            self.assertEqual(r.parse(raw),record)
+            self.assertEqual((directory/name).stat().st_mode & 0o777,0o600)
+            self.assertEqual(len(list(directory.iterdir())),1)
+
 if __name__=="__main__":unittest.main()

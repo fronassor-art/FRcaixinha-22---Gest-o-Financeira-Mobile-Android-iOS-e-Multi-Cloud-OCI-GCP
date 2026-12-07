@@ -7,9 +7,17 @@ chave e known_hosts existentes, SSH estrito sem forwarding e sem retry.
 Bootstrap remoto valida bundle, escopo e todos os blobs antes de importar.
 Lock existente exclusivo, arquivos temporários 0400, cleanup e prior_absent
 antes de liberar resultado v2 vinculado a desafio, bundle e três capturas.
-O resultado não é recibo local persistente nem autorização de R59.
+O resultado remoto não é recibo local persistente nem autorização de R59.
 CI offline testa pins reais, adulteração, framing, cleanup e SSH argv.
-Ainda faltam entrada nativa com autorização específica, custódia e frescor
-R62, verificação pós-dispatch, recibo local e integração R59.
+Entrada nativa, custódia e frescor R62 e recibo local agora implementados abaixo.
+Ainda falta integração R59 e evidência de execução autorizada na VM.
 Nenhuma operação OCI executada, nenhum SQL alterado.
 PRODUCTION=BLOCKED; PIX_REAL=OFF; PAGAMENTOS_REAIS=OFF; ATIVACAO_REAL=OFF.
+
+## Complemento de entrega — entrada nativa no próprio R68
+Sem novo módulo de produto. Usa três backups existentes e hashes explícitos,
+ancestralidade, checkout limpo, confirmação específica, leitura PG18 antes/depois,
+composição R63, SSH R68 e publicação local atômica 0600 do recibo v2.
+O recibo não é R58, não autoriza R59 automaticamente e não prova write freeze.
+Se o backup mudou, falha sem retry e sem criar nova captura automaticamente.
+CI adiciona testes de recibo, drift e publicação. Operação real ainda não executada.

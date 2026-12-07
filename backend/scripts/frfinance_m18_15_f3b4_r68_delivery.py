@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""R68 pinned SSH relay and isolated remote staging. No native dispatch CLI.
+"""R68 pinned native recovery, SSH relay and isolated remote staging.
 
-The future native caller must verify current source, archive custody, freshness
-and specific approval BEFORE invoking this bootstrap. No permanent receipt,
+The native caller must verify current source, archive custody, freshness
+and specific approval BEFORE invoking this bootstrap. Only local custody evidence,
 no R59 promotion, no network mutation or retry. Debian sees ciphertext only.
 """
 import base64
@@ -276,15 +276,214 @@ def debian(head,digest,bootstrap_digest):
     req(not failed and rc in (None,0) and attempted==[True] and len(completed)==1,"R68_DEBIAN_RESULT")
     w["write_all"](out,completed[0],time.monotonic()+30)
 
+ROOT=Path("/data/data/com.termux/files/home/fr-finance")
+PREFIX=ROOT.parent.parent/"usr"
+APPROVAL="AUTORIZO_R68_RESTORE_ISOLADO_E6_E_LEITURA_TERMUX_SEM_CUTOVER"
+
+
+def collect_native(head,captures):
+    """Verify the exact native checkout and all code before importing it."""
+    import subprocess
+    req(hexval(head,40) and Path.cwd()==ROOT and Path.home()==ROOT.parent
+        and os.environ.get("PREFIX")==str(PREFIX) and os.geteuid()!=0
+        and sys.stdin.isatty(),"R68_NATIVE_ENV")
+    env={"PATH":str(PREFIX/"bin"),"HOME":str(ROOT.parent),"LC_ALL":"C"}
+    def git(*args):
+        return subprocess.check_output([str(PREFIX/"bin/git"),"-C",str(ROOT),*args],
+            env=env,stderr=subprocess.DEVNULL,timeout=30)
+    req(ROOT.resolve(strict=True)==ROOT and git("rev-parse","HEAD").decode().strip()==head
+        and git("branch","--show-current").decode().strip()=="atualizacao-ai-studio-9b46a63187"
+        and git("remote","get-url","origin").decode().strip() in (
+            "https://github.com/fronassor-art/FRcaixinha-22---Gest-o-Financeira-Mobile-Android-iOS-e-Multi-Cloud-OCI-GCP.git",
+            "https://github.com/fronassor-art/FRcaixinha-22---Gest-o-Financeira-Mobile-Android-iOS-e-Multi-Cloud-OCI-GCP",
+            "git@github.com:fronassor-art/FRcaixinha-22---Gest-o-Financeira-Mobile-Android-iOS-e-Multi-Cloud-OCI-GCP.git",
+            "git@github.com:fronassor-art/FRcaixinha-22---Gest-o-Financeira-Mobile-Android-iOS-e-Multi-Cloud-OCI-GCP")
+        and not git("status","--porcelain","--untracked-files=no"),"R68_SOURCE_BASELINE")
+    for capture in (BASE,*captures.values()):
+        req(hexval(capture,40) and git("cat-file","-t",capture)==b"commit\n","R68_CAPTURE_COMMIT")
+        git("merge-base","--is-ancestor",capture,head)
+    files={}
+    for name in sorted(set(PINS)|{SELF}):
+        rel="backend/scripts/"+name
+        path=ROOT/rel;raw=git("show",head+":"+rel)
+        req(path.resolve(strict=True)==path and path.is_file() and path.read_bytes()==raw
+            and 0<len(raw)<=256*1024,"R68_NATIVE_BLOB")
+        if name in PINS:req(blob(raw)==PINS[name],"R68_NATIVE_PIN")
+        files[name]=raw
+    return files
+
+
+def local_record(remote_raw,cipher_hashes):
+    from datetime import datetime,timezone
+    req(type(remote_raw) is bytes and remote_raw.endswith(b"\n") and len(remote_raw)<=4096,"R68_RECORD")
+    remote=parse(remote_raw[:-1])
+    req(type(remote) is dict and set(remote)=={"version","result","spec","bundle_sha256","nonce","authority","production"},"R68_RECORD_SCOPE")
+    p=remote["spec"]
+    req(type(p) is dict and set(p)=={"source_head","captures","frame_sha256"}
+        and spec(p["source_head"],p["captures"],p["frame_sha256"])==p
+        and remote_raw==receipt(p,remote["bundle_sha256"],remote["nonce"]),"R68_RECORD_BINDING")
+    req(type(cipher_hashes) is dict and set(cipher_hashes)==set(ROLES)
+        and all(hexval(v,64) for v in cipher_hashes.values()) and len(set(cipher_hashes.values()))==3,"R68_CIPHER_PINS")
+    return {"version":2,"remote":remote,"cipher_sha256":dict(cipher_hashes),
+        "verified_utc":datetime.now(timezone.utc).isoformat(),
+        "freshness":"PRE_POST_MATCH_NOT_WRITE_FREEZE","authority":"TERMUX_UNCHANGED",
+        "production":"BLOCKED"}
+
+
+def persist_record(directory,record,backup):
+    """Atomic no-replace publication with 0600 readback; no archive bytes."""
+    import secrets
+    raw=canonical(record);req(0<len(raw)<=8192,"R68_RECORD_LIMIT")
+    st=backup.cap.private_dir(directory,os.geteuid())
+    fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    partial=".r68-"+secrets.token_hex(16)+".partial"
+    name="F3B4_r68_recovery_"+secrets.token_hex(16)+".json"
+    owned=False
+    try:
+        d=os.fstat(fd);req((d.st_dev,d.st_ino)==(st.st_dev,st.st_ino),"R68_RECORD_DIR")
+        out=os.open(partial,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+        owned=True
+        with os.fdopen(out,"wb") as f:
+            f.write(raw);f.flush();os.fsync(f.fileno());original=os.fstat(f.fileno())
+        with os.fdopen(os.open(partial,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd),"rb") as f:
+            check=os.fstat(f.fileno())
+            req(stat.S_ISREG(check.st_mode) and check.st_uid==os.geteuid()
+                and stat.S_IMODE(check.st_mode)==0o600 and check.st_nlink==1
+                and (check.st_dev,check.st_ino)==(original.st_dev,original.st_ino)
+                and f.read(8193)==raw,"R68_RECORD_READBACK")
+        backup.publish_noreplace(fd,partial,name);owned=False
+        os.fsync(fd)
+        with os.fdopen(os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd),"rb") as f:
+            final=os.fstat(f.fileno())
+            req((final.st_dev,final.st_ino)==(original.st_dev,original.st_ino)
+                and stat.S_IMODE(final.st_mode)==0o600 and final.st_uid==os.geteuid()
+                and final.st_nlink==1 and f.read(8193)==raw,"R68_RECORD_FINAL")
+        current=directory.lstat()
+        req((current.st_dev,current.st_ino)==(st.st_dev,st.st_ino),"R68_RECORD_DIR")
+        return name,sha(raw)
+    finally:
+        try:
+            if owned:os.unlink(partial,dir_fd=fd)
+        finally:os.close(fd)
+
+
+def check_fresh(backup,psql,env,expected):
+    for _ in range(2):
+        req(not any(backup.compare(expected,backup.report(psql,"termux",env)).values()),"R68_FRESH_DRIFT")
+
+
+def native(head,fresh_head,ref_name,ref_hash,protected_name,protected_hash,fresh_name,fresh_hash):
+    """Explicit operator-selected existing captures, never create another backup."""
+    import getpass,warnings
+    captures=dict(zip(ROLES,(REF,PROTECTED,fresh_head)))
+    cipher_hashes=dict(zip(ROLES,(ref_hash,protected_hash,fresh_hash)))
+    spec(head,captures,cipher_hashes)
+    files=collect_native(head,captures)
+    sys.path.insert(0,str(ROOT/"backend/scripts"))
+    import frfinance_m18_15_f3b4_backup as backup
+    import frfinance_m18_15_f3b4_r1 as transfer
+    import frfinance_m18_15_f3b4_r63_fresh_compose as compose
+    import frfinance_m18_15_f3b4_r65_transport_contract as contract
+    import frfinance_m18_15_f3b4_r66_encrypted_session as session
+    import frfinance_m18_15_f3b3c_delivery as delivery
+    backup.cap.preflight(head)
+    directory=backup.cap.HOME/".local/share/fr-finance/dev-backups"
+    names=dict(zip(ROLES,(ref_name,protected_name,fresh_name)))
+    req(len(set(names.values()))==3,"R68_BACKUP_NAMES")
+    def read(role):
+        raw=transfer.private_cipher(directory,names[role],protected=role=="protected")
+        req(sha(raw)==cipher_hashes[role],"R68_BACKUP_HASH")
+        return raw
+    ciphertexts={role:read(role) for role in ROLES}
+    _,audit=delivery.downloaded("FR_Finance_Auditoria_OCI_Readonly",delivery.AUDIT_SHA)
+    req(input("Confirme a autorizacao: "+APPROVAL+"\n").strip()==APPROVAL,"R68_APPROVAL")
+    env={"HOME":str(backup.cap.HOME),"PATH":str(PREFIX/"bin"),"LC_ALL":"C",
+         "PGPASSFILE":"/dev/null","PGCONNECT_TIMEOUT":"5",
+         "PGOPTIONS":"-c default_transaction_read_only=on -c lock_timeout=5000 -c statement_timeout=120000"}
+    age=str(PREFIX/"bin/age");psql=str(PREFIX/"bin/psql")
+    version=backup.checked([psql,"--version"],env=env,limit=256,reason="R68_PG_VERSION").decode("ascii").strip()
+    req(re.fullmatch(r"psql \(PostgreSQL\) 18(?:\.[0-9]+)?(?: .*)?",version),"R68_PG18")
+    frames={};reports={}
+    for role in ROLES:
+        print("R68_"+role.upper()+"_PASSPHRASE=ENTER_LOCALLY",flush=True)
+        frames[role]=backup.decrypt(age,ciphertexts[role],[],env,local_tty=True)
+        _,reports[role]=backup.unframe(frames[role],captures[role])
+    changed=compose.plan(reports["reference"],reports["protected"],reports["fresh"])
+    req(bool(changed),"R68_COMPOSE_SCOPE")
+    frame_hashes={role:sha(frames[role]) for role in ROLES}
+    raw=bundle(head,{n:files[n] for n in PINS},captures,frame_hashes);digest=sha(raw)
+    _,p=decode(raw,head,digest)
+    # Existing transport limits, checked before any SSH.
+    synthetic=contract.manifest(head,"1"*64,captures,frame_hashes)
+    from frfinance_m18_15_f3b4_r67_supervisor import pack
+    pack(frames,synthetic)
+    for role in ROLES:
+        req(len(session.MAGIC)+104+len(contract.encode(role,frames[role],synthetic))<=backup.MAX_FRAME,
+            "R68_FRAME_LIMIT")
+    w,_=wire({n:files[n] for n in PINS})
+    bootstrap=files[SELF]
+    envelope=canonical({"audit":b64(audit),"bundle":b64(raw),"bootstrap":b64(bootstrap)})
+    initial=w["initial"](envelope)
+    def preserved():
+        backup.cap.preflight(head)
+        req(collect_native(head,captures)==files and all(read(k)==ciphertexts[k] for k in ROLES),"R68_LOCAL_DRIFT")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error",getpass.GetPassWarning)
+        pw=getpass.getpass("Senha PostgreSQL local (oculta): ")
+    req(bool(pw),"R68_PASSWORD")
+    env["PGPASSWORD"]=pw;del pw
+    cmd=[psql,"-X","-w","-qAt","-v","ON_ERROR_STOP=1","-h","127.0.0.1",
+         "-p","5433","-U","frc_ai_owner","-d",backup.SOURCE]
+    try:
+        check_fresh(backup,cmd,env,reports["fresh"])
+        preserved()
+        argv=["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",
+            bootstrap.decode("utf-8"),"--debian",head,digest,sha(bootstrap)]
+        print("R68_DISPATCH=EXISTING_SSH_NO_NETWORK_MUTATION_NO_RETRY",flush=True)
+        try:
+            with w["process"](argv) as child:
+                w["write_all"](child.stdin.fileno(),initial,time.monotonic()+60)
+                offered,nonce,recipient=w["read_offer"](child.stdout.fileno(),REF,head)
+                from frfinance_m18_15_f3b4_r5 import parse_offer
+                req(parse_offer(offered,REF,head)==(nonce,recipient),"R68_OFFER")
+                expected=contract.manifest(head,nonce,captures,frame_hashes)
+                deadline=time.monotonic()+300
+                # Never send the database password to an encryption child.
+                age_env={k:v for k,v in env.items() if k!="PGPASSWORD"}
+                for role in ROLES:
+                    packet=session.seal(age,role,frames[role],expected,recipient,age_env)
+                    w["write_all"](child.stdin.fileno(),packet,deadline)
+                child.stdin.close()
+                received=result(w,child,p,digest,nonce)
+            preserved()
+            check_fresh(backup,cmd,env,reports["fresh"])
+            record=local_record(received,cipher_hashes)
+            name,pin=persist_record(directory,record,backup)
+        except BaseException:
+            print("R68_REMOTE_STATE=UNCONFIRMED_NO_RETRY",flush=True);raise
+    finally:env.pop("PGPASSWORD",None)
+    print("R68_RESTORE=VERIFIED_ISOLATED_NOT_PROMOTED")
+    print("R68_RECOVERY_RECEIPT="+name)
+    print("R68_RECOVERY_RECEIPT_SHA256="+pin)
+    print("R68_FRESHNESS=PRE_POST_MATCH_NOT_WRITE_FREEZE")
+    print("R68_DATABASE_AUTHORITY=TERMUX_UNCHANGED")
+    print("R68_ORIGINAL_DB_WRITES=NONE")
+    print("R68_PRODUCTION=BLOCKED")
+
+
 def main(args):
     resource.setrlimit(resource.RLIMIT_CORE,(0,0));os.umask(0o077)
     if len(args)==3 and args[0]=="--remote":remote(*args[1:])
     elif len(args)==4 and args[0]=="--debian":debian(*args[1:])
-    else:raise Blocked("R68_NO_NATIVE_CLI")
+    elif len(args)==9 and args[0]=="--native-existing":native(*args[1:])
+    else:raise Blocked("R68_MODE")
 
 if __name__=="__main__":
     try:main(sys.argv[1:])
-    except BaseException:
-        # No data, credentials, raw stdout or exception details cross the wire.
+    except BaseException as exc:
+        # Only fixed sanitized guard codes on the native terminal, not raw diagnostics.
+        value=str(exc) if isinstance(exc,RuntimeError) else ""
+        if len(sys.argv)>1 and sys.argv[1]=="--native-existing" and re.fullmatch(r"(?:R[0-9]+_[A-Z0-9_]{1,80}|[A-Z][A-Z0-9_]{1,80})",value):
+            print("R68_REASON="+value,file=sys.stderr)
         print("R68_DELIVERY_FAILED_NO_RETRY",file=sys.stderr)
         sys.exit(1)
