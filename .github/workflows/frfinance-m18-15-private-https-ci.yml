@@ -444,3 +444,10 @@ jobs:
         run: |
           set -euo pipefail
           python -B -m unittest discover -s backend/tests -p test_m18_15_r28_ssh_origin.py -v
+
+      - name: R30 Run Command capability, exact receipt and single-dispatch guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_r30_agent_probe.py -v
+          python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3d_r27_supervisor as s;import frfinance_m18_15_r30_agent_probe as r;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=s.source(pathlib.Path.cwd(),h,"/usr/bin/git");b=s.pack(h,f);print(r.transport_budget(b));assert r.transport_budget(b)["inline_review"]=="NOT_SUPPORTED";print("R30_CI_R27_INLINE_BLOCKED=PASS")'
