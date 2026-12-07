@@ -471,6 +471,9 @@ jobs:
       - name: R65 three-frame challenge-bound transport contract (offline only)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r65_transport_contract.py -v
 
+      - name: R66 real age encrypted three-frame session and isolated adapter tests
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r66_encrypted_session.py -v
+
       - name: R63 protected archive composition and real PG18 transactional restore (CI only)
         shell: bash
         run: |
