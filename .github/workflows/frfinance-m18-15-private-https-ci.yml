@@ -374,6 +374,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - name: Exact SHA and disposable WAL replay
         shell: bash
         env:
@@ -460,3 +461,9 @@ jobs:
 
       - name: R54 authenticated recovery-bound review transport (no apply)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r54_bound_review.py -v
+
+      - name: R58 exact retained recovery receipt and historical transport pins
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r58_bound_restore.py -v
+
+      - name: R59 authorized source installation and separate rollback (disposable fixture)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r59_source_executor.py -v
