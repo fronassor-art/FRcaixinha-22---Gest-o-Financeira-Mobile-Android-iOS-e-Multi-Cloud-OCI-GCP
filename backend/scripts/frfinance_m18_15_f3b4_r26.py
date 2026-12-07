@@ -80,9 +80,25 @@ def verify_files(root,x):
     for name,meta in expected.items():
         req(digest_file(vault/name,prior.LIMIT)==meta,"R26_WAL_DIGEST")
 
+def openssl_context(prefix,home):
+    """Only the known native Termux toolchain or the Linux system binary.
+
+    Do not trust caller PATH or OpenSSL/loader environment overrides.
+    A partial native identity is a configuration error, never a fallback.
+    """
+    native=b.cap.PREFIX
+    native_home=b.cap.HOME
+    if prefix==str(native) or home==native_home:
+        req(prefix==str(native) and home==native_home,"R26_NATIVE_SCOPE")
+        return native/"bin/openssl",{"PATH":str(native/"bin"),"HOME":str(native_home),"LC_ALL":"C"}
+    return Path("/usr/bin/openssl"),{"PATH":"/usr/bin:/bin","LC_ALL":"C"}
+
 def checked(cmd):
-    subprocess.run(cmd,check=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                   timeout=30,env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
+    req(type(cmd) is list and bool(cmd) and cmd[0]=="openssl","R26_OPENSSL_SCOPE")
+    exe,env=openssl_context(os.environ.get("PREFIX"),Path.home())
+    req(exe.is_file() and os.access(exe,os.X_OK),"R26_OPENSSL_REQUIRED")
+    subprocess.run([str(exe),*cmd[1:]],check=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL,timeout=30,env=env)
 
 def verify_signature(raw,sig,pub,pin):
     req(type(raw) is bytes and 0<len(raw)<=MAX_INDEX and type(sig) is bytes and len(sig)==64

@@ -1,12 +1,9 @@
 import json
 import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
-from copy import deepcopy
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 import frfinance_m18_15_f3b4_r26 as r
 
@@ -61,11 +58,25 @@ class Inventory(unittest.TestCase):
             with self.assertRaises(OSError):r.digest_file(link,100)
             p.chmod(0o644)
             with self.assertRaises(r.b.Blocked):r.digest_file(p,100)
-    @unittest.skipUnless(shutil.which("openssl"),"openssl required")
+    def test_openssl_context_native_and_linux(self):
+        native=r.b.cap.PREFIX
+        home=r.b.cap.HOME
+        exe,env=r.openssl_context(str(native),home)
+        self.assertEqual(exe,native/"bin/openssl")
+        self.assertEqual(env,{"PATH":str(native/"bin"),"HOME":str(home),"LC_ALL":"C"})
+        exe,env=r.openssl_context(None,Path("/home/ci"))
+        self.assertEqual(exe,Path("/usr/bin/openssl"))
+        self.assertEqual(env,{"PATH":"/usr/bin:/bin","LC_ALL":"C"})
+    def test_openssl_partial_native_context_rejected(self):
+        native=r.b.cap.PREFIX
+        home=r.b.cap.HOME
+        for prefix,user_home in ((None,home),(str(native),Path("/root"))):
+            with self.assertRaises(r.b.Blocked):r.openssl_context(prefix,user_home)
+        with self.assertRaises(r.b.Blocked):r.checked(["/tmp/openssl","version"])
     def test_real_ed25519(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);key=root/"key";pub=root/"pub";msg=root/"msg";sig=root/"sig"
-            def run(*args):subprocess.run(["openssl",*map(str,args)],check=True,capture_output=True)
+            def run(*args):r.checked(["openssl",*map(str,args)])
             run("genpkey","-algorithm","ED25519","-out",key)
             run("pkey","-in",key,"-pubout","-out",pub)
             raw=r.canonical(fixture());msg.write_bytes(raw)
