@@ -119,4 +119,58 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual((directory/name).stat().st_mode & 0o777,0o600)
             self.assertEqual(len(list(directory.iterdir())),1)
 
+    def test_failure_frame_strict_and_no_secret(self):
+        for reason in ("R67_WORKER_EXIT","R68_SSH_OFFER_EOF","R5_WIRE_EOF"):
+            raw=r.failure_frame(r.Blocked(reason))
+            with self.assertRaisesRegex(r.Blocked,reason):r.check_failure(raw)
+        self.assertEqual(r.failure_frame(ValueError("SECRET")),r.FAILURE+b"R68_INTERNAL_ERROR\n")
+        self.assertEqual(r.failure_frame(r.Blocked("SECRET=do-not-log")),r.FAILURE+b"R68_INTERNAL_ERROR\n")
+        with self.assertRaisesRegex(r.Blocked,"R68_FAILURE_FRAME"):r.check_failure(r.FAILURE+b"bad secret\n")
+
+    def test_offer_eof_and_remote_failure_distinguished(self):
+        for raw,reason in ((b"","R68_SSH_OFFER_EOF"),
+            (r.failure_frame(r.Blocked("R67_STAGE_CUSTODY")),"R67_STAGE_CUSTODY")):
+            with tempfile.TemporaryFile() as f:
+                f.write(raw);f.seek(0)
+                with self.assertRaisesRegex(r.Blocked,reason):
+                    r.read_offer(self.w,f.fileno(),r.REF,self.head,"SSH")
+
+    def test_bidirectional_subprocess_offer_packets_receipt_and_failure(self):
+        # Actual pipe lifecycle and exact framing, no database or SSH credentials.
+        import hashlib,struct,time
+        scripts=str(Path(__file__).resolve().parents[1]/"scripts")
+        recipient="age1"+"q"*58
+        # The pinned R6 recipient regex is the authority for this synthetic fixture.
+        self.assertTrue(self.w["RECIPIENT"].fullmatch(recipient))
+        nonce="e"*64
+        packets=b""
+        for role in r.ROLES:
+            cipher=b"age-encryption.org/v1\n"+role.encode()
+            packets+=self.w["REQUEST"]+struct.pack(">I",len(cipher))+hashlib.sha256(cipher).digest()+cipher
+        offer=self.w["OFFER"]+(r.REF+" "+self.head+" "+nonce+" "+recipient+"\n").encode()
+        digest=r.sha(self.raw)
+        fixture="""import os,sys
+sys.path.insert(0,sys.argv[1])
+import frfinance_m18_15_f3b4_r68_delivery as r
+raw=r.read_initial(0)
+assert r.sha(raw)==sys.argv[2]
+os.write(1,bytes.fromhex(sys.argv[3]))
+got=sys.stdin.buffer.read()
+assert got==bytes.fromhex(sys.argv[4])
+os.write(1,bytes.fromhex(sys.argv[5]))
+sys.exit(int(sys.argv[6]))
+"""
+        for fail in (False,True):
+            response=r.failure_frame(r.Blocked("R67_WORKER_EXIT")) if fail else r.receipt(self.p,digest,nonce)
+            argv=[sys.executable,"-B","-c",fixture,scripts,digest,offer.hex(),packets.hex(),response.hex(),"1" if fail else "0"]
+            with tempfile.TemporaryFile() as source,tempfile.TemporaryFile() as target:
+                source.write(packets);source.seek(0)
+                if fail:
+                    with self.assertRaisesRegex(r.Blocked,"R67_WORKER_EXIT"):
+                        r.relay(self.w,argv,self.raw,self.p,digest,source.fileno(),target.fileno())
+                else:
+                    self.assertEqual(r.relay(self.w,argv,self.raw,self.p,digest,source.fileno(),target.fileno()),response)
+                target.seek(0);self.assertEqual(target.read(),offer)
+
+
 if __name__=="__main__":unittest.main()

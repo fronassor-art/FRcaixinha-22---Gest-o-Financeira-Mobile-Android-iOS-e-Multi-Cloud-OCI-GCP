@@ -29,3 +29,11 @@ reabre as três capturas cifradas existentes e confere cada frame, sem PG.
 Reusa review/apply R41, digest de revisão, manutenção e rollback R59.
 O recibo é prova local de ensaio isolado, não restauração persistente nem cutover.
 Sem autorização de operação, sem novas funções de produto, sem mudança SQL.
+
+## Correção operacional após R68 EOF repetido
+R27 e ensaio inicial R68 confirmaram SSH, oferta e limpeza; duas tentativas reais
+terminaram R6_EOF sem recibo. Não atribuir causa definitiva sem evidência.
+O R68 agora preserva códigos restritos de falha remota e Debian, distingue EOF
+antes da oferta e antes do recibo e imprime fases locais sem dados sensíveis.
+Testes adicionados de framing negativo e subprocesso bidirecional real sintético.
+Nenhum retry automático, nenhuma redução de segurança, nenhum novo SQL.

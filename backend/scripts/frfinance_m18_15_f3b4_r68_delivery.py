@@ -151,9 +151,53 @@ def receipt(p,digest,nonce):
     return canonical({"version":2,"result":RESULT,"spec":p,"bundle_sha256":digest,
         "nonce":nonce,"authority":"TERMUX_UNCHANGED","production":"BLOCKED"})+b"\n"
 
-def result(w,child,p,digest,nonce):
+FAILURE=b"F3B4_R68_FAILURE="
+SAFE_CODE=re.compile(r"(?:R(?:1|2|3|4|5|6|8|15|19|20|21|63|65|66|67|68)_[A-Z0-9_]{1,80}|PRIOR_WORKSPACE|PG_ALREADY_RUNNING|VM_IDENTITY|HOST_BASELINE|PROCESS_TIMEOUT|PROCESS_INPUT_CLOSED|OUTPUT_LIMIT|PG_STOP_FAILED|PG_STOP_TIMEOUT|OPERATION_MARKER|OPERATION_SCOPE|TTY_MODE|AGE_DECRYPT|AGE_HEADER|NAMESPACE_INIT|CANDIDATE_LOWER_DRIFT|PG_STARTUP|TCP_LISTENER|SOCKET_REMAINS|LISTENER_REMAINS|PG_CATALOG_QUERY)")
+def safe_reason(exc):
+    value=str(exc) if isinstance(exc,RuntimeError) else ""
+    if SAFE_CODE.fullmatch(value):return value
+    if isinstance(exc,BrokenPipeError):return "R68_BROKEN_PIPE"
+    if isinstance(exc,FileExistsError):return "R68_EXISTING_WORKSPACE"
+    if isinstance(exc,PermissionError):return "R68_PERMISSION"
+    if isinstance(exc,ImportError):return "R68_IMPORT"
+    if isinstance(exc,OSError):return "R68_OS_ERROR"
+    return "R68_INTERNAL_ERROR"
+
+def failure_frame(exc):
+    return FAILURE+safe_reason(exc).encode("ascii")+b"\n"
+
+def check_failure(raw):
+    if not raw.startswith(FAILURE):return
+    req(raw.endswith(b"\n") and len(raw)<=128,"R68_FAILURE_FRAME")
+    try:code=raw[len(FAILURE):-1].decode("ascii")
+    except UnicodeError:raise Blocked("R68_FAILURE_FRAME") from None
+    req(bool(SAFE_CODE.fullmatch(code)),"R68_FAILURE_FRAME")
+    raise Blocked(code)
+
+def read_offer(w,fd,capture,head,phase):
+    end=time.monotonic()+180
+    try:
+        first=w["line"](fd,end)
+        check_failure(first)
+        req(first==w["OFFER"],"R68_OFFER_HEADER")
+        second=w["line"](fd,end)
+        check_failure(second)
+    except w["Blocked"] as exc:
+        if str(exc)=="R6_EOF":raise Blocked("R68_"+phase+"_OFFER_EOF") from None
+        raise
+    raw=first+second
+    parts=second[:-1].decode("ascii").split(" ")
+    req(len(parts)==4 and parts[:2]==[capture,head] and w["HEX64"].fullmatch(parts[2])
+        and parts[2]!="0"*64 and w["RECIPIENT"].fullmatch(parts[3]),"R68_OFFER_BINDING")
+    return raw,parts[2],parts[3]
+
+def result(w,child,p,digest,nonce,phase="REMOTE"):
     end=time.monotonic()+1200;fd=child.stdout.fileno()
-    got=w["line"](fd,end,limit=4096)
+    try:got=w["line"](fd,end,limit=4096)
+    except w["Blocked"] as exc:
+        if str(exc)=="R6_EOF":raise Blocked("R68_"+phase+"_RESULT_EOF") from None
+        raise
+    check_failure(got)
     w["eof"](fd,end)
     rc=child.wait(timeout=max(.01,end-time.monotonic()))
     req(rc==0 and got==receipt(p,digest,nonce),"R68_REMOTE_RESULT")
@@ -177,7 +221,7 @@ def relay_packets(w,in_fd,out_fd):
 def relay(w,argv,raw,p,digest,in_fd,out_fd):
     with w["process"](argv) as child:
         w["write_all"](child.stdin.fileno(),w["initial"](raw),time.monotonic()+60)
-        offered,nonce,_=w["read_offer"](child.stdout.fileno(),p["captures"]["reference"],p["source_head"])
+        offered,nonce,_=read_offer(w,child.stdout.fileno(),p["captures"]["reference"],p["source_head"],"SSH")
         w["write_all"](out_fd,offered,time.monotonic()+30)
         relay_packets(w,in_fd,child.stdin.fileno())
         child.stdin.close()
@@ -265,14 +309,18 @@ def debian(head,digest,bootstrap_digest):
         try:
             completed.append(relay(w,ssh_argv(w,old,dest,files,bootstrap,head,digest),
                 raw,p,digest,sys.stdin.fileno(),out))
-        except BaseException:
-            failed.append(True);raise
+        except Exception as exc:
+            failed.append(safe_reason(exc));raise
         return 0
     audit["ssh_audit"]=once
     audit["https_status"]=lambda *a,**kw:None
     with open(os.devnull,"w") as sink,contextlib.redirect_stdout(sink):
         try:rc=audit["debian"]()
         except SystemExit as exc:rc=exc.code
+        except Exception:
+            if failed:raise Blocked(failed[0]) from None
+            raise
+    if failed:raise Blocked(failed[0])
     req(not failed and rc in (None,0) and attempted==[True] and len(completed)==1,"R68_DEBIAN_RESULT")
     w["write_all"](out,completed[0],time.monotonic()+30)
 
@@ -443,7 +491,8 @@ def native(head,fresh_head,ref_name,ref_hash,protected_name,protected_hash,fresh
         try:
             with w["process"](argv) as child:
                 w["write_all"](child.stdin.fileno(),initial,time.monotonic()+60)
-                offered,nonce,recipient=w["read_offer"](child.stdout.fileno(),REF,head)
+                offered,nonce,recipient=read_offer(w,child.stdout.fileno(),REF,head,"DEBIAN")
+                print("R68_PHASE=OFFER_VERIFIED",flush=True)
                 from frfinance_m18_15_f3b4_r5 import parse_offer
                 req(parse_offer(offered,REF,head)==(nonce,recipient),"R68_OFFER")
                 expected=contract.manifest(head,nonce,captures,frame_hashes)
@@ -454,7 +503,9 @@ def native(head,fresh_head,ref_name,ref_hash,protected_name,protected_hash,fresh
                     packet=session.seal(age,role,frames[role],expected,recipient,age_env)
                     w["write_all"](child.stdin.fileno(),packet,deadline)
                 child.stdin.close()
-                received=result(w,child,p,digest,nonce)
+                print("R68_PHASE=THREE_CIPHERTEXTS_SENT",flush=True)
+                received=result(w,child,p,digest,nonce,"DEBIAN")
+                print("R68_PHASE=REMOTE_RECEIPT_VERIFIED",flush=True)
             preserved()
             check_fresh(backup,cmd,env,reports["fresh"])
             record=local_record(received,cipher_hashes)
@@ -481,9 +532,13 @@ def main(args):
 if __name__=="__main__":
     try:main(sys.argv[1:])
     except BaseException as exc:
-        # Only fixed sanitized guard codes on the native terminal, not raw diagnostics.
-        value=str(exc) if isinstance(exc,RuntimeError) else ""
-        if len(sys.argv)>1 and sys.argv[1]=="--native-existing" and re.fullmatch(r"(?:R[0-9]+_[A-Z0-9_]{1,80}|[A-Z][A-Z0-9_]{1,80})",value):
-            print("R68_REASON="+value,file=sys.stderr)
-        print("R68_DELIVERY_FAILED_NO_RETRY",file=sys.stderr)
+        # Only bounded protocol codes, no remote traceback, secrets or raw stderr.
+        mode=sys.argv[1] if len(sys.argv)>1 else ""
+        if mode in ("--remote","--debian"):
+            try:
+                sys.__stdout__.buffer.write(failure_frame(exc));sys.__stdout__.buffer.flush()
+            except (OSError,ValueError):pass
+        else:
+            print("R68_REASON="+safe_reason(exc),file=sys.stderr)
+            print("R68_DELIVERY_FAILED_NO_RETRY",file=sys.stderr)
         sys.exit(1)
