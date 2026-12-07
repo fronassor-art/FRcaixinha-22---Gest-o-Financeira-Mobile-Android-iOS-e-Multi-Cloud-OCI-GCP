@@ -40,6 +40,37 @@ class SupervisorTests(unittest.TestCase):
             with self.assertRaises(r.b.Blocked):r.worker_result(0,bad)
         with self.assertRaises(r.b.Blocked):r.worker_result(1,good)
 
+    def test_worker_failure_phase_and_guard_propagate(self):
+        for phase, reason in (("NAMESPACE_INIT","PG_STARTUP"),
+                              ("COMPOSE","R66_RESTORE"),
+                              ("COMPOSE","R63_PRE_RESTORE_DRIFT"),
+                              ("NAMESPACE_FINALIZE","PG_STOP_FAILED")):
+            raw=r.worker_failure(r.b.Blocked(reason),phase)
+            with self.assertRaisesRegex(r.b.Blocked,"^R67_WORKER_"+phase+"_"+reason+"$"):
+                r.worker_result(1,raw)
+            with self.assertRaisesRegex(r.b.Blocked,"R67_WORKER_MARKERS"):
+                r.worker_result(0,raw)
+
+    def test_worker_failure_never_releases_raw_exception(self):
+        raw=r.worker_failure(ValueError("private SQL and credential"),"COMPOSE")
+        self.assertNotIn(b"private",raw)
+        with self.assertRaisesRegex(r.b.Blocked,"R67_WORKER_COMPOSE_WORKER_VALUE"):
+            r.worker_result(1,raw)
+        for value in (r.FAILURE+b"COMPOSE:SECRET=private\n",
+                      r.FAILURE+b"WRONG:R66_RESTORE\n",
+                      raw+raw,b"raw stderr"):
+            with self.assertRaisesRegex(r.b.Blocked,"R67_WORKER_BAD_FAILURE"):
+                r.worker_result(1,value)
+        with self.assertRaisesRegex(r.b.Blocked,"R67_WORKER_NO_FRAME"):
+            r.worker_result(1,b"")
+
+    def test_actual_worker_rejection_without_namespace(self):
+        import subprocess
+        rc,out=r.b.run([sys.executable,"-I","-B","-S",str(Path(r.__file__)),
+                       "--invalid"],limit=65536,timeout=30)
+        with self.assertRaisesRegex(r.b.Blocked,"R67_WORKER_SCOPE_R67_INTERNAL_MODE"):
+            r.worker_result(rc,out)
+
     def parent(self,worker_error=False,leak=False,drift=False):
         r8=SimpleNamespace(ENV={})
         good=("\n".join([*r.old.MARKERS,r.MARKER])+"\n").encode()
@@ -52,7 +83,7 @@ class SupervisorTests(unittest.TestCase):
              patch.object(r.old,"preservation",side_effect=r.b.Blocked("DRIFT") if drift else None) as preserve, \
              patch.object(r.tempfile,"mkdtemp",return_value=str(work)), \
              patch.object(r,"Path",wraps=Path) as path, \
-             patch.object(r.b,"run",return_value=(1 if worker_error else 0,good)) as run, \
+             patch.object(r.b,"run",return_value=(1,r.worker_failure(r.b.Blocked("R66_RESTORE"),"COMPOSE")) if worker_error else (0,good)) as run, \
              patch.object(r,"no_mounts",side_effect=r.b.Blocked("LEAK") if leak else None) as mounts, \
              patch.object(r.shutil,"rmtree") as remove:
             path.side_effect=lambda value:work if value==str(work) else Path(value)

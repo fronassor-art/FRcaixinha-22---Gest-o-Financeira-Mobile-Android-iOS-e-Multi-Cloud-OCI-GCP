@@ -16,3 +16,12 @@ Pendentes: outer delivery com hashes de todos os blobs e SSH autenticado,
 preflight de frescor e custódia nativa, recibo distinto e integração R59,
 aprovação específica e evidência do operador. Nenhuma operação OCI/PG aqui.
 PRODUCTION=BLOCKED; PIX_REAL=OFF; PAGAMENTOS_REAIS=OFF; ATIVACAO_REAL=OFF.
+
+## Correção após prova operacional R68
+Oferta verificada e três cifrados enviados; R67_WORKER_EXIT impede recibo.
+O pai R67 descartava o motivo do worker em qualquer saída não zero.
+Preservar apenas frame estrito de fase e código sanitizado, sem stderr/SQL.
+Ausência de frame, frame inválido e saída zero com marcadores incorretos continuam
+falhas. Sucesso exige exatamente os três marcadores originais e preservação.
+Testes incluem subprocesso real -I -B -S, códigos de fase e falhas de framing.
+Causa interna específica na VM ainda não atestada; nenhuma promoção ou retry.

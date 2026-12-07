@@ -65,7 +65,7 @@ PINS={
     "frfinance_m18_15_f3b4_r63_fresh_compose.py":"7af2c05110cdb597d03eb9546e0ba39f324e8103",
     "frfinance_m18_15_f3b4_r65_transport_contract.py":"5bbe9a74ca708e550c44dc8411597eb4ebc5c38b",
     "frfinance_m18_15_f3b4_r66_encrypted_session.py":"df0ee0f5599c1cc73d1183788c91f7ff179bfa10",
-    "frfinance_m18_15_f3b4_r67_supervisor.py":"ba36a24315c9b0cb6ba7520446fd002601800e9c",
+    "frfinance_m18_15_f3b4_r67_supervisor.py":"1c07062246373acc6b8a0ad4250cd6be4197c5fd",
     "frfinance_m18_15_f3b4_r9.py":"5d56c39249a1852e13f36761b816a27539c409cb",
     "frfinance_m18_15_private_https_ci.py":"97a40e5b3bb765e32fe0b03a78d619b1ad67ff25",
 }

@@ -79,8 +79,51 @@ def unpack(raw, expected_digest):
     return frames, expected
 
 
+FAILURE = b"F3B4_R67_WORKER_FAILURE="
+PHASES = ("SCOPE", "UNPACK", "PREPARE", "NAMESPACE_INIT", "COMPOSE", "NAMESPACE_FINALIZE", "COMPLETE")
+# Only fixed guard identifiers or classified exception types, never stderr,
+# SQL, archive contents, paths or exception messages from external tools.
+WORKER_CODE = re.compile(
+    r"(?:R(?:1|2|3|4|5|8|9|10|12|13|14|15|16|19|20|21|63|65|66|67)_[A-Z0-9_]{1,44}"
+    r"|PG_CONFIG_[A-Z0-9_]{1,30}|PG_STARTUP|PG_STOP_FAILED|PG_STOP_TIMEOUT"
+    r"|PROCESS_TIMEOUT|PROCESS_INPUT_CLOSED|PROCESS_LIMIT|INPUT_LIMIT|OUTPUT_LIMIT"
+    r"|NAMESPACE_INIT|RESTORE_MODE|OPERATION_MARKER|OPERATION_SCOPE|TCP_LISTENER"
+    r"|CANDIDATE_LOWER_DRIFT|LISTENER_REMAINS|SOCKET_REMAINS|PG_CATALOG_QUERY"
+    r"|WORKER_INTERRUPTED|WORKER_IMPORT|WORKER_PERMISSION|WORKER_OS_ERROR"
+    r"|WORKER_TYPE|WORKER_ATTRIBUTE|WORKER_NAME|WORKER_KEY|WORKER_VALUE|WORKER_INTERNAL)"
+)
+
+
+def worker_failure(exc, phase):
+    req(phase in PHASES, "R67_FAILURE_PHASE")
+    value = str(exc) if isinstance(exc, RuntimeError) else ""
+    if not WORKER_CODE.fullmatch(value):
+        value = next((code for cls, code in (
+            (KeyboardInterrupt, "WORKER_INTERRUPTED"), (ImportError, "WORKER_IMPORT"),
+            (PermissionError, "WORKER_PERMISSION"), (OSError, "WORKER_OS_ERROR"),
+            (TypeError, "WORKER_TYPE"), (AttributeError, "WORKER_ATTRIBUTE"),
+            (NameError, "WORKER_NAME"), (KeyError, "WORKER_KEY"),
+            (ValueError, "WORKER_VALUE")) if isinstance(exc, cls)), "WORKER_INTERNAL")
+    return FAILURE + (phase + ":" + value).encode("ascii") + b"\n"
+
+
 def worker_result(rc, out):
-    req(rc == 0 and type(out) is bytes and len(out) <= 65536, "R67_WORKER_EXIT")
+    req(type(rc) is int and type(out) is bytes and len(out) <= 65536, "R67_WORKER_OUTPUT")
+    if rc != 0:
+        # Never accept success markers on a nonzero exit. A missing frame is
+        # distinct from a worker guard failure (unshare/import/signal possible).
+        if not out:
+            raise b.Blocked("R67_WORKER_NO_FRAME")
+        if out.startswith(FAILURE) and out.endswith(b"\n") and out.count(b"\n") == 1:
+            try:
+                phase, sep, value = out[len(FAILURE):-1].decode("ascii").partition(":")
+            except UnicodeError:
+                raise b.Blocked("R67_WORKER_BAD_FAILURE") from None
+            if sep and phase in PHASES and WORKER_CODE.fullmatch(value):
+                reason = "R67_WORKER_" + phase + "_" + value
+                req(len(reason) <= 84, "R67_WORKER_BAD_FAILURE")
+                raise b.Blocked(reason)
+        raise b.Blocked("R67_WORKER_BAD_FAILURE")
     try:
         lines = out.decode("ascii").splitlines()
     except UnicodeError:
@@ -170,7 +213,8 @@ def serve(head, captures, hashes, lock, fd, write_offer):
     return result
 
 
-def internal_worker(args):
+def internal_worker(args, phase=None):
+    phase = ["SCOPE"] if phase is None else phase
     req(len(args) == 5 and args[0] == "--namespace-worker", "R67_INTERNAL_MODE")
     _, digest, path, net, mount = args
     req(os.geteuid() == 0 and os.getpid() == 1 and not sys.stdin.isatty()
@@ -182,21 +226,28 @@ def internal_worker(args):
         raise KeyboardInterrupt("R67_INTERRUPTED")
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, interrupted)
+    phase[0] = "UNPACK"
     raw = sys.stdin.buffer.read(b.MAX_CIPHER+1)
     frames, expected = unpack(raw, digest)
     work = Path(path)
+    phase[0] = "PREPARE"
     callback = session.operation(frames, expected, work, mount)
-    overlay.namespace(work, net, mount, restore_operation=callback)
+    def tracked(*args):
+        phase[0] = "COMPOSE"
+        callback(*args)
+        phase[0] = "NAMESPACE_FINALIZE"
+    phase[0] = "NAMESPACE_INIT"
+    overlay.namespace(work, net, mount, restore_operation=tracked)
+    phase[0] = "COMPLETE"
     # Only after existing namespace controlled stop and lower-manifest checks.
     print(MARKER, flush=True)
 
 
 if __name__ == "__main__":
+    phase = ["SCOPE"]
     try:
-        internal_worker(sys.argv[1:])
+        internal_worker(sys.argv[1:], phase)
     except BaseException as exc:
-        value = str(exc) if isinstance(exc, RuntimeError) else ""
-        if not re.fullmatch(r"(?:R[0-9]+_[A-Z0-9_]{1,80}|PG_STOP_FAILED|PG_STOP_TIMEOUT|PROCESS_TIMEOUT|OUTPUT_LIMIT)", value):
-            value = "R67_INTERNAL_ERROR"
-        print("F3B4_R67_WORKER_FAILURE=" + value, flush=True)
+        sys.stdout.buffer.write(worker_failure(exc, phase[0]))
+        sys.stdout.buffer.flush()
         sys.exit(1)
