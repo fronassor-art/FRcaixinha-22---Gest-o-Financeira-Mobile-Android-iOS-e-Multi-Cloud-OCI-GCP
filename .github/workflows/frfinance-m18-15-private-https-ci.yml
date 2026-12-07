@@ -474,6 +474,9 @@ jobs:
       - name: R66 real age encrypted three-frame session and isolated adapter tests
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r66_encrypted_session.py -v
 
+      - name: R67 private E6 supervisor worker binding and preservation tests
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r67_supervisor.py -v
+
       - name: R63 protected archive composition and real PG18 transactional restore (CI only)
         shell: bash
         run: |
