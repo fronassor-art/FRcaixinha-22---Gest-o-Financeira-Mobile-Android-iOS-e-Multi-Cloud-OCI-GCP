@@ -432,3 +432,9 @@ jobs:
           for marker in R26_CI_SIGNED_CIPHERTEXT_INVENTORY=PASS R26_CI_SIGNATURE_TAMPER=REJECTED R26_CI_RESTORED_MANIFEST_BINDING=PASS R26_CI_ENCRYPTED_BASE_RESTORED=PASS R26_CI_BASE_AND_WAL_PITR=PASS R22_CI_RECOVERY_WRITE=REJECTED R26_OPERATIONAL_CUSTODY=NOT_ATTESTED R26_PRODUCTION=BLOCKED; do
             grep -Fx "$marker" "$RUNNER_TEMP/r26-pitr.txt"
           done
+
+      - name: R27 exclusive source supervisor, rollback and exact transport bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r27_supervisor.py -v
