@@ -28,6 +28,7 @@ ROOT=Path("/data/data/com.termux/files/home/fr-finance")
 PREFIX=ROOT.parent.parent/"usr"
 DEBIAN="/root/.venvs/oci-cli/bin/python"
 APPROVAL="AUTORIZO_R27_REVISAO_ORACLE_SEM_BANCO_E_RECUPERACAO_SSH_32"
+EXISTING_APPROVAL="AUTORIZO_R27_REVISAO_ORACLE_SSH_EXISTENTE_SEM_ALTERAR_REDE"
 MAX=1024*1024
 PINS={STEM+n:v for n,v in {
  "f1_supervisor.py":"04369742b5c33b0282886d2a314f780ee351e15e",
@@ -217,6 +218,7 @@ def parse_receipt(rc,out):
         match=re.fullmatch(rb"R27_FAILURE=([A-Z0-9_]{1,100})\n",out)
         if match and SAFE_REASON.fullmatch(match[1].decode("ascii")):
             raise Blocked(match[1].decode("ascii"))
+    req(rc!=255,"R27_SSH_TRANSPORT_FAILED")
     req(rc==0 and out==RECEIPT,"R27_REMOTE_RESULT")
     return out
 def debian(head,digest,raw):
@@ -226,8 +228,8 @@ def debian(head,digest,raw):
     req(type(envelope) is dict and set(envelope)=={"audit","bundle"},"R27_ENVELOPE")
     bundle=unb64(envelope["bundle"],MAX);files=unpack(bundle,head,digest);old=old_module(files)
     audit=old["load_verified"](unb64(envelope["audit"],256*1024),old["AUDIT_SHA"],"r27_locator","verified_audit.py")
-    attempts=[];results=[]
-    def once(dest):
+    attempts=[];results=[];failures=[]
+    def dispatch(dest):
         req(not attempts,"R27_NO_RETRY");attempts.append(True)
         dest=str(ipaddress.IPv4Address(dest))
         old["custody"](old["KEY"],{0o400,0o600});old["custody"](old["KNOWN"],{0o400,0o600,0o644})
@@ -242,14 +244,32 @@ def debian(head,digest,raw):
             "-i",str(old["KEY"]),"ubuntu@"+dest,command]
         rc,out=old["bounded"](argv,payload=bundle,limit=4096,timeout=720)
         results.append(parse_receipt(rc,out));return 0
+    def once(dest):
+        try:return dispatch(dest)
+        except Exception as exc:
+            failures.append(safe_reason(exc));raise
     audit["ssh_audit"]=once;audit["https_status"]=lambda *a,**kw:None
     with open(os.devnull,"w") as sink,contextlib.redirect_stdout(sink):
         try:rc=audit["debian"]()
         except SystemExit as e:rc=e.code
+        except Exception:
+            if failures:raise Blocked(failures[0]) from None
+            raise
+    if failures:raise Blocked(failures[0])
     req(rc in (None,0) and attempts==[True] and results==[RECEIPT],"R27_DEBIAN_RESULT")
     sys.stdout.buffer.write(RECEIPT);sys.stdout.buffer.flush()
 
-def native(head):
+def prepare_network(delivery,existing_only,confirm=input):
+    """Existing SSH never changes ingress. Recovery is a distinct approval."""
+    req(type(existing_only) is bool,"R27_NETWORK_MODE")
+    approval=EXISTING_APPROVAL if existing_only else APPROVAL
+    req(confirm("Confirme a autorizacao: "+approval+"\n").strip()==approval,"R27_CONFIRMATION")
+    if existing_only:
+        print("R27_NETWORK_MODE=EXISTING_SSH_NO_MUTATION",flush=True)
+        return
+    delivery.recover(delivery.network_helper())
+
+def native(head,*,existing_only=False):
     req(Path.cwd()==ROOT and os.environ.get("PREFIX")==str(PREFIX) and Path.home()==ROOT.parent
         and os.geteuid()!=0 and sys.stdin.isatty(),"R27_NATIVE_ENV")
     import frfinance_m18_15_f3d_source_install as f
@@ -262,22 +282,26 @@ def native(head):
         return source(ROOT,head,PREFIX/"bin/git")
     files=collect();raw=pack(head,files);digest=sha(raw)
     _,audit=delivery.downloaded("FR_Finance_Auditoria_OCI_Readonly",delivery.AUDIT_SHA)
-    network=delivery.network_helper()
-    req(input("Confirme a autorizacao: "+APPROVAL+"\n").strip()==APPROVAL,"R27_CONFIRMATION")
-    delivery.recover(network)
+    prepare_network(delivery,existing_only)
     req(collect()==files,"R27_LOCAL_DRIFT")
     envelope=canonical({"audit":b64(audit),"bundle":b64(raw)})
     argv=["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",
           files[SELF].decode(),"--debian-review",head,digest]
     print("R27_DISPATCH=START_NO_RETRY",flush=True)
-    rc,out=delivery.bounded(argv,payload=envelope,limit=4096,timeout=850)
-    parse_receipt(rc,out);req(collect()==files,"R27_POST_LOCAL_DRIFT")
+    try:
+        rc,out=delivery.bounded(argv,payload=envelope,limit=4096,timeout=850)
+        parse_receipt(rc,out)
+    except BaseException:
+        print("R27_REMOTE_STATE=UNCONFIRMED_NO_RETRY",flush=True)
+        raise
+    req(collect()==files,"R27_POST_LOCAL_DRIFT")
     print(out.decode(),end="")
     print("R27_DB_CONNECTIONS=NONE\nR27_DB_WRITES=NONE\nR27_SERVICE_RESTARTS=NONE")
 
 def main(args):
     resource.setrlimit(resource.RLIMIT_CORE,(0,0));os.umask(0o077)
     if len(args)==2 and args[0]=="--native-review":native(args[1])
+    elif len(args)==2 and args[0]=="--native-review-existing-ssh":native(args[1],existing_only=True)
     elif len(args)==3 and args[0]=="--remote-review":remote(args[1],args[2],sys.stdin.buffer.read(MAX+1))
     elif len(args)==3 and args[0]=="--debian-review":debian(args[1],args[2],sys.stdin.buffer.read(2*MAX+1))
     else:raise Blocked("R27_REVIEW_ONLY")

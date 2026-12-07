@@ -88,6 +88,24 @@ class Transport(unittest.TestCase):
         with self.assertRaisesRegex(r.Blocked,"R27_REMOTE_RESULT"):
             r.parse_receipt(0,b"R27_FAILURE=R27_HOST_BASELINE\n")
         self.assertEqual(r.safe_reason(ValueError("password=secret")),"R27_REVIEW_FAILED")
+    def test_existing_ssh_does_not_touch_network_helper(self):
+        delivery=Mock()
+        r.prepare_network(delivery,True,lambda _:r.EXISTING_APPROVAL)
+        delivery.network_helper.assert_not_called()
+        delivery.recover.assert_not_called()
+    def test_recovery_requires_distinct_approval(self):
+        delivery=Mock()
+        for mode,approval in ((True,r.APPROVAL),(False,r.EXISTING_APPROVAL)):
+            with self.assertRaisesRegex(r.Blocked,"R27_CONFIRMATION"):
+                r.prepare_network(delivery,mode,lambda _:approval)
+        delivery.network_helper.assert_not_called()
+        delivery.recover.assert_not_called()
+        r.prepare_network(delivery,False,lambda _:r.APPROVAL)
+        delivery.network_helper.assert_called_once_with()
+        delivery.recover.assert_called_once_with(delivery.network_helper.return_value)
+    def test_existing_ssh_failure_no_success(self):
+        with self.assertRaisesRegex(r.Blocked,"R27_SSH_TRANSPORT_FAILED"):
+            r.parse_receipt(255,b"")
     def test_no_apply_or_rollback_cli(self):
         for mode in ("--native-install","--remote-install","--native-rollback"):
             with self.assertRaisesRegex(r.Blocked,"R27_REVIEW_ONLY"):r.main([mode,"a"*40])
