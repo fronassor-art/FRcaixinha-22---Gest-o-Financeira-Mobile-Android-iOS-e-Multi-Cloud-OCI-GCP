@@ -37,3 +37,12 @@ O R68 agora preserva códigos restritos de falha remota e Debian, distingue EOF
 antes da oferta e antes do recibo e imprime fases locais sem dados sensíveis.
 Testes adicionados de framing negativo e subprocesso bidirecional real sintético.
 Nenhum retry automático, nenhuma redução de segurança, nenhum novo SQL.
+
+## EPIPE após transmissão R68 (operador)
+Último retorno R68_BROKEN_PIPE após envio local dos três cifrados, sem recibo.
+Fechamento prematuro agora drena frame terminal estrito e espera EOF/exit;
+nenhum upload incompleto pode produzir sucesso. Distinguir SSH/DEBIAN sem
+frame, falha interna no staging OCI e pós-recibo nativo. Nenhum retry.
+Testes reais de subprocesso com input fechado, erro sanitizado, ausência de
+frame, recibo indevido e status incoerente. Sem operação real ou dados de clientes.
+Causa interna OCI ainda não demonstrada; requer prova operacional separada.

@@ -191,17 +191,47 @@ def read_offer(w,fd,capture,head,phase):
         and parts[2]!="0"*64 and w["RECIPIENT"].fullmatch(parts[3]),"R68_OFFER_BINDING")
     return raw,parts[2],parts[3]
 
-def result(w,child,p,digest,nonce,phase="REMOTE"):
-    end=time.monotonic()+1200;fd=child.stdout.fileno()
+def terminal(w,child,phase,timeout=1200):
+    """Drain exactly one terminal frame and reap its sender before classifying."""
+    end=time.monotonic()+timeout;fd=child.stdout.fileno()
     try:got=w["line"](fd,end,limit=4096)
     except w["Blocked"] as exc:
         if str(exc)=="R6_EOF":raise Blocked("R68_"+phase+"_RESULT_EOF") from None
         raise
-    check_failure(got)
     w["eof"](fd,end)
     rc=child.wait(timeout=max(.01,end-time.monotonic()))
+    if got.startswith(FAILURE):
+        req(rc!=0,"R68_FAILURE_EXIT_STATUS")
+        check_failure(got)
+    return rc,got
+
+
+def result(w,child,p,digest,nonce,phase="REMOTE"):
+    rc,got=terminal(w,child,phase)
     req(rc==0 and got==receipt(p,digest,nonce),"R68_REMOTE_RESULT")
     return got
+
+
+def upload(w,child,send,phase):
+    """On EPIPE preserve a pending peer failure instead of losing it on cleanup.
+
+    A closed upload is never successful, even if the peer returns a receipt.
+    Do not resend, log payloads, or accept a failure without nonzero exit and EOF.
+    """
+    try:
+        send()
+        child.stdin.close()
+    except BrokenPipeError:
+        if not child.stdin.closed:
+            try:child.stdin.close()
+            except BrokenPipeError:pass
+        try:terminal(w,child,phase,timeout=180)
+        except Blocked as exc:
+            if str(exc)=="R68_"+phase+"_RESULT_EOF":
+                raise Blocked("R68_"+phase+"_UPLOAD_PIPE_NO_FRAME") from None
+            raise
+        raise Blocked("R68_"+phase+"_UPLOAD_PIPE_INVALID_RESULT") from None
+
 
 def relay_packets(w,in_fd,out_fd):
     end=time.monotonic()+300
@@ -223,9 +253,8 @@ def relay(w,argv,raw,p,digest,in_fd,out_fd):
         w["write_all"](child.stdin.fileno(),w["initial"](raw),time.monotonic()+60)
         offered,nonce,_=read_offer(w,child.stdout.fileno(),p["captures"]["reference"],p["source_head"],"SSH")
         w["write_all"](out_fd,offered,time.monotonic()+30)
-        relay_packets(w,in_fd,child.stdin.fileno())
-        child.stdin.close()
-        return result(w,child,p,digest,nonce)
+        upload(w,child,lambda:relay_packets(w,in_fd,child.stdin.fileno()),"SSH")
+        return result(w,child,p,digest,nonce,"SSH")
 
 def stage(files,old,run):
     """Own only the existing exclusive staging lock. No cleanup of foreign files."""
@@ -279,9 +308,14 @@ def remote(head,digest):
             value=supervisor.serve(head,p["captures"],p["frame_sha256"],LOCK,fd,offer)
         req(value==RESULT and len(offered)==1,"R68_SUPERVISOR_RESULT")
         return value
-    req(stage(files,old,run)==RESULT,"R68_STAGE_RESULT")
-    old["prior_absent"]()
-    w["write_all"](out,receipt(p,digest,offered[0]),time.monotonic()+30)
+    try:
+        req(stage(files,old,run)==RESULT,"R68_STAGE_RESULT")
+        old["prior_absent"]()
+    except BrokenPipeError:
+        raise Blocked("R68_ORACLE_STAGE_BROKEN_PIPE") from None
+    try:w["write_all"](out,receipt(p,digest,offered[0]),time.monotonic()+30)
+    except BrokenPipeError:
+        raise Blocked("R68_ORACLE_RECEIPT_PIPE") from None
 
 def ssh_argv(w,old,dest,files,bootstrap,head,digest):
     # Retain R6 exact key, known_hosts and forwarding policy; replace only
@@ -499,17 +533,21 @@ def native(head,fresh_head,ref_name,ref_hash,protected_name,protected_hash,fresh
                 deadline=time.monotonic()+300
                 # Never send the database password to an encryption child.
                 age_env={k:v for k,v in env.items() if k!="PGPASSWORD"}
-                for role in ROLES:
-                    packet=session.seal(age,role,frames[role],expected,recipient,age_env)
-                    w["write_all"](child.stdin.fileno(),packet,deadline)
-                child.stdin.close()
+                def send():
+                    for role in ROLES:
+                        packet=session.seal(age,role,frames[role],expected,recipient,age_env)
+                        w["write_all"](child.stdin.fileno(),packet,deadline)
+                upload(w,child,send,"DEBIAN")
                 print("R68_PHASE=THREE_CIPHERTEXTS_SENT",flush=True)
                 received=result(w,child,p,digest,nonce,"DEBIAN")
                 print("R68_PHASE=REMOTE_RECEIPT_VERIFIED",flush=True)
-            preserved()
-            check_fresh(backup,cmd,env,reports["fresh"])
-            record=local_record(received,cipher_hashes)
-            name,pin=persist_record(directory,record,backup)
+            try:
+                preserved()
+                check_fresh(backup,cmd,env,reports["fresh"])
+                record=local_record(received,cipher_hashes)
+                name,pin=persist_record(directory,record,backup)
+            except BrokenPipeError:
+                raise Blocked("R68_NATIVE_POST_RESULT_BROKEN_PIPE") from None
         except BaseException:
             print("R68_REMOTE_STATE=UNCONFIRMED_NO_RETRY",flush=True);raise
     finally:env.pop("PGPASSWORD",None)

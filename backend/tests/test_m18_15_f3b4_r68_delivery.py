@@ -172,5 +172,56 @@ sys.exit(int(sys.argv[6]))
                     self.assertEqual(r.relay(self.w,argv,self.raw,self.p,digest,source.fileno(),target.fileno()),response)
                 target.seek(0);self.assertEqual(target.read(),offer)
 
+    def test_real_closed_upload_retains_peer_failure(self):
+        import time
+        # Child closes its input before returning a bounded failure. Read an
+        # independent ready byte first, eliminating scheduling races.
+        fixture="""import os,sys
+os.close(0)
+os.write(1,b'R')
+os.write(1,bytes.fromhex(sys.argv[1]))
+sys.exit(int(sys.argv[2]))
+"""
+        good_reason="R67_WORKER_COMPOSE_R66_RESTORE"
+        cases=(
+            (r.failure_frame(r.Blocked(good_reason)),1,good_reason),
+            (b"",1,"R68_SSH_UPLOAD_PIPE_NO_FRAME"),
+            (r.receipt(self.p,r.sha(self.raw),"e"*64),0,"R68_SSH_UPLOAD_PIPE_INVALID_RESULT"),
+            (r.failure_frame(r.Blocked(good_reason)),0,"R68_FAILURE_EXIT_STATUS"),
+        )
+        for output,rc,reason in cases:
+            with self.w["process"]([sys.executable,"-B","-c",fixture,output.hex(),str(rc)]) as child:
+                self.assertEqual(self.w["exact"](child.stdout.fileno(),1,time.monotonic()+10),b"R")
+                with self.assertRaisesRegex(r.Blocked,"^"+reason+"$"):
+                    r.upload(self.w,child,lambda:self.w["write_all"](
+                        child.stdin.fileno(),b"synthetic",time.monotonic()+10),"SSH")
+
+    def test_actual_nested_relay_retains_worker_failure(self):
+        import hashlib,struct
+        scripts=str(Path(__file__).resolve().parents[1]/"scripts")
+        recipient="age1"+"q"*58
+        nonce="e"*64
+        offer=self.w["OFFER"]+(r.REF+" "+self.head+" "+nonce+" "+recipient+"\n").encode()
+        cipher=b"age-encryption.org/v1\n"+b"x"*262144
+        packet=self.w["REQUEST"]+struct.pack(">I",len(cipher))+hashlib.sha256(cipher).digest()+cipher
+        reason="R67_WORKER_COMPOSE_R66_RESTORE"
+        failure=r.failure_frame(r.Blocked(reason))
+        fixture="""import os,sys
+sys.path.insert(0,sys.argv[1])
+import frfinance_m18_15_f3b4_r68_delivery as r
+r.read_initial(0)
+os.close(0)
+os.write(1,bytes.fromhex(sys.argv[2]))
+os.write(1,bytes.fromhex(sys.argv[3]))
+sys.exit(1)
+"""
+        argv=[sys.executable,"-B","-c",fixture,scripts,offer.hex(),failure.hex()]
+        with tempfile.TemporaryFile() as source,tempfile.TemporaryFile() as target:
+            source.write(packet*3);source.seek(0)
+            with self.assertRaisesRegex(r.Blocked,"^"+reason+"$"):
+                r.relay(self.w,argv,self.raw,self.p,r.sha(self.raw),source.fileno(),target.fileno())
+            target.seek(0);self.assertEqual(target.read(),offer)
+
+
 
 if __name__=="__main__":unittest.main()
