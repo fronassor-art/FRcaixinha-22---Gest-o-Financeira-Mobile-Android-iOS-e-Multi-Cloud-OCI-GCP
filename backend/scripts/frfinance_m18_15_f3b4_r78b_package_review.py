@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""R78-B1: signed ARM64 package and install-without-start review ONLY.
+Derived from successful R78-A-R1 transport; historical executor remains pinned.
+Temporary signed package acquisition and dependency simulation are not install.
+No start, host APT writes, config mutation, DB connection, or promotion.
+"""
+import base64
+import contextlib
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import resource
+import select
+import selectors
+import shutil
+import stat
+import tempfile
+import shlex
+import subprocess
+import sys
+import time
+import types
+
+SELF="frfinance_m18_15_f3b4_r78b_package_review.py"
+R75="frfinance_m18_15_f3b4_r75_private_integration.py"
+R76="frfinance_m18_15_f3b4_r76_https_ci.py"
+R74="frfinance_m18_15_f3b4_r74_persistent_delivery.py"
+R77="frfinance_m18_15_f3b4_r77_private_https.py"
+R75_HEAD="fb88fa7281bdcbfba6402c8db8dcfeab5d3dc881"
+R77_HEAD="d61678749103840e9c166ac75073f1b2c8e6e665"
+R78_HEAD="ab2085ab13a3ceabb871f849620c167ce362753d"
+PLAN_SHA="c5e834ebb19ce540fee4cd0734c1f2a8fe46bfd7ea53db0fc4c2691d1fab15f9"
+HTTPS_SHA="228f50154a03c16547ed2a521aa65d86fb4bd7ca70fe9b87e557f4eeeccc0bfc"
+HTTPS_CODE="dcb419959504c160e4188fcbbe77fe62a5943a9c526059aee5017cfa75f84fa0"
+PRIOR_RECEIPT_SHA="f6edd9700816e6b2dd3e23731fee1c748141b737cbcad6284d402d8c2f743944"
+R78A="frfinance_m18_15_f3b4_r78a_oci_review.py"
+R78A_HEAD="1424f857359adc56b0f3c4c6cc20322a9274ca1c"
+R78A_CODE="d5918ffe947d61701e76c2dcf2e49c23e71b0616bc00296bb61ca6e1c2b015b1"
+R78A_RECEIPT_SHA="995c7b9ec63570582699467a2cf6bc7f9f3a233a127a34dcb2b0fdad133d3c33"
+R78A_RECEIPT=bytes('{"authority":"TERMUX_UNCHANGED","candidate_entries":1671,"candidate_manifest":"a2aa67ea0287cc2942bb2a693a30d72b915ce4118c55134e79cbe7698a97eb5d","capacity":{"archive_budget_bytes":1156902912,"backup_free_bytes":97886326784,"candidate_allocated_bytes":76316672,"candidate_bytes":76127836,"candidate_entries":1671,"capacity_scenario_fits":true,"pg_free_bytes":97886326784,"same_device":true,"work_budget_bytes":1240064000},"database_connections":"NONE","deployment":"NOT_AUTHORIZED","executor_sha256":"d5918ffe947d61701e76c2dcf2e49c23e71b0616bc00296bb61ca6e1c2b015b1","host_witness_sha256":"23e01830ca8f61d5db3ab0b132cce4cb64c599d7358d549dfae4b3f90621ff77","oci_cloud_rules":"NOT_REATTESTED_BY_HOST_REVIEW","package_installations":"NONE","persistent_db_writes":"NONE","production":"BLOCKED","public_listener":"NONE","r77_receipt_sha256":"228f50154a03c16547ed2a521aa65d86fb4bd7ca70fe9b87e557f4eeeccc0bfc","r78_plan_sha256":"c5e834ebb19ce540fee4cd0734c1f2a8fe46bfd7ea53db0fc4c2691d1fab15f9","restore_plan_sha256":"90ca823d395928b9cf4f9359698cb8e949207d1f5654f2048e192d862b583339","result":"OFFLINE_HOST_REVIEW_VERIFIED_NO_APPLY","service_starts":"NONE","source_head":"1424f857359adc56b0f3c4c6cc20322a9274ca1c"}',"ascii")
+EXTRA={
+    R78A:("backend/scripts/"+R78A,"ab147a72cfe0b3de957c25d4d790142c11593a60"),
+    "api.service.template":("infra/oci/staging-reuse/fr-finance-staging-api.service.template","7d4f201bc1c77e6a071cac2b52ee00ade2008569"),
+    "runtime.env.example":("infra/oci/staging-reuse/staging-runtime.env.example","ba9dc3ff71ec21c389d207a405d24449381ea51d"),
+    "iam.review.template":("infra/oci/staging-reuse/iam-instance-principal.review.template","cfb243b1cbaeca229c9fad1afe8dd27543cffd78"),
+    R75:("backend/scripts/"+R75,"b3784d0715cc5bd9039e3b87678286acc204ba8b"),
+    R76:("backend/scripts/"+R76,"962dfd4c0d29cbb397f85a3733be1bb1f29bc030"),
+    "Caddyfile":("infra/oci/staging-reuse/Caddyfile.template","0314a859a397a6110d7827748e20b937595a06de"),
+}
+ROOT=Path("/data/data/com.termux/files/home/fr-finance")
+PREFIX=ROOT.parent.parent/"usr"
+LOCK=Path("/run/frfinance-f3b3b-f3b4-lock")
+DEBIAN="/root/.venvs/oci-cli/bin/python"
+WINDOW="AUTORIZO_JANELA_COOPERATIVA_E6_SEM_STARTS_EXTERNOS"
+APPROVAL="AUTORIZO_R78B1_REVISAO_PACOTE_TEMPORARIO_SEM_INSTALAR"
+LIMIT=4*1024*1024
+STAGES=frozenset("R78B1_DIAG_"+x for x in (
+    "HOST_BEFORE","PACKAGE","DEPENDENCY_SIMULATION","CONFIG_REVIEW","HOST_AFTER","REMOTE","DEBIAN","NATIVE",
+    "REMOTE_BOOTSTRAP","REMOTE_IDENTITY","REMOTE_STAGE","REMOTE_CLEANUP","REMOTE_RECEIPT",
+    "SSH_CUSTODY","SSH_LOCATOR","SSH_RECEIPT","RELAY_RECEIPT",
+    *(hop+"_"+reason for hop in ("SSH","RELAY") for reason in (
+        "SPAWN","WRITE","TIMEOUT","OUTPUT_LIMIT","EXIT","EMPTY","FORMAT","AUTH",
+        "HOST_KEY","NETWORK","SUDO","PROTOCOL"))))
+class Blocked(RuntimeError):pass
+def req(ok,reason):
+    if not ok:raise Blocked(reason)
+def canonical(value):
+    return json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode("ascii")
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+def blob(raw):return hashlib.sha1(("blob %d\0"%len(raw)).encode()+raw).hexdigest()
+def pin(value,n=64):return type(value) is str and re.fullmatch("[0-9a-f]{%d}"%n,value) is not None and value!="0"*n
+def parse(raw,limit=16384):
+    req(type(raw) is bytes and 0<len(raw)<=limit,"R78B1_JSON_LIMIT")
+    def unique(pairs):
+        value={}
+        for k,v in pairs:
+            req(k not in value,"R78B1_DUPLICATE");value[k]=v
+        return value
+    obj=json.loads(raw,object_pairs_hook=unique)
+    req(canonical(obj)==raw,"R78B1_CANONICAL")
+    return obj
+
+class Diagnostic(Blocked):pass
+@contextlib.contextmanager
+def stage(name):
+    code="R78B1_DIAG_"+name
+    req(code in STAGES,"R78B1_STAGE_SCOPE")
+    try:yield
+    except Diagnostic:raise
+    except Exception:raise Diagnostic(code) from None
+
+def checked_extra(files):
+    req(type(files) is dict and set(files)==set(EXTRA),"R78B1_EXTRA_SCOPE")
+    req(all(type(raw) is bytes and 0<len(raw)<=256*1024 and blob(raw)==EXTRA[n][1]
+        for n,raw in files.items()),"R78B1_EXTRA_PIN")
+    return files
+
+def load_r75(extra):
+    checked_extra(extra)
+    mod=types.ModuleType("verified_r75");mod.__file__=R75
+    exec(compile(extra[R75],R75,"exec"),mod.__dict__)
+    return mod
+
+def checked_evidence(r75,plan,restore,prior,extra):
+    ev=r75.evidence(plan,restore,r75.REVIEW["restore_plan_sha256"],r75.REVIEW)
+    verify_prior(r75,ev,prior,extra)
+    return ev
+
+def verify_prior(r75,ev,prior,extra):
+    raw=canonical(prior)
+    req(sha(raw)==PRIOR_RECEIPT_SHA,"R78B1_PRIOR_RECEIPT_PIN")
+    r75.verify_result(raw,R75_HEAD,ev,sha(extra[R75]))
+    return PRIOR_RECEIPT_SHA
+
+def checked_deploy(r75,ev,deploy,https):
+    req(type(deploy) is dict and sha(canonical(deploy))==PLAN_SHA,"R78B1_PLAN_PIN")
+    req(type(https) is dict and sha(canonical(https))==HTTPS_SHA,"R78B1_HTTPS_PIN")
+    req(deploy.get("review_head")==R78_HEAD and deploy.get("r77_head")==R77_HEAD
+        and deploy.get("r77_receipt_sha256")==HTTPS_SHA
+        and deploy.get("decision")=="PLAN_ONLY_NO_APPLY"
+        and deploy.get("authority")=="TERMUX_UNCHANGED"
+        and deploy.get("production")=="BLOCKED"
+        and deploy.get("bind")=="127.0.0.1"
+        and all(deploy.get(k) is False for k in ("install_authorized","start_authorized",
+            "rollback_authorized","cutover_authorized","production_authorized","public_https_authorized")),
+        "R78B1_PLAN_SCOPE")
+    expected={"source_head":R77_HEAD,"executor_sha256":HTTPS_CODE,
+        "r75_receipt_sha256":PRIOR_RECEIPT_SHA,"restore_plan_sha256":ev["approved"],
+        "candidate_manifest":ev["receipt"]["candidate_manifest"],
+        "candidate_entries":ev["receipt"]["candidate_entries"],
+        "completed_intent_sha256":sha(r75.journal_bytes(ev["approved"])),
+        "host_review_sha256":sha(canonical(ev["review"])),
+        "caddy_binary_sha256":https.get("caddy_binary_sha256"),
+        "result":"PRIVATE_HTTPS_POOL_VERIFIED_OVERLAY_DISCARDED",
+        "authority":"TERMUX_UNCHANGED","production":"BLOCKED",
+        "persistent_db_writes":"NONE","public_listener":"NONE",
+        "real_sessions":"NONE","service_installations":"NONE"}
+    req(pin(expected["caddy_binary_sha256"]) and https==expected,"R78B1_HTTPS_BINDING")
+
+def checked_r78a(extra,ev):
+    checked_extra(extra)
+    req(sha(R78A_RECEIPT)==R78A_RECEIPT_SHA and sha(extra[R78A])==R78A_CODE,"R78B1_R78A_PIN")
+    ns={"__name__":"verified_r78a_history","__file__":R78A}
+    exec(compile(extra[R78A],R78A,"exec"),ns)
+    return ns["verify_result"](None,None,R78A_RECEIPT,R78A_HEAD,ev,R78A_CODE)
+
+def approval_token(head,code_pin):
+    req(pin(head,40) and pin(code_pin),"R78B1_APPROVAL_PIN")
+    return APPROVAL+":"+head+":"+R78A_RECEIPT_SHA+":"+code_pin
+
+def pack(r74,r75,head,files,raw74,extra,plan,restore,prior,deploy,https,code_pin,token,window):
+    checked_extra(extra);r74.checked_files(files)
+    req(blob(raw74)==r75.R74_PIN,"R78B1_R74_PIN")
+    ev=checked_evidence(r75,plan,restore,prior,extra)
+    checked_deploy(r75,ev,deploy,https);checked_r78a(extra,ev)
+    req(token==approval_token(head,code_pin) and window==WINDOW,"R78B1_APPROVAL")
+    raw=canonical({"head":head,"files":{n:r74.b64(v) for n,v in files.items()},
+        "r74":r74.b64(raw74),"extra":{n:r74.b64(v) for n,v in extra.items()},
+        "plan":plan,"restore":restore,"prior":prior,"deploy":deploy,"https":https,
+        "code_sha256":code_pin,"token":token,"window":window})
+    req(len(raw)<=LIMIT,"R78B1_BUNDLE_LIMIT")
+    return raw
+
+def unpack(raw,head,digest):
+    req(pin(digest) and sha(raw)==digest,"R78B1_BUNDLE_PIN")
+    obj=parse(raw,LIMIT)
+    req(type(obj) is dict and set(obj)=={"head","files","r74","extra","plan","restore","prior",
+        "deploy","https","code_sha256","token","window"} and obj["head"]==head
+        and type(obj["extra"]) is dict and type(obj["files"]) is dict,"R78B1_BUNDLE_SCOPE")
+    req(set(obj["extra"])==set(EXTRA),"R78B1_EXTRA_SCOPE")
+    extra=checked_extra({n:base64.b64decode(v,validate=True) for n,v in obj["extra"].items()})
+    r75=load_r75(extra)
+    raw74=base64.b64decode(obj["r74"],validate=True);r74=r75.load_r74(raw74)
+    req(set(obj["files"])==set(r74.PINS),"R78B1_FILE_SCOPE")
+    files=r74.checked_files({n:r74.unb64(v,256*1024) for n,v in obj["files"].items()})
+    req(pack(r74,r75,head,files,raw74,extra,obj["plan"],obj["restore"],obj["prior"],
+        obj["deploy"],obj["https"],obj["code_sha256"],obj["token"],obj["window"])==raw,"R78B1_BUNDLE_CANONICAL")
+    ev=checked_evidence(r75,obj["plan"],obj["restore"],obj["prior"],extra)
+    return r74,r75,files,extra,obj,ev
+
+VERSION_RE=r"[0-9][A-Za-z0-9.+:~\-]{0,100}"
+TARGETS=("/etc/caddy/Caddyfile","/etc/systemd/system/caddy.service",
+    "/etc/systemd/system/fr-finance-staging-api.service","/usr/sbin/policy-rc.d",
+    "/etc/fr-finance/explicitly-reviewed-staging-deploy")
+CONTROL_NAMES=frozenset(("control","md5sums","conffiles","preinst","postinst","prerm","postrm","triggers","config","templates"))
+
+def simulation(raw,version):
+    req(type(raw) is str and len(raw)<=128*1024 and re.fullmatch(VERSION_RE,version),"R78B1_SIM_SCOPE")
+    # Only one new package, no removals, no upgrades or configuration of
+    # another package. A new dependency requires a new independently reviewed
+    # signed package set, not a relaxed resolver.
+    lines=[x for x in raw.splitlines() if x.startswith(("Inst ","Conf ","Remv ","Purg "))]
+    req(len(lines)==2,"R78B1_SIM_ACTIONS")
+    for verb,line in zip(("Inst","Conf"),lines):
+        req(re.fullmatch(verb+r" caddy(?:\:arm64)? \("+re.escape(version)+r" [^\r\n]+\)",line),
+            "R78B1_SIM_ACTION")
+        req("[arm64]" in line,"R78B1_SIM_ARCH")
+    summary=re.findall(r"(?m)^0 upgraded, 1 newly installed, 0 to remove and [0-9]+ not upgraded\.$",raw)
+    req(len(summary)==1,"R78B1_SIM_SUMMARY")
+    return ["INSTALL_CADDY_ONLY","CONFIGURE_CADDY_ONLY"]
+
+def status_absent(raw):
+    req(type(raw) is bytes and 0<len(raw)<=32*1024*1024,"R78B1_DPKG_STATUS")
+    # Refuse residual caddy package records too; no upgrade or reinstallation.
+    req(not re.search(rb"(?m)^Package: caddy$",raw),"R78B1_CADDY_EXISTING")
+    for m in re.finditer(rb"(?m)^Status: (.+)$",raw):
+        req(m.group(1) in (b"install ok installed",b"deinstall ok config-files",
+             b"hold ok installed",b"purge ok not-installed"),"R78B1_DPKG_PENDING")
+    return sha(raw)
+
+def targets_snapshot(r8):
+    result={}
+    for name in TARGETS:
+        p=Path(name)
+        if not os.path.lexists(p):result[name]="ABSENT";continue
+        st=p.lstat()
+        req(st.st_uid==0,"R78B1_TARGET_OWNER")
+        if stat.S_ISLNK(st.st_mode):
+            req(name in TARGETS[1:3] and os.readlink(p)=="/dev/null","R78B1_TARGET_LINK")
+            result[name]="MASK_DEV_NULL"
+        else:
+            req(stat.S_ISREG(st.st_mode) and not st.st_mode&0o022
+                and p.resolve(strict=True)==p,"R78B1_TARGET_FILE")
+            result[name]="REGULAR_SHA256:"+sha(r8.regular(p,1024*1024))
+    # No approval marker may appear. Preserve both existing masks. R78-A
+    # permits absent units, but package installation must have an explicit
+    # protective mask plan if a mask is not already present.
+    req(result[TARGETS[-1]]=="ABSENT","R78B1_START_MARKER")
+    return result
+
+def review_host(guard,files,ev,extra):
+    import frfinance_m18_15_f2b_oracle_trial as r8
+    import frfinance_m18_15_f3b4_r75_private_integration as r75
+    from frfinance_m18_15_f2b_mount_rollback import mount_rows
+    f1=r8.f1
+    a=checked_r78a(extra,ev)
+    with stage("HOST_BEFORE"):
+        req(not any(p.name.startswith("frfinance-r78b1-package-") for p in Path("/tmp").iterdir()),"R78B1_PRIOR_WORKSPACE")
+        before=r75.host_state(guard,files,ev)
+        req(sha(canonical(before))==a["host_witness_sha256"],"R78B1_R78A_HOST_DRIFT")
+        status=r8.regular(Path("/var/lib/dpkg/status"),32*1024*1024)
+        status_pin=status_absent(status)
+        targets=targets_snapshot(r8)
+        tmp=os.statvfs("/tmp")
+        req(tmp.f_bavail*tmp.f_frsize>=2*1024**3 and shutil.rmtree.avoids_symlink_attacks,"R78B1_TEMP_CAPACITY")
+    work=Path(tempfile.mkdtemp(prefix="frfinance-r78b1-package-",dir="/tmp"))
+    try:
+        with stage("PACKAGE"):
+            work.chmod(0o711)
+            old_mask=os.umask(0o022)
+            try:binary=f1.acquire(work,"arm64",False)
+            finally:os.umask(old_mask)
+            binary_pin=sha(r8.regular(binary))
+            req(binary_pin=="6da742da7bb1a73f89c01a1e098aaa5df3ba0f4dab4cbf229b614ea5d4030a3c",
+                "R78B1_R77_BINARY_DRIFT")
+            deb=work/"package.deb"
+            ver=f1.command(["dpkg-deb","--field",deb,"Version"]).strip()
+            req(re.fullmatch(VERSION_RE,ver),"R78B1_PACKAGE_VERSION")
+            package={"name":"caddy","architecture":"arm64","version":ver,
+                "sha256":f1.digest(deb),"size":deb.stat().st_size,"binary_sha256":binary_pin}
+            manifest=f1.command(["dpkg-deb","--contents",deb],limit=60)
+            req(0<len(manifest)<=1024*1024,"R78B1_PACKAGE_CONTENTS")
+            package["contents_sha256"]=sha(manifest.encode())
+            control=work/"control"
+            f1.command(["dpkg-deb","--control",deb,control],limit=30)
+            controls={}
+            for p in sorted(control.iterdir()):
+                req(p.name in CONTROL_NAMES and p.resolve(strict=True)==p and p.lstat().st_uid==0,
+                    "R78B1_CONTROL_SCOPE")
+                controls[p.name]=sha(r8.regular(p,1024*1024))
+            req("control" in controls and "postinst" in controls and "prerm" in controls,
+                "R78B1_CONTROL_INCOMPLETE")
+            package["control_sha256"]=controls
+            deps=f1.command(["dpkg-deb","--field",deb,"Depends"]).strip()
+            req(0<len(deps)<=4096 and re.fullmatch(r"[A-Za-z0-9 .:+~<>=(),|\-]+",deps),"R78B1_DEPENDS")
+            package["depends"]=deps
+            units=[p for p in (work/"extracted/lib/systemd/system/caddy.service",
+                work/"extracted/usr/lib/systemd/system/caddy.service") if p.is_file()]
+            req(len(units)==1 and units[0].resolve(strict=True)==units[0],"R78B1_VENDOR_UNIT")
+            package["vendor_unit_path"]="/"+str(units[0].relative_to(work/"extracted"))
+            package["vendor_unit_sha256"]=sha(r8.regular(units[0],128*1024))
+            default=work/"extracted/etc/caddy/Caddyfile"
+            req(default.resolve(strict=True)==default,"R78B1_VENDOR_CONFIG")
+            package["vendor_config_sha256"]=sha(r8.regular(default,128*1024))
+        with stage("DEPENDENCY_SIMULATION"):
+            # Original signed repository indexes, isolated APT configuration
+            # and a snapshot of real status. The only verb is -s install.
+            # No actual dependency download or dpkg transaction.
+            apt=work/"apt";snapshot=apt/"status"
+            req(snapshot.is_file() and snapshot.stat().st_size==0,"R78B1_STATUS_SNAPSHOT")
+            snapshot.write_bytes(status)
+            env=dict(f1.BASE_ENV,APT_CONFIG=str(apt/"apt.conf"),HOME=str(work))
+            out=f1.command(["apt-get","-s","--no-install-recommends","--no-remove",
+                "-o","Debug::NoLocking=true","install","caddy="+ver],env=env,limit=60)
+            actions=simulation(out,ver)
+            req(sha(r8.regular(snapshot,32*1024*1024))==status_pin,"R78B1_STATUS_DRIFT")
+        with stage("CONFIG_REVIEW"):
+            req(blob(extra["Caddyfile"])==EXTRA["Caddyfile"][1]
+                and blob(extra["api.service.template"])==EXTRA["api.service.template"][1],"R78B1_TEMPLATE")
+            guard.check()
+    finally:
+        with stage("REMOTE_CLEANUP"):
+            req(work.resolve(strict=True)==work and work.parent==Path("/tmp")
+                and work.name.startswith("frfinance-r78b1-package-"),"R78B1_TEMP_SCOPE")
+            rows=mount_rows(Path("/proc/self/mountinfo").read_text())
+            req(rows and not any(p==str(work) or p.startswith(str(work)+"/") for p,_,_ in rows),"R78B1_MOUNT")
+            shutil.rmtree(work)
+    with stage("HOST_AFTER"):
+        after=r75.host_state(guard,files,ev);guard.check()
+        req(after==before and targets_snapshot(r8)==targets
+            and sha(r8.regular(Path("/var/lib/dpkg/status"),32*1024*1024))==status_pin,
+            "R78B1_HOST_DRIFT")
+        return {"host_witness_sha256":sha(canonical(before)),"dpkg_status_sha256":status_pin,
+            "package":package,"simulation":actions,"target_states":targets}
+
+def validate_observed(observed):
+    req(type(observed) is dict and set(observed)=={"host_witness_sha256","dpkg_status_sha256",
+        "package","simulation","target_states"},"R78B1_RESULT_SCOPE")
+    req(observed["host_witness_sha256"]=="23e01830ca8f61d5db3ab0b132cce4cb64c599d7358d549dfae4b3f90621ff77"
+        and pin(observed["dpkg_status_sha256"]),"R78B1_WITNESS")
+    p=observed["package"]
+    req(type(p) is dict and set(p)=={"name","architecture","version","sha256","size","binary_sha256",
+        "contents_sha256","control_sha256","depends","vendor_unit_path","vendor_unit_sha256","vendor_config_sha256"}
+        and p["name"]=="caddy" and p["architecture"]=="arm64" and type(p["version"]) is str
+        and re.fullmatch(VERSION_RE,p["version"]) and type(p["size"]) is int and 0<p["size"]<=100000000
+        and p["binary_sha256"]=="6da742da7bb1a73f89c01a1e098aaa5df3ba0f4dab4cbf229b614ea5d4030a3c"
+        and all(pin(p[k]) for k in ("sha256","contents_sha256","vendor_unit_sha256","vendor_config_sha256"))
+        and p["vendor_unit_path"] in ("/lib/systemd/system/caddy.service","/usr/lib/systemd/system/caddy.service"),
+        "R78B1_PACKAGE")
+    controls=p["control_sha256"]
+    req(type(controls) is dict and {"control","postinst","prerm"}<=set(controls)<=CONTROL_NAMES
+        and all(pin(x) for x in controls.values()),"R78B1_CONTROL")
+    req(type(p["depends"]) is str and 0<len(p["depends"])<=4096
+        and re.fullmatch(r"[A-Za-z0-9 .:+~<>=(),|\-]+",p["depends"]),"R78B1_DEPENDS")
+    req(observed["simulation"]==["INSTALL_CADDY_ONLY","CONFIGURE_CADDY_ONLY"],"R78B1_SIMULATION")
+    targets=observed["target_states"]
+    req(type(targets) is dict and set(targets)==set(TARGETS) and targets[TARGETS[-1]]=="ABSENT","R78B1_TARGETS")
+    for k,v in targets.items():
+        req(type(v) is str and (v=="ABSENT" or (v=="MASK_DEV_NULL" and k in TARGETS[1:3])
+            or (v.startswith("REGULAR_SHA256:") and pin(v[15:]))),"R78B1_TARGET_STATE")
+    return observed
+
+def receipt_result(r74,files,head,ev,code_pin,observed):
+    req(pin(head,40) and pin(code_pin),"R78B1_RESULT_PIN")
+    validate_observed(observed)
+    return {"source_head":head,"executor_sha256":code_pin,"r78a_receipt_sha256":R78A_RECEIPT_SHA,
+        "r78_plan_sha256":PLAN_SHA,"restore_plan_sha256":ev["approved"],
+        "candidate_manifest":ev["receipt"]["candidate_manifest"],
+        **observed,"result":"SIGNED_PACKAGE_SIMULATED_NO_INSTALL","authority":"TERMUX_UNCHANGED",
+        "production":"BLOCKED","database_connections":"NONE","persistent_db_writes":"NONE",
+        "package_installations":"NONE","service_starts":"NONE","public_listener":"NONE",
+        "package_scripts_review":"HASHES_ONLY_MANUAL_REVIEW_REQUIRED",
+        "install_plan":"NOT_AUTHORIZED_REQUIRES_AUTOSTART_AND_ROLLBACK_REVIEW",
+        "oci_cloud_rules":"NOT_REATTESTED_BY_HOST_REVIEW","deployment":"NOT_AUTHORIZED"}
+
+def verify_result(r74,files,raw,head,ev,code_pin):
+    obj=parse(raw)
+    keys=("host_witness_sha256","dpkg_status_sha256","package","simulation","target_states")
+    req(type(obj) is dict and obj==receipt_result(r74,files,head,ev,code_pin,
+        {k:obj.get(k) for k in keys}),"R78B1_RESULT_BINDING")
+    return obj
+
+def initial(raw):
+    req(type(raw) is bytes and 0<len(raw)<=LIMIT,"R78B1_INPUT_LIMIT")
+    return len(raw).to_bytes(4,"big")+raw
+def read_initial():
+    fd=sys.stdin.fileno();end=time.monotonic()+90
+    def exact(n):
+        data=bytearray()
+        while len(data)<n:
+            left=end-time.monotonic()
+            req(left>0 and bool(select.select([fd],[],[],left)[0]),"R78B1_INPUT_TIMEOUT")
+            part=os.read(fd,min(65536,n-len(data)));req(bool(part),"R78B1_INPUT_EOF");data.extend(part)
+        return bytes(data)
+    n=int.from_bytes(exact(4),"big");req(0<n<=LIMIT,"R78B1_INPUT_LIMIT")
+    return exact(n)
+def transport_error(hop,reason):
+    code="R78B1_DIAG_"+hop+"_"+reason
+    req(code in STAGES,"R78B1_STAGE_SCOPE")
+    return Diagnostic(code)
+
+def classify_reply(hop,rc,raw,stderr):
+    """Only fixed, allowlisted diagnostics cross the relay; no raw stderr."""
+    if rc:
+        try:obj=parse(raw)
+        except Exception:obj=None
+        if type(obj) is dict and set(obj)=={"reason"} and type(obj["reason"]) is str and obj["reason"] in STAGES:
+            raise Diagnostic(obj["reason"])
+        err=stderr.lower()
+        # Distinguish an SSH authentication/host/network failure from remote
+        # Python or sudo exit. Never print stderr, addresses or command lines.
+        if hop=="SSH":
+            if b"host key verification failed" in err or b"remote host identification has changed" in err:
+                raise transport_error(hop,"HOST_KEY")
+            if b"sudo:" in err:raise transport_error(hop,"SUDO")
+            if rc==255 and b"permission denied" in err:
+                raise transport_error(hop,"AUTH")
+            if rc==255 and any(x in err for x in (b"connection timed out",b"connection refused",
+                b"connection reset",b"no route to host",b"connection closed",b"broken pipe")):
+                raise transport_error(hop,"NETWORK")
+        raise transport_error(hop,"EXIT")
+    if not raw:raise transport_error(hop,"EMPTY")
+    try:obj=parse(raw)
+    except Exception:raise transport_error(hop,"FORMAT") from None
+    if type(obj) is not dict or "reason" in obj:
+        raise transport_error(hop,"PROTOCOL")
+    return raw
+
+def exchange(r74,argv,payload,timeout,*,hop):
+    """Bound all three streams concurrently; stdin is protocol, not passphrase.
+    Preserve controlling tty for OpenSSH; no new session, no raw log export,
+    no retry. Close input at EOF and require successful exit plus exact receipt.
+    """
+    req(hop in ("SSH","RELAY") and type(payload) is bytes
+        and 0<len(payload)<=2*LIMIT+8 and 0<timeout<=1260,"R78B1_EXCHANGE_SCOPE")
+    try:
+        p=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,bufsize=0)
+    except OSError:raise transport_error(hop,"SPAWN") from None
+    out=bytearray();err=bytearray();offset=0;write_failed=False
+    deadline=time.monotonic()+timeout;write_deadline=min(deadline,time.monotonic()+180)
+    try:
+        with selectors.DefaultSelector() as sel:
+            for stream,events,name in ((p.stdin,selectors.EVENT_WRITE,"in"),
+                (p.stdout,selectors.EVENT_READ,"out"),(p.stderr,selectors.EVENT_READ,"err")):
+                os.set_blocking(stream.fileno(),False);sel.register(stream,events,name)
+            def close_stream(stream):
+                sel.unregister(stream);stream.close()
+            while sel.get_map():
+                limit=deadline if p.stdin.closed else min(deadline,write_deadline)
+                left=limit-time.monotonic()
+                if left<=0:raise transport_error(hop,"TIMEOUT")
+                events=sel.select(left)
+                if not events:raise transport_error(hop,"TIMEOUT")
+                for key,_ in events:
+                    stream=key.fileobj;name=key.data
+                    if name=="in":
+                        try:n=os.write(stream.fileno(),payload[offset:offset+65536])
+                        except BlockingIOError:continue
+                        except BrokenPipeError:
+                            write_failed=True;close_stream(stream);continue
+                        if n<=0:raise transport_error(hop,"WRITE")
+                        offset+=n
+                        if offset==len(payload):close_stream(stream)
+                    else:
+                        try:part=os.read(stream.fileno(),65536)
+                        except BlockingIOError:continue
+                        if not part:close_stream(stream);continue
+                        if name=="out":
+                            out.extend(part)
+                            if len(out)>16384:raise transport_error(hop,"OUTPUT_LIMIT")
+                        else:
+                            # Bounded rolling diagnostic tail, even when the
+                            # remote writes more than a pipe buffer to stderr.
+                            err.extend(part)
+                            if len(err)>32768:del err[:-32768]
+        try:rc=p.wait(timeout=max(0.01,deadline-time.monotonic()))
+        except subprocess.TimeoutExpired:raise transport_error(hop,"TIMEOUT") from None
+        raw=classify_reply(hop,rc,bytes(out),bytes(err))
+        if write_failed or offset!=len(payload):raise transport_error(hop,"WRITE")
+        return raw
+    finally:
+        for stream in (p.stdin,p.stdout,p.stderr):
+            if not stream.closed:stream.close()
+        if p.poll() is None:
+            try:p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                p.terminate()
+                try:p.wait(timeout=15)
+                except subprocess.TimeoutExpired:p.kill();p.wait(timeout=15)
+
+def remote(head,digest,bootstrap_pin):
+    with stage("REMOTE"):
+        req(os.geteuid()==0 and platform.machine()=="aarch64"
+            and "VERSION_CODENAME=noble" in Path("/etc/os-release").read_text().splitlines()
+            and not sys.stdin.isatty() and not sys.stdout.isatty(),"R78B1_REMOTE_ENV")
+        with stage("REMOTE_BOOTSTRAP"):
+            r74,r75,files,extra,obj,ev=unpack(read_initial(),head,digest)
+            bootstrap=read_initial()
+            req(obj["code_sha256"]==bootstrap_pin and sha(bootstrap)==bootstrap_pin
+                and len(bootstrap)<=256*1024,"R78B1_BOOTSTRAP")
+            req(sha(files["frfinance_m18_15_f3b4_r73_oracle_persistent.py"])==ev["plan"]["executor_sha256"],
+                "R78B1_RESTORE_EXECUTOR")
+        old=r74.load(files,"frfinance_m18_15_f3b3c_delivery.py")
+        lock=r74.load(files,"frfinance_m18_15_f3d_r27_supervisor.py")
+        with stage("REMOTE_IDENTITY"):
+            old["vm_identity"]();old["prior_absent"]()
+        req(not set(files)&set(extra),"R78B1_STAGE_COLLISION")
+        payload={**files,**extra}
+        with lock["Exclusive"](LOCK) as guard:
+            folder=LOCK/"code";folder.mkdir(mode=0o700);created=set()
+            try:
+                with stage("REMOTE_STAGE"):
+                    for n,v in payload.items():
+                        p=folder/n
+                        with p.open("xb") as f:created.add(n);f.write(v)
+                        p.chmod(0o400);old["custody"](p,{0o400});req(p.read_bytes()==v,"R78B1_STAGE")
+                    sys.path.insert(0,str(folder))
+                with contextlib.redirect_stdout(sys.stderr):
+                    observed=review_host(guard,files,ev,extra)
+            finally:
+                with stage("REMOTE_CLEANUP"):
+                    old["prior_absent"](owned=LOCK);guard.check()
+                    req({p.name for p in folder.iterdir()}==created,"R78B1_STAGE_DRIFT")
+                    for n in created:
+                        p=folder/n;old["custody"](p,{0o400});req(p.read_bytes()==payload[n],"R78B1_STAGE_DRIFT");p.unlink()
+                    folder.rmdir()
+        with stage("REMOTE_CLEANUP"):old["prior_absent"]()
+        with stage("REMOTE_RECEIPT"):
+            sys.stdout.buffer.write(canonical(receipt_result(r74,files,head,ev,bootstrap_pin,observed)))
+            sys.stdout.buffer.flush()
+
+def debian(head,digest,bootstrap_pin):
+    with stage("DEBIAN"):
+        req(Path(sys.executable).resolve()==Path(DEBIAN).resolve()
+            and not sys.stdin.isatty() and not sys.stdout.isatty(),"R78B1_DEBIAN_ENV")
+        env=parse(read_initial(),LIMIT)
+        req(type(env) is dict and set(env)=={"bundle","audit","bootstrap"},"R78B1_ENVELOPE")
+        raw=base64.b64decode(env["bundle"],validate=True);bootstrap=base64.b64decode(env["bootstrap"],validate=True)
+        req(sha(bootstrap)==bootstrap_pin and len(bootstrap)<=256*1024,"R78B1_BOOTSTRAP")
+        r74,r75,files,extra,obj,ev=unpack(raw,head,digest)
+        req(obj["code_sha256"]==bootstrap_pin,"R78B1_BOOTSTRAP_PIN")
+        old=r74.load(files,"frfinance_m18_15_f3b3c_delivery.py")
+        audit=old["load_verified"](r74.unb64(env["audit"],256*1024),old["AUDIT_SHA"],"r78a_locator","verified_audit.py")
+        attempts=[];results=[];failures=[]
+        def once(dest):
+            try:
+                req(not attempts,"R78B1_NO_RETRY");attempts.append(True)
+                with stage("SSH_CUSTODY"):
+                    dest=str(ipaddress.IPv4Address(dest))
+                    old["custody"](old["KEY"],{0o400,0o600});old["custody"](old["KNOWN"],{0o400,0o600,0o644})
+                    rc,_=old["bounded"](["/usr/bin/ssh-keygen","-F",dest,"-f",str(old["KNOWN"])],limit=16384,timeout=10)
+                    req(rc==0,"R78B1_KNOWN_HOST")
+                cmd="sudo -n /usr/bin/python3 -I -B -u -c "+shlex.quote(bootstrap.decode())+" --remote "+head+" "+digest+" "+bootstrap_pin
+                argv=["/usr/bin/ssh","-F","/dev/null","-T","-o","StrictHostKeyChecking=yes","-o",
+                    "UserKnownHostsFile="+str(old["KNOWN"]),"-o","GlobalKnownHostsFile=/dev/null","-o","IdentitiesOnly=yes",
+                    "-o","PreferredAuthentications=publickey","-o","PasswordAuthentication=no","-o","KbdInteractiveAuthentication=no",
+                    "-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-o","ForwardX11=no","-o","ConnectTimeout=12",
+                    "-o","ServerAliveInterval=10","-o","ServerAliveCountMax=3","-i",str(old["KEY"]),"ubuntu@"+dest,cmd]
+                result=exchange(r74,argv,initial(raw)+initial(bootstrap),1200,hop="SSH")
+                with stage("SSH_RECEIPT"):
+                    verify_result(r74,files,result,head,ev,bootstrap_pin)
+                results.append(result);return 0
+            except BaseException as exc:
+                failures.append(exc if isinstance(exc,Diagnostic) else Diagnostic("R78B1_DIAG_DEBIAN"));raise
+        audit["ssh_audit"]=once;audit["https_status"]=lambda *a,**kw:None
+        with open(os.devnull,"w") as sink,contextlib.redirect_stdout(sink):
+            try:rc=audit["debian"]()
+            except SystemExit as exc:rc=exc.code
+            except Exception:
+                if failures:raise failures[0] from None
+                raise
+        if failures:raise failures[0]
+        with stage("SSH_LOCATOR"):
+            req(rc in (None,0) and attempts==[True] and len(results)==1,"R78B1_DEBIAN_RESULT")
+        sys.stdout.buffer.write(results[0]);sys.stdout.buffer.flush()
+
+def native(head,plan_json,restore_json,prior_json,deploy_json,https_json):
+    req(pin(head,40) and Path.cwd()==ROOT and Path.home()==ROOT.parent
+        and os.environ.get("PREFIX")==str(PREFIX) and os.geteuid()!=0 and sys.stdin.isatty(),"R78B1_NATIVE_ENV")
+    git=str(PREFIX/"bin/git")
+    def read(rel):
+        p=ROOT/rel;raw=subprocess.check_output([git,"-C",str(ROOT),"show",head+":"+rel],timeout=30)
+        req(p.resolve(strict=True)==p and p.is_file() and p.read_bytes()==raw
+            and 0<len(raw)<=256*1024,"R78B1_NATIVE_FILE")
+        return raw
+    extra=checked_extra({n:read(rel) for n,(rel,_) in EXTRA.items()});r75=load_r75(extra)
+    raw74=read("backend/scripts/"+R74);r74=r75.load_r74(raw74)
+    files,observed74=r74.native_sources(head);req(observed74==raw74,"R78B1_R74_DRIFT")
+    import frfinance_m18_15_f3b3a_catalog_capture as cap
+    import frfinance_m18_15_f3b3c_delivery as delivery
+    cap.preflight(head)
+    subprocess.check_call([git,"-C",str(ROOT),"merge-base","--is-ancestor",R78A_HEAD,head],
+        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+    plan,restore,prior=(parse(v.encode("ascii")) for v in (plan_json,restore_json,prior_json))
+    ev=checked_evidence(r75,plan,restore,prior,extra)
+    deploy,https=(parse(v.encode("ascii")) for v in (deploy_json,https_json))
+    checked_deploy(r75,ev,deploy,https);checked_r78a(extra,ev)
+    bootstrap=read("backend/scripts/"+SELF);code_pin=sha(bootstrap)
+    _,audit=delivery.downloaded("FR_Finance_Auditoria_OCI_Readonly",delivery.AUDIT_SHA)
+    print("R78B1_R78A_RECEIPT_SHA256=VERIFIED",flush=True)
+    print("R78B1_SCOPE=SIGNED_TEMPORARY_PACKAGE_AND_INSTALL_SIMULATION_ONLY",flush=True)
+    token=input("Confirme a autorizacao: "+approval_token(head,code_pin)+"\n").strip()
+    window=input("Confirme a janela de manutencao: "+WINDOW+"\n").strip()
+    raw=pack(r74,r75,head,files,raw74,extra,plan,restore,prior,deploy,https,code_pin,token,window)
+    envelope=canonical({"audit":r74.b64(audit),"bundle":r74.b64(raw),"bootstrap":r74.b64(bootstrap)})
+    try:
+        print("R78B1_DISPATCH=EXISTING_SSH_SINGLE_ATTEMPT",flush=True)
+        result=exchange(r74,["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",
+            bootstrap.decode(),"--debian",head,sha(raw),code_pin],initial(envelope),1260,hop="RELAY")
+        with stage("RELAY_RECEIPT"):
+            verify_result(r74,files,result,head,ev,code_pin)
+        cap.preflight(head)
+        req(r74.native_sources(head)==(files,raw74) and read("backend/scripts/"+SELF)==bootstrap
+            and checked_extra({n:read(rel) for n,(rel,_) in EXTRA.items()})==extra,"R78B1_LOCAL_DRIFT")
+    except BaseException:
+        print("R78B1_REMOTE_STATE=UNCONFIRMED_NO_RETRY",flush=True);raise
+    print("R78B1_RECEIPT="+result.decode("ascii"))
+    print("R78B1_PACKAGE_REVIEW=PASS_NO_INSTALL\nR78B1_PERSISTENT_DB_WRITES=NONE\nR78B1_DATABASE_AUTHORITY=TERMUX_UNCHANGED\nR78B1_DEPLOYMENT=NOT_AUTHORIZED\nR78B1_PRODUCTION=BLOCKED")
+
+def main(args):
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0));os.umask(0o077)
+    if len(args)==7 and args[0]=="--native":native(*args[1:])
+    elif len(args)==4 and args[0]=="--remote":remote(*args[1:])
+    elif len(args)==4 and args[0]=="--debian":debian(*args[1:])
+    else:raise Blocked("R78B1_MODE")
+if __name__=="__main__":
+    try:main(sys.argv[1:])
+    except BaseException as exc:
+        mode=sys.argv[1:2]
+        reason=str(exc) if isinstance(exc,Diagnostic) and str(exc) in STAGES else (
+            "R78B1_DIAG_REMOTE" if mode==["--remote"] else "R78B1_DIAG_DEBIAN" if mode==["--debian"]
+            else "R78B1_DIAG_NATIVE")
+        if mode in (["--remote"],["--debian"]):
+            try:sys.stdout.buffer.write(canonical({"reason":reason}));sys.stdout.buffer.flush()
+            except Exception:pass
+        print("R78B1_REASON="+reason,file=sys.stderr,flush=True);sys.exit(1)
