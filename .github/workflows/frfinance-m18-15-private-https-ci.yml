@@ -496,6 +496,9 @@ jobs:
       - name: R68 pinned SSH delivery framing and staging cleanup (offline only)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r68_delivery.py -v
 
+      - name: R72 persistent transaction lifecycle and durable intent (CI only)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r72_persistent_executor.py -v
+
       - name: R63 protected archive composition and real PG18 transactional restore (CI only)
         shell: bash
         run: |
@@ -504,3 +507,5 @@ jobs:
           (cd backend/scripts && tar -cf - frfinance_m18_15_*.py) | docker run --rm -i --network none --user postgres --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=768m,mode=1777 -e GITHUB_ACTIONS=true --entrypoint bash frfinance-r26-ci -ec 'mkdir -m 0700 /tmp/r63-code; tar -xf - -C /tmp/r63-code; exec python3 -B /tmp/r63-code/frfinance_m18_15_f3b4_r63_ci.py' | tee "$RUNNER_TEMP/r63.txt"
           grep -Fx 'R63_CI_PROTECTED_SCHEMA_CURRENT_DATA_RESTORE=PASS' "$RUNNER_TEMP/r63.txt"
           grep -Fx 'R63_CI_INVALID_FK_ATOMIC_ROLLBACK=PASS' "$RUNNER_TEMP/r63.txt"
+          grep -Fx 'R72_CI_PERSISTENT_COMMIT_SURVIVES_CLEAN_RESTART=PASS' "$RUNNER_TEMP/r63.txt"
+          grep -Fx 'R72_CI_PERSISTENT_OFFLINE_CHECKSUMS=PASS' "$RUNNER_TEMP/r63.txt"

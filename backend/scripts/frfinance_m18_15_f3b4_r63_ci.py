@@ -9,7 +9,7 @@ assert os.environ.get("GITHUB_ACTIONS")=="true" and os.geteuid()!=0
 assert subprocess.check_output(["postgres","--version"]).startswith(b"postgres (PostgreSQL) 18.")
 with tempfile.TemporaryDirectory(prefix="r63-ci-",dir="/tmp") as d:
     root=Path(d);pg=root/"pg";sock=root/"sock";sock.mkdir()
-    subprocess.run(["initdb","-D",str(pg),"--auth=trust","--no-locale","-E","UTF8"],check=True,stdout=subprocess.DEVNULL)
+    subprocess.run(["initdb","-D",str(pg),"--auth=trust","--data-checksums","--no-locale","-E","UTF8"],check=True,stdout=subprocess.DEVNULL)
     subprocess.run(["pg_ctl","-D",str(pg),"-l",str(root/"pg.log"),
         "-o","-c listen_addresses='' -k "+str(sock)+" -p 5433","-w","start"],check=True,stdout=subprocess.DEVNULL)
     try:
@@ -103,4 +103,56 @@ with tempfile.TemporaryDirectory(prefix="r63-ci-",dir="/tmp") as d:
         after,seq=extract(dump())
         assert seq==aseq and all(after[n][0]==actual[n][0] and Counter(after[n][1])==Counter(actual[n][1]) for n in actual)
         print("R63_CI_INVALID_FK_ATOMIC_ROLLBACK=PASS")
+        # R72 genuine persistent lifecycle, same disposable PGDATA.
+        # Reuse the protected SQL template and independently verified rows.
+        import frfinance_m18_15_f3b4_r72_persistent_executor as persistent
+        import frfinance_m18_15_f2b_readonly_supervisor as physical
+        import frfinance_m18_15_f3b4_r70_physical_backup as r70
+        def stop():
+            subprocess.run(["pg_ctl","-D",str(pg),"-m","fast","-w","stop"],check=True,stdout=subprocess.DEVNULL)
+        def start():
+            subprocess.run(["pg_ctl","-D",str(pg),"-l",str(root/"pg.log"),
+                "-o","-c listen_addresses='' -k "+str(sock)+" -p 5433","-w","start"],
+                check=True,stdout=subprocess.DEVNULL)
+        # Put protected baseline back before the persistent change.
+        subprocess.run([*psql,"--single-transaction","--file=-"],input=template,check=True,stdout=subprocess.DEVNULL)
+        assert report()==p
+        stop()
+        before=physical.manifest(pg);archive=r70.capture(pg)
+        assert r70.inventory(archive)[:2]==before
+        # CI-only synthetic host observation, NOT production attestation.
+        h={"original_manifest":"a"*64,"candidate_manifest":before[1],
+            "source_manifest":"b"*64,"journal_sha256":"c"*64,"host_sha256":"d"*64,
+            "rollback_cipher_sha256":"e"*64,"target_start_exclusion":"COOPERATIVE_WINDOW_ATTESTED",
+            "capacity":"REMEASURED_PASS","source_freshness":"RECHECKED_NOT_FREEZE",
+            "physical_backup_verified":"EXACT_CANDIDATE_MATCH"}
+        def observe():
+            assert not (pg/"postmaster.pid").exists()
+            return {**h,"candidate_manifest":physical.manifest(pg)[1]}
+        reviewed={"operation":"PERSISTENT_E6_REVIEW_ONLY","target":"EXISTING_E6_CANDIDATE",
+            "apply":"NOT_AUTHORIZED","authority":"TERMUX_UNCHANGED","production":"BLOCKED",
+            "write_exclusion":"NOT_ATTESTED","r70_manifest_sha256":before[1],
+            "r70_cipher_sha256":h["rollback_cipher_sha256"]}
+        plan=persistent.apply_plan(reviewed,persistent.sha(persistent.canonical(reviewed)),"2"*40,"3"*64,h)
+        digest=persistent.sha(persistent.canonical(plan))
+        def transaction():
+            subprocess.run([*psql,"--single-transaction","--file=-"],input=script,check=True,stdout=subprocess.DEVNULL)
+        def verify():
+            assert report()["data"]==z["data"] and report()["catalog"]==p["catalog"]
+            assert report()["sequences"]==p["sequences"] and report()["context"]==p["context"]
+        def offline():
+            assert not (pg/"postmaster.pid").exists() and physical.manifest(pg)!=before
+            subprocess.run(["pg_checksums","--check","-D",str(pg)],check=True,stdout=subprocess.DEVNULL)
+        try:
+            result=persistent.execute(plan,digest,persistent.TOKEN+":"+digest,root/"r72-intent.jsonl",
+                reviewed=reviewed,observe=observe,guard=guard,start=start,transaction=transaction,verify=verify,stop=stop,offline=offline)
+            assert result["production"]=="BLOCKED"
+            start();verify();guard()
+            print("R72_CI_PERSISTENT_COMMIT_SURVIVES_CLEAN_RESTART=PASS")
+            print("R72_CI_PERSISTENT_OFFLINE_CHECKSUMS=PASS")
+        finally:
+            # Outer existing finally owns cleanup; ensure it can stop a
+            # running fixture, including if persistent executor failed.
+            if not (pg/"postmaster.pid").exists():start()
+
     finally:subprocess.run(["pg_ctl","-D",str(pg),"-m","immediate","-w","stop"],check=True,stdout=subprocess.DEVNULL)
