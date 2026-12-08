@@ -106,4 +106,58 @@ class Review(unittest.TestCase):
             with self.assertRaises(a.Blocked):a.initial(raw)
         with self.assertRaises(a.Blocked):a.parse(b'{"x":1,"x":1}')
 
+class Transport(unittest.TestCase):
+    def child(self,body,payload=b"evidence",timeout=5,hop="SSH"):
+        return a.exchange(None,[sys.executable,"-I","-B","-c",body],payload,timeout,hop=hop)
+
+    def test_real_pipe_roundtrip_with_large_stderr(self):
+        # Child writes > pipe capacity before consuming input. The old
+        # discard-only transport gave no useful reason for failure.
+        body="import sys;sys.stderr.buffer.write(b'x'*200000);sys.stderr.flush();d=sys.stdin.buffer.read();sys.stdout.buffer.write(b'{\"ok\":true}' if len(d)==200000 else b'{}')"
+        self.assertEqual(self.child(body,b"x"*200000),b'{"ok":true}')
+
+    def test_propagate_typed_remote_failure_through_both_hops(self):
+        for hop in ("SSH","RELAY"):
+            with self.subTest(hop=hop),self.assertRaisesRegex(a.Diagnostic,"^R78A_DIAG_HOST_BEFORE$"):
+                self.child("import sys;sys.stdin.buffer.read();print('{\\\"reason\\\":\\\"R78A_DIAG_HOST_BEFORE\\\"}',end='');sys.exit(1)",hop=hop)
+
+    def test_exit_classifier_and_secret_suppression(self):
+        for err,rc,reason in ((b"Permission denied (publickey).",255,"AUTH"),
+            (b"Host key verification failed.",255,"HOST_KEY"),
+            (b"Connection reset",255,"NETWORK"),(b"sudo: a password is required",1,"SUDO"),
+            (b"private-value",1,"EXIT")):
+            with self.subTest(reason=reason),self.assertRaisesRegex(a.Diagnostic,"^R78A_DIAG_SSH_"+reason+"$"):
+                a.classify_reply("SSH",rc,b"",err+b" secret-never-export")
+
+    def test_nonzero_success_shaped_response_rejected(self):
+        with self.assertRaisesRegex(a.Diagnostic,"R78A_DIAG_SSH_EXIT"):
+            a.classify_reply("SSH",1,b'{"ok":true}',b"")
+
+    def test_empty_noncanonical_and_unknown_protocol_rejected(self):
+        for raw,reason in ((b"","EMPTY"),(b'{ "ok":true}',"FORMAT"),
+            (b'{"reason":"R78A_DIAG_HOST_BEFORE"}',"PROTOCOL"),(b"[]","PROTOCOL")):
+            with self.subTest(reason=reason),self.assertRaisesRegex(a.Diagnostic,"R78A_DIAG_RELAY_"+reason):
+                a.classify_reply("RELAY",0,raw,b"")
+
+    def test_unknown_error_not_relayed(self):
+        with self.assertRaisesRegex(a.Diagnostic,"^R78A_DIAG_RELAY_EXIT$"):
+            a.classify_reply("RELAY",1,b'{"reason":"sensitive-data"}',b"secret")
+
+    def test_output_overflow(self):
+        with self.assertRaisesRegex(a.Diagnostic,"R78A_DIAG_SSH_OUTPUT_LIMIT"):
+            self.child("import sys;sys.stdin.buffer.read();sys.stdout.buffer.write(b'x'*17000)")
+
+    def test_timeout(self):
+        with self.assertRaisesRegex(a.Diagnostic,"R78A_DIAG_SSH_TIMEOUT"):
+            self.child("import sys,time;sys.stdin.buffer.read();time.sleep(0.4)",timeout=0.1)
+
+    def test_early_exit_before_full_input_rejected(self):
+        with self.assertRaisesRegex(a.Diagnostic,"R78A_DIAG_SSH_WRITE"):
+            self.child("import sys;sys.stdout.buffer.write(b'{}')",b"x"*200000)
+
+    def test_receipt_guard_phase(self):
+        with self.assertRaisesRegex(a.Diagnostic,"^R78A_DIAG_SSH_RECEIPT$"):
+            with a.stage("SSH_RECEIPT"):
+                raise ValueError("sensitive-data")
+
 if __name__=="__main__":unittest.main()

@@ -16,6 +16,7 @@ import pwd
 import re
 import resource
 import select
+import selectors
 import shlex
 import subprocess
 import sys
@@ -44,10 +45,15 @@ PREFIX=ROOT.parent.parent/"usr"
 LOCK=Path("/run/frfinance-f3b3b-f3b4-lock")
 DEBIAN="/root/.venvs/oci-cli/bin/python"
 WINDOW="AUTORIZO_JANELA_COOPERATIVA_E6_SEM_STARTS_EXTERNOS"
-APPROVAL="AUTORIZO_R78A_REVISAO_OCI_OFFLINE_SEM_INSTALACAO"
+APPROVAL="AUTORIZO_R78A_R1_REVISAO_OCI_OFFLINE_SEM_INSTALACAO"
 LIMIT=4*1024*1024
 STAGES=frozenset("R78A_DIAG_"+x for x in (
-    "HOST_BEFORE","CAPACITY","HOST_AFTER","REMOTE","DEBIAN","NATIVE"))
+    "HOST_BEFORE","CAPACITY","HOST_AFTER","REMOTE","DEBIAN","NATIVE",
+    "REMOTE_BOOTSTRAP","REMOTE_IDENTITY","REMOTE_STAGE","REMOTE_CLEANUP","REMOTE_RECEIPT",
+    "SSH_CUSTODY","SSH_LOCATOR","SSH_RECEIPT","RELAY_RECEIPT",
+    *(hop+"_"+reason for hop in ("SSH","RELAY") for reason in (
+        "SPAWN","WRITE","TIMEOUT","OUTPUT_LIMIT","EXIT","EMPTY","FORMAT","AUTH",
+        "HOST_KEY","NETWORK","SUDO","PROTOCOL"))))
 class Blocked(RuntimeError):pass
 def req(ok,reason):
     if not ok:raise Blocked(reason)
@@ -236,59 +242,141 @@ def read_initial():
         return bytes(data)
     n=int.from_bytes(exact(4),"big");req(0<n<=LIMIT,"R78A_INPUT_LIMIT")
     return exact(n)
-def exchange(r74,argv,payload,timeout):
-    with r74.process(argv) as p:
-        r74.write_all(p.stdin.fileno(),payload,time.monotonic()+90);p.stdin.close()
-        end=time.monotonic()+timeout;out=bytearray()
-        while True:
-            left=end-time.monotonic()
-            req(left>0 and bool(select.select([p.stdout.fileno()],[],[],left)[0]),"R78A_TIMEOUT")
-            part=os.read(p.stdout.fileno(),16385-len(out))
-            if not part:break
-            out.extend(part);req(len(out)<=16384,"R78A_OUTPUT_LIMIT")
-        raw=bytes(out);rc=p.wait(timeout=30)
-        if rc:
-            try:obj=parse(raw)
-            except Exception:raise Blocked("R78A_REMOTE_STATE_UNCONFIRMED") from None
-            req(type(obj) is dict and set(obj)=={"reason"} and obj["reason"] in STAGES,"R78A_REMOTE_STATE_UNCONFIRMED")
+def transport_error(hop,reason):
+    code="R78A_DIAG_"+hop+"_"+reason
+    req(code in STAGES,"R78A_STAGE_SCOPE")
+    return Diagnostic(code)
+
+def classify_reply(hop,rc,raw,stderr):
+    """Only fixed, allowlisted diagnostics cross the relay; no raw stderr."""
+    if rc:
+        try:obj=parse(raw)
+        except Exception:obj=None
+        if type(obj) is dict and set(obj)=={"reason"} and type(obj["reason"]) is str and obj["reason"] in STAGES:
             raise Diagnostic(obj["reason"])
+        err=stderr.lower()
+        # Distinguish an SSH authentication/host/network failure from remote
+        # Python or sudo exit. Never print stderr, addresses or command lines.
+        if hop=="SSH":
+            if b"host key verification failed" in err or b"remote host identification has changed" in err:
+                raise transport_error(hop,"HOST_KEY")
+            if b"sudo:" in err:raise transport_error(hop,"SUDO")
+            if rc==255 and b"permission denied" in err:
+                raise transport_error(hop,"AUTH")
+            if rc==255 and any(x in err for x in (b"connection timed out",b"connection refused",
+                b"connection reset",b"no route to host",b"connection closed",b"broken pipe")):
+                raise transport_error(hop,"NETWORK")
+        raise transport_error(hop,"EXIT")
+    if not raw:raise transport_error(hop,"EMPTY")
+    try:obj=parse(raw)
+    except Exception:raise transport_error(hop,"FORMAT") from None
+    if type(obj) is not dict or "reason" in obj:
+        raise transport_error(hop,"PROTOCOL")
+    return raw
+
+def exchange(r74,argv,payload,timeout,*,hop):
+    """Bound all three streams concurrently; stdin is protocol, not passphrase.
+    Preserve controlling tty for OpenSSH; no new session, no raw log export,
+    no retry. Close input at EOF and require successful exit plus exact receipt.
+    """
+    req(hop in ("SSH","RELAY") and type(payload) is bytes
+        and 0<len(payload)<=2*LIMIT+8 and 0<timeout<=1260,"R78A_EXCHANGE_SCOPE")
+    try:
+        p=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,bufsize=0)
+    except OSError:raise transport_error(hop,"SPAWN") from None
+    out=bytearray();err=bytearray();offset=0;write_failed=False
+    deadline=time.monotonic()+timeout;write_deadline=min(deadline,time.monotonic()+180)
+    try:
+        with selectors.DefaultSelector() as sel:
+            for stream,events,name in ((p.stdin,selectors.EVENT_WRITE,"in"),
+                (p.stdout,selectors.EVENT_READ,"out"),(p.stderr,selectors.EVENT_READ,"err")):
+                os.set_blocking(stream.fileno(),False);sel.register(stream,events,name)
+            def close_stream(stream):
+                sel.unregister(stream);stream.close()
+            while sel.get_map():
+                limit=deadline if p.stdin.closed else min(deadline,write_deadline)
+                left=limit-time.monotonic()
+                if left<=0:raise transport_error(hop,"TIMEOUT")
+                events=sel.select(left)
+                if not events:raise transport_error(hop,"TIMEOUT")
+                for key,_ in events:
+                    stream=key.fileobj;name=key.data
+                    if name=="in":
+                        try:n=os.write(stream.fileno(),payload[offset:offset+65536])
+                        except BlockingIOError:continue
+                        except BrokenPipeError:
+                            write_failed=True;close_stream(stream);continue
+                        if n<=0:raise transport_error(hop,"WRITE")
+                        offset+=n
+                        if offset==len(payload):close_stream(stream)
+                    else:
+                        try:part=os.read(stream.fileno(),65536)
+                        except BlockingIOError:continue
+                        if not part:close_stream(stream);continue
+                        if name=="out":
+                            out.extend(part)
+                            if len(out)>16384:raise transport_error(hop,"OUTPUT_LIMIT")
+                        else:
+                            # Bounded rolling diagnostic tail, even when the
+                            # remote writes more than a pipe buffer to stderr.
+                            err.extend(part)
+                            if len(err)>32768:del err[:-32768]
+        try:rc=p.wait(timeout=max(0.01,deadline-time.monotonic()))
+        except subprocess.TimeoutExpired:raise transport_error(hop,"TIMEOUT") from None
+        raw=classify_reply(hop,rc,bytes(out),bytes(err))
+        if write_failed or offset!=len(payload):raise transport_error(hop,"WRITE")
         return raw
+    finally:
+        for stream in (p.stdin,p.stdout,p.stderr):
+            if not stream.closed:stream.close()
+        if p.poll() is None:
+            try:p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                p.terminate()
+                try:p.wait(timeout=15)
+                except subprocess.TimeoutExpired:p.kill();p.wait(timeout=15)
 
 def remote(head,digest,bootstrap_pin):
     with stage("REMOTE"):
         req(os.geteuid()==0 and platform.machine()=="aarch64"
             and "VERSION_CODENAME=noble" in Path("/etc/os-release").read_text().splitlines()
             and not sys.stdin.isatty() and not sys.stdout.isatty(),"R78A_REMOTE_ENV")
-        r74,r75,files,extra,obj,ev=unpack(read_initial(),head,digest)
-        bootstrap=read_initial()
-        req(obj["code_sha256"]==bootstrap_pin and sha(bootstrap)==bootstrap_pin
-            and len(bootstrap)<=256*1024,"R78A_BOOTSTRAP")
-        req(sha(files["frfinance_m18_15_f3b4_r73_oracle_persistent.py"])==ev["plan"]["executor_sha256"],
-            "R78A_RESTORE_EXECUTOR")
+        with stage("REMOTE_BOOTSTRAP"):
+            r74,r75,files,extra,obj,ev=unpack(read_initial(),head,digest)
+            bootstrap=read_initial()
+            req(obj["code_sha256"]==bootstrap_pin and sha(bootstrap)==bootstrap_pin
+                and len(bootstrap)<=256*1024,"R78A_BOOTSTRAP")
+            req(sha(files["frfinance_m18_15_f3b4_r73_oracle_persistent.py"])==ev["plan"]["executor_sha256"],
+                "R78A_RESTORE_EXECUTOR")
         old=r74.load(files,"frfinance_m18_15_f3b3c_delivery.py")
         lock=r74.load(files,"frfinance_m18_15_f3d_r27_supervisor.py")
-        old["vm_identity"]();old["prior_absent"]()
+        with stage("REMOTE_IDENTITY"):
+            old["vm_identity"]();old["prior_absent"]()
         req(not set(files)&set(extra),"R78A_STAGE_COLLISION")
         payload={**files,**extra}
         with lock["Exclusive"](LOCK) as guard:
             folder=LOCK/"code";folder.mkdir(mode=0o700);created=set()
             try:
-                for n,v in payload.items():
-                    p=folder/n
-                    with p.open("xb") as f:created.add(n);f.write(v)
-                    p.chmod(0o400);old["custody"](p,{0o400});req(p.read_bytes()==v,"R78A_STAGE")
-                sys.path.insert(0,str(folder))
+                with stage("REMOTE_STAGE"):
+                    for n,v in payload.items():
+                        p=folder/n
+                        with p.open("xb") as f:created.add(n);f.write(v)
+                        p.chmod(0o400);old["custody"](p,{0o400});req(p.read_bytes()==v,"R78A_STAGE")
+                    sys.path.insert(0,str(folder))
                 with contextlib.redirect_stdout(sys.stderr):
                     observed=review_host(guard,files,ev)
             finally:
-                old["prior_absent"](owned=LOCK);guard.check()
-                req({p.name for p in folder.iterdir()}==created,"R78A_STAGE_DRIFT")
-                for n in created:
-                    p=folder/n;old["custody"](p,{0o400});req(p.read_bytes()==payload[n],"R78A_STAGE_DRIFT");p.unlink()
-                folder.rmdir()
-        old["prior_absent"]()
-        sys.stdout.buffer.write(canonical(receipt_result(r74,files,head,ev,bootstrap_pin,observed)))
-        sys.stdout.buffer.flush()
+                with stage("REMOTE_CLEANUP"):
+                    old["prior_absent"](owned=LOCK);guard.check()
+                    req({p.name for p in folder.iterdir()}==created,"R78A_STAGE_DRIFT")
+                    for n in created:
+                        p=folder/n;old["custody"](p,{0o400});req(p.read_bytes()==payload[n],"R78A_STAGE_DRIFT");p.unlink()
+                    folder.rmdir()
+        with stage("REMOTE_CLEANUP"):old["prior_absent"]()
+        with stage("REMOTE_RECEIPT"):
+            sys.stdout.buffer.write(canonical(receipt_result(r74,files,head,ev,bootstrap_pin,observed)))
+            sys.stdout.buffer.flush()
 
 def debian(head,digest,bootstrap_pin):
     with stage("DEBIAN"):
@@ -306,18 +394,21 @@ def debian(head,digest,bootstrap_pin):
         def once(dest):
             try:
                 req(not attempts,"R78A_NO_RETRY");attempts.append(True)
-                dest=str(ipaddress.IPv4Address(dest))
-                old["custody"](old["KEY"],{0o400,0o600});old["custody"](old["KNOWN"],{0o400,0o600,0o644})
-                rc,_=old["bounded"](["/usr/bin/ssh-keygen","-F",dest,"-f",str(old["KNOWN"])],limit=16384,timeout=10)
-                req(rc==0,"R78A_KNOWN_HOST")
+                with stage("SSH_CUSTODY"):
+                    dest=str(ipaddress.IPv4Address(dest))
+                    old["custody"](old["KEY"],{0o400,0o600});old["custody"](old["KNOWN"],{0o400,0o600,0o644})
+                    rc,_=old["bounded"](["/usr/bin/ssh-keygen","-F",dest,"-f",str(old["KNOWN"])],limit=16384,timeout=10)
+                    req(rc==0,"R78A_KNOWN_HOST")
                 cmd="sudo -n /usr/bin/python3 -I -B -u -c "+shlex.quote(bootstrap.decode())+" --remote "+head+" "+digest+" "+bootstrap_pin
                 argv=["/usr/bin/ssh","-F","/dev/null","-T","-o","StrictHostKeyChecking=yes","-o",
                     "UserKnownHostsFile="+str(old["KNOWN"]),"-o","GlobalKnownHostsFile=/dev/null","-o","IdentitiesOnly=yes",
                     "-o","PreferredAuthentications=publickey","-o","PasswordAuthentication=no","-o","KbdInteractiveAuthentication=no",
                     "-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-o","ForwardX11=no","-o","ConnectTimeout=12",
                     "-o","ServerAliveInterval=10","-o","ServerAliveCountMax=3","-i",str(old["KEY"]),"ubuntu@"+dest,cmd]
-                result=exchange(r74,argv,initial(raw)+initial(bootstrap),1200)
-                verify_result(r74,files,result,head,ev,bootstrap_pin);results.append(result);return 0
+                result=exchange(r74,argv,initial(raw)+initial(bootstrap),1200,hop="SSH")
+                with stage("SSH_RECEIPT"):
+                    verify_result(r74,files,result,head,ev,bootstrap_pin)
+                results.append(result);return 0
             except BaseException as exc:
                 failures.append(exc if isinstance(exc,Diagnostic) else Diagnostic("R78A_DIAG_DEBIAN"));raise
         audit["ssh_audit"]=once;audit["https_status"]=lambda *a,**kw:None
@@ -328,7 +419,8 @@ def debian(head,digest,bootstrap_pin):
                 if failures:raise failures[0] from None
                 raise
         if failures:raise failures[0]
-        req(rc in (None,0) and attempts==[True] and len(results)==1,"R78A_DEBIAN_RESULT")
+        with stage("SSH_LOCATOR"):
+            req(rc in (None,0) and attempts==[True] and len(results)==1,"R78A_DEBIAN_RESULT")
         sys.stdout.buffer.write(results[0]);sys.stdout.buffer.flush()
 
 def native(head,plan_json,restore_json,prior_json,deploy_json,https_json):
@@ -363,8 +455,10 @@ def native(head,plan_json,restore_json,prior_json,deploy_json,https_json):
     try:
         print("R78A_DISPATCH=EXISTING_SSH_SINGLE_ATTEMPT",flush=True)
         result=exchange(r74,["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",
-            bootstrap.decode(),"--debian",head,sha(raw),code_pin],initial(envelope),1260)
-        verify_result(r74,files,result,head,ev,code_pin);cap.preflight(head)
+            bootstrap.decode(),"--debian",head,sha(raw),code_pin],initial(envelope),1260,hop="RELAY")
+        with stage("RELAY_RECEIPT"):
+            verify_result(r74,files,result,head,ev,code_pin)
+        cap.preflight(head)
         req(r74.native_sources(head)==(files,raw74) and read("backend/scripts/"+SELF)==bootstrap
             and checked_extra({n:read(rel) for n,(rel,_) in EXTRA.items()})==extra,"R78A_LOCAL_DRIFT")
     except BaseException:
