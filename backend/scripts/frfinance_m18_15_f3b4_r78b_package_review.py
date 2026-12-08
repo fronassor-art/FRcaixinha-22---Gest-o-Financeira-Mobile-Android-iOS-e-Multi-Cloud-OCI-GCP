@@ -21,6 +21,7 @@ import shutil
 import stat
 import tempfile
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -63,6 +64,8 @@ STAGES=frozenset("R78B1_DIAG_"+x for x in (
     "HOST_BEFORE","PACKAGE","DEPENDENCY_SIMULATION","CONFIG_REVIEW","HOST_AFTER","REMOTE","DEBIAN","NATIVE",
     "SIM_STATUS_SNAPSHOT","SIM_APT_COMMAND","SIM_OUTPUT","SIM_REMOVAL","SIM_EXTRA_ACTIONS",
     "SIM_ACTION_COUNT","SIM_ACTION","SIM_ARCH","SIM_SUMMARY","SIM_STATUS_DRIFT",
+    "SIM_INDEX_SCOPE","SIM_INDEX_UPDATE","SIM_INDEX_SIGNATURE","SIM_PACKAGE_DRIFT",
+    "SIM_APT_UNMET","SIM_APT_NO_CANDIDATE","SIM_APT_TIMEOUT","SIM_APT_OUTPUT",
     "REMOTE_BOOTSTRAP","REMOTE_IDENTITY","REMOTE_STAGE","REMOTE_CLEANUP","REMOTE_RECEIPT",
     "SSH_CUSTODY","SSH_LOCATOR","SSH_RECEIPT","RELAY_RECEIPT",
     *(hop+"_"+reason for hop in ("SSH","RELAY") for reason in (
@@ -215,22 +218,123 @@ def simulation(raw,version):
     return ["INSTALL_CADDY_ONLY","CONFIGURE_CADDY_ONLY"]
 
 
+def prepare_solver_indexes(f1,r8,work,package):
+    # F1 is historically pinned: its universe-only indexes prove the
+    # Caddy artifact, not the completeness of the dependency universe.
+    # Expand only the disposable source list, on the same signed Ubuntu
+    # archive, and verify the exact downloaded package again.
+    apt=work/"apt";sources=apt/"sources.list";conf=apt/"apt.conf"
+    keyring=work/"ubuntu-archive-snapshot.gpg"
+    with stage("SIM_INDEX_SCOPE"):
+        req(all(p.resolve(strict=True)==p for p in (sources,conf,keyring,apt/"lists")),
+            "R78B1_INDEX_PATH")
+        mirror,=f1.archive_mirrors("arm64",False)
+        req(mirror=="https://ports.ubuntu.com/ubuntu-ports","R78B1_INDEX_MIRROR")
+        def source_lines(components):
+            return "".join(f"deb [arch=arm64 signed-by={keyring},{f1.ARCHIVE_FINGERPRINT}] {mirror} {suite} {components}\n"
+                for suite in ("noble","noble-updates","noble-security"))
+        req(sources.read_text()==source_lines("universe") and
+            r8.regular(apt/"status",32*1024*1024)==b"","R78B1_INDEX_ORIGINAL")
+        config=r8.regular(conf,128*1024)
+        key_pin=sha(r8.regular(keyring,1024*1024))
+        sources.write_text(source_lines("main universe"))
+    env=dict(f1.BASE_ENV,APT_CONFIG=str(conf),HOME=str(work))
+    with stage("SIM_INDEX_UPDATE"):
+        f1.command(["apt-get","update"],env=env,limit=240)
+    with stage("SIM_INDEX_SIGNATURE"):
+        releases=sorted((apt/"lists").glob("*_InRelease"))
+        req(len(releases)==3 and all(p.resolve(strict=True)==p for p in releases)
+            and {p.name for p in releases}=={
+                "ports.ubuntu.com_ubuntu-ports_dists_"+suite+"_InRelease"
+                for suite in ("noble","noble-updates","noble-security")},"R78B1_RELEASE_SCOPE")
+        for p in releases:
+            f1.verify_signature_status(f1.command(["gpgv","--homedir",work/"gpg-home",
+                "--status-fd","1","--keyring",keyring,p],limit=30))
+        req(sources.read_text()==source_lines("main universe")
+            and r8.regular(conf,128*1024)==config
+            and sha(r8.regular(keyring,1024*1024))==key_pin
+            and r8.regular(apt/"status",32*1024*1024)==b"","R78B1_INDEX_DRIFT")
+    with stage("SIM_PACKAGE_DRIFT"):
+        raw=f1.command(["apt-cache","show","caddy="+package["version"]],env=env)
+        req(f1.package_record(raw,package["version"],"arm64")==
+            (package["sha256"],package["size"])
+            and f1.digest(work/"package.deb")==package["sha256"]
+            and (work/"package.deb").stat().st_size==package["size"],
+            "R78B1_SOLVER_PACKAGE_PIN")
+
+
+def bounded_solver(argv,env):
+    # Limit streams rather than RLIMIT_FSIZE: APT may need a larger
+    # anonymous working cache. Never expose its output to the operator.
+    p=subprocess.Popen(argv,env=env,stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+    buffers={"stdout":bytearray(),"stderr":bytearray()}
+    deadline=time.monotonic()+60
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(p.stdout,selectors.EVENT_READ,"stdout")
+            sel.register(p.stderr,selectors.EVENT_READ,"stderr")
+            while sel.get_map():
+                remaining=deadline-time.monotonic()
+                if remaining<=0:raise Diagnostic("R78B1_DIAG_SIM_APT_TIMEOUT")
+                for key,_ in sel.select(remaining):
+                    data=os.read(key.fd,8192)
+                    if not data:sel.unregister(key.fileobj);continue
+                    buf=buffers[key.data];buf.extend(data)
+                    with stage("SIM_APT_OUTPUT"):
+                        req(len(buf)<131072,"R78B1_SOLVER_OUTPUT")
+        try:rc=p.wait(timeout=max(0.01,deadline-time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise Diagnostic("R78B1_DIAG_SIM_APT_TIMEOUT") from None
+        return rc,bytes(buffers["stdout"]),bytes(buffers["stderr"])
+    finally:
+        if p.poll() is None:
+            try:os.killpg(p.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            p.wait(timeout=10)
+        p.stdout.close();p.stderr.close()
+
+
+def run_solver(env,work,version):
+    req(work.resolve(strict=True)==work and re.fullmatch(VERSION_RE,version),
+        "R78B1_SOLVER_SCOPE")
+    # APT -s cannot execute package scripts or perform an installation.
+    argv=["/usr/bin/apt-get","-s","--no-install-recommends","--no-remove",
+        "-o","Debug::NoLocking=true","install","caddy="+version]
+    rc,stdout,stderr=bounded_solver(argv,env)
+    with stage("SIM_APT_OUTPUT"):
+        req(len(stdout)<131072 and len(stderr)<131072,"R78B1_SOLVER_OUTPUT")
+        output=stdout.decode("utf-8",errors="strict")
+        errors=stderr.decode("utf-8",errors="strict")
+    if rc:
+        # Never relay raw APT messages, package names or paths.
+        message=(output+"\n"+errors).lower()
+        if any(x in message for x in ("unmet dependencies","held broken packages",
+                "unable to correct problems","dependency problems")):
+            raise Diagnostic("R78B1_DIAG_SIM_APT_UNMET")
+        if any(x in message for x in ("unable to locate package","has no installation candidate",
+                "was not found","can't find a source to download version")):
+            raise Diagnostic("R78B1_DIAG_SIM_APT_NO_CANDIDATE")
+        raise Diagnostic("R78B1_DIAG_SIM_APT_COMMAND")
+    return output
+
+
 def simulate_dependencies(f1,r8,work,status,status_pin,ver):
-    # The only APT verb is -s install with the existing isolated signed indexes.
-    # No new repositories, dependency downloads, host APT writes or transactions.
+    # No dependency downloads, host APT writes or transactions.
     apt=work/"apt";snapshot=apt/"status"
     with stage("SIM_STATUS_SNAPSHOT"):
         req(snapshot.resolve(strict=True)==snapshot and
             r8.regular(snapshot,32*1024*1024)==b"","R78B1_STATUS_SNAPSHOT")
         snapshot.write_bytes(status)
     env=dict(f1.BASE_ENV,APT_CONFIG=str(apt/"apt.conf"),HOME=str(work))
-    with stage("SIM_APT_COMMAND"):
-        out=f1.command(["apt-get","-s","--no-install-recommends","--no-remove",
-            "-o","Debug::NoLocking=true","install","caddy="+ver],env=env,limit=60)
-    actions=simulation(out,ver)
-    with stage("SIM_STATUS_DRIFT"):
-        req(sha(r8.regular(snapshot,32*1024*1024))==status_pin,"R78B1_STATUS_DRIFT")
-    return actions
+    try:
+        with stage("SIM_APT_COMMAND"):
+            req(re.fullmatch(VERSION_RE,ver),"R78B1_SOLVER_VERSION")
+            out=run_solver(env,work,ver)
+        return simulation(out,ver)
+    finally:
+        with stage("SIM_STATUS_DRIFT"):
+            req(sha(r8.regular(snapshot,32*1024*1024))==status_pin,"R78B1_STATUS_DRIFT")
 
 
 @contextlib.contextmanager
@@ -341,6 +445,7 @@ def review_host(guard,files,ev,extra):
             req(default.resolve(strict=True)==default,"R78B1_VENDOR_CONFIG")
             package["vendor_config_sha256"]=sha(r8.regular(default,128*1024))
         with stage("DEPENDENCY_SIMULATION"):
+            prepare_solver_indexes(f1,r8,work,package)
             actions=simulate_dependencies(f1,r8,work,status,status_pin,ver)
         with stage("CONFIG_REVIEW"):
             req(blob(extra["Caddyfile"])==EXTRA["Caddyfile"][1]

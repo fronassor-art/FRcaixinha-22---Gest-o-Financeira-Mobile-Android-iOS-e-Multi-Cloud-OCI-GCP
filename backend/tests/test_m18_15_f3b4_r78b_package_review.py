@@ -1,11 +1,12 @@
 """R78-B1 isolated review guards, no OCI, no package installation."""
 import copy
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/"backend/scripts"))
@@ -64,36 +65,158 @@ class Package(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             work=Path(d);apt=work/"apt";apt.mkdir();snapshot=apt/"status";snapshot.touch()
             status=b"Package: libc6\nStatus: install ok installed\n\n"
-            def command(args,**kw):
+            def solver(env,where,version):
                 self.assertEqual(snapshot.read_bytes(),status)
-                self.assertEqual(args,["apt-get","-s","--no-install-recommends","--no-remove",
-                    "-o","Debug::NoLocking=true","install","caddy="+self.version])
-                self.assertEqual(kw,{"env":{"LC_ALL":"C","APT_CONFIG":str(apt/"apt.conf"),
-                    "HOME":str(work)},"limit":60})
+                self.assertEqual(where,work)
+                self.assertEqual(version,self.version)
+                self.assertEqual(env,{"LC_ALL":"C","APT_CONFIG":str(apt/"apt.conf"),"HOME":str(work)})
                 return self.sim
-            f1=SimpleNamespace(BASE_ENV={"LC_ALL":"C"},command=Mock(side_effect=command))
+            f1=SimpleNamespace(BASE_ENV={"LC_ALL":"C"})
             r8=SimpleNamespace(regular=lambda p,limit:p.read_bytes())
-            self.assertEqual(b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version),
-                self.obs["simulation"])
-            f1.command.assert_called_once()
+            with patch.object(b,"run_solver",side_effect=solver) as cmd:
+                self.assertEqual(b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version),
+                    self.obs["simulation"])
+                cmd.assert_called_once()
 
     def test_simulation_command_and_status_errors_are_distinct_and_redacted(self):
         with tempfile.TemporaryDirectory() as d:
             work=Path(d);apt=work/"apt";apt.mkdir();snapshot=apt/"status";snapshot.touch()
             status=b"Package: libc6\nStatus: install ok installed\n\n"
             r8=SimpleNamespace(regular=lambda p,limit:p.read_bytes())
-            f1=SimpleNamespace(BASE_ENV={},command=Mock(side_effect=RuntimeError("private-data")))
-            with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_APT_COMMAND$"):
-                b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
-            with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_STATUS_SNAPSHOT$"):
-                b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
-            self.assertEqual(f1.command.call_count,1)
+            f1=SimpleNamespace(BASE_ENV={})
+            with patch.object(b,"run_solver",side_effect=RuntimeError("private-data")) as cmd:
+                with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_APT_COMMAND$"):
+                    b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
+                with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_STATUS_SNAPSHOT$"):
+                    b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
+                self.assertEqual(cmd.call_count,1)
             snapshot.write_bytes(b"")
             def mutate(*args,**kwargs):
                 snapshot.write_bytes(b"unexpected");return self.sim
-            f1.command=Mock(side_effect=mutate)
-            with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_STATUS_DRIFT$"):
-                b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
+            with patch.object(b,"run_solver",side_effect=mutate):
+                with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_STATUS_DRIFT$"):
+                    b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
+
+    def test_signed_main_universe_indexes_and_same_package(self):
+        with tempfile.TemporaryDirectory() as d:
+            work=Path(d);apt=work/"apt";apt.mkdir();lists=apt/"lists";lists.mkdir()
+            key=work/"ubuntu-archive-snapshot.gpg";key.write_bytes(b"key")
+            conf=apt/"apt.conf";conf.write_bytes(b"isolated")
+            (apt/"status").touch()
+            deb=work/"package.deb";deb.write_bytes(b"package")
+            package={"version":self.version,"sha256":b.sha(deb.read_bytes()),"size":deb.stat().st_size}
+            mirror="https://ports.ubuntu.com/ubuntu-ports";fingerprint="A"*40
+            def lines(component):
+                return "".join(f"deb [arch=arm64 signed-by={key},{fingerprint}] {mirror} {suite} {component}\n"
+                    for suite in ("noble","noble-updates","noble-security"))
+            sources=apt/"sources.list";sources.write_text(lines("universe"))
+            for suite in ("noble","noble-updates","noble-security"):
+                (lists/("ports.ubuntu.com_ubuntu-ports_dists_"+suite+"_InRelease")).touch()
+            def cmd(args,**kwargs):
+                if args[0]=="apt-get":
+                    self.assertEqual(args,["apt-get","update"])
+                    self.assertEqual(sources.read_text(),lines("main universe"))
+                elif args[0]=="apt-cache":
+                    self.assertEqual(args,["apt-cache","show","caddy="+self.version])
+                else:
+                    self.assertEqual(args[0],"gpgv")
+                return "signed"
+            f1=SimpleNamespace(BASE_ENV={},ARCHIVE_FINGERPRINT=fingerprint,
+                archive_mirrors=lambda *a:(mirror,),command=Mock(side_effect=cmd),
+                verify_signature_status=Mock(),package_record=Mock(return_value=(package["sha256"],package["size"])),
+                digest=lambda p:b.sha(p.read_bytes()))
+            r8=SimpleNamespace(regular=lambda p,limit:p.read_bytes())
+            b.prepare_solver_indexes(f1,r8,work,package)
+            self.assertEqual(f1.verify_signature_status.call_count,3)
+            self.assertEqual(f1.command.call_count,5)
+            self.assertEqual((apt/"status").read_bytes(),b"")
+            for expected,change in (("SIM_INDEX_SCOPE",lambda:sources.write_text("foreign")),
+                    ("SIM_INDEX_SIGNATURE",lambda:(lists/"ports.ubuntu.com_ubuntu-ports_dists_noble_InRelease").unlink()),
+                    ("SIM_PACKAGE_DRIFT",lambda:setattr(f1.package_record,"return_value",("0"*64,1)))):
+                sources.write_text(lines("universe"))
+                (lists/"ports.ubuntu.com_ubuntu-ports_dists_noble_InRelease").touch()
+                change()
+                with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_"+expected+"$"):
+                    b.prepare_solver_indexes(f1,r8,work,package)
+
+    def test_real_offline_apt_solver_fixture(self):
+        # Actual APT process with a synthetic local index and status,
+        # never apt update, never network, never an installation.
+        if not Path("/usr/bin/apt-get").is_file():
+            self.fail("real APT simulation fixture requires apt-get")
+        with tempfile.TemporaryDirectory() as d:
+            work=Path(d);apt=work/"apt";apt.mkdir()
+            for n in ("lists","cache","archives","repo","trusted-empty"):
+                (apt/n).mkdir()
+            status=b"Package: libc6\nStatus: install ok installed\nArchitecture: arm64\nVersion: 2.39\nDescription: fixture\n\n"
+            snapshot=apt/"status"
+            sources=apt/"sources.list"
+            sources.write_text(f"deb [arch=arm64] file:{apt/'repo'} ./\n")
+            conf=apt/"apt.conf"
+            conf.write_text("\n".join(f'{k} "{v}";' for k,v in {
+                "Dir::Etc::main":"/dev/null","Dir::Etc::parts":"/dev/null",
+                "Dir::Etc::sourcelist":sources,"Dir::Etc::sourceparts":"/dev/null",
+                "Dir::Etc::preferences":"/dev/null","Dir::Etc::preferencesparts":"/dev/null",
+                "Dir::Etc::trusted":"/dev/null","Dir::Etc::trustedparts":apt/"trusted-empty",
+                "Dir::State":apt,"Dir::State::status":snapshot,"Dir::State::lists":apt/"lists",
+                "Dir::Cache":apt/"cache","Dir::Cache::archives":apt/"archives",
+                "Dir::Cache::pkgcache":"","Dir::Cache::srcpkgcache":"",
+                "APT::Architecture":"arm64","Acquire::Languages":"none"}.items())+'\nAPT::Architectures { "arm64"; };\n')
+            env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C",
+                "APT_CONFIG":str(conf),"HOME":str(work)}
+            target=subprocess.run(["/usr/bin/apt-get","indextargets","--no-release-info",
+                "--format","$(FILENAME)"],env=env,stdin=subprocess.DEVNULL,
+                capture_output=True,text=True,check=True,timeout=10).stdout.splitlines()
+            target=[name for name in target if name.endswith("_Packages")]
+            self.assertEqual(len(target),1)
+            index=Path(target[0])
+            self.assertEqual(index.parent,apt/"lists")
+            def stanza(name,version,depends=""):
+                return f"Package: {name}\nVersion: {version}\nArchitecture: arm64\n"+(
+                    f"Depends: {depends}\n" if depends else "")+f"Filename: {name}.deb\nSize: 100\nDescription: fixture\n\n"
+            f1=SimpleNamespace(BASE_ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+            r8=SimpleNamespace(regular=lambda p,limit:p.read_bytes())
+            cases=[
+                (stanza("caddy",self.version,"libc6 (>= 2.34)"),None),
+                (stanza("caddy",self.version,"libmissing"),"SIM_APT_UNMET"),
+                (stanza("caddy",self.version,"libextra")+stanza("libextra","1"),"SIM_EXTRA_ACTIONS"),
+                (stanza("unrelated","1"),"SIM_APT_NO_CANDIDATE"),
+            ]
+            for raw,reason in cases:
+                with self.subTest(reason=reason):
+                    snapshot.write_bytes(b"");index.write_text(raw)
+                    if reason is None:
+                        self.assertEqual(b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version),self.obs["simulation"])
+                    else:
+                        with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_"+reason+"$"):
+                            b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
+                    self.assertEqual(snapshot.read_bytes(),status)
+                    self.assertEqual(list((apt/"archives").iterdir()),[])
+    def test_solver_timeout_and_raw_failure_redaction(self):
+        with tempfile.TemporaryDirectory() as d:
+            work=Path(d)
+            for error,code in ((b"E: private path data","SIM_APT_COMMAND"),
+                    (b"E: Unable to correct problems, you have held broken packages.","SIM_APT_UNMET"),
+                    (b"E: Unable to locate package private","SIM_APT_NO_CANDIDATE")):
+                def runner(args,env):
+                    self.assertEqual(args,["/usr/bin/apt-get","-s","--no-install-recommends",
+                        "--no-remove","-o","Debug::NoLocking=true","install","caddy="+self.version])
+                    return 100,b"",error
+                with patch.object(b,"bounded_solver",side_effect=runner):
+                    with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_"+code+"$"):
+                        b.run_solver({},work,self.version)
+            with patch.object(b,"bounded_solver",side_effect=b.Diagnostic("R78B1_DIAG_SIM_APT_TIMEOUT")):
+                with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_APT_TIMEOUT$"):
+                    b.run_solver({},work,self.version)
+
+    def test_bounded_real_subprocess_streams(self):
+        rc,out,err=b.bounded_solver([sys.executable,"-I","-B","-c",
+            "import sys;print('ok');sys.stderr.write('private')"],{})
+        self.assertEqual((rc,out,err),(0,b"ok\n",b"private"))
+        for stream in ("stdout","stderr"):
+            with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_APT_OUTPUT$"):
+                b.bounded_solver([sys.executable,"-I","-B","-c",
+                    "import sys;sys."+stream+".write('x'*140000)"],{})
 
     def test_failed_review_cleans_and_reattests_before_propagating(self):
         for fail in (False,True):
