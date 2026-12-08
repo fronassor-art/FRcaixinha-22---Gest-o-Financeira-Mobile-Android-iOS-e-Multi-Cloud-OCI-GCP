@@ -468,6 +468,16 @@ jobs:
       - name: R59 authorized source installation and separate rollback (disposable fixture)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r59_source_executor.py -v
 
+      - name: R70 encrypted physical rollback reconstruction on disposable offline PG18
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r70_physical_backup.py -v
+          (cd backend/scripts && tar -cf - frfinance_m18_15_*.py) | docker run --rm -i --network none --user postgres --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=768m,mode=1777 -e GITHUB_ACTIONS=true --entrypoint bash frfinance-r26-ci -ec 'mkdir -m 0700 /tmp/frfinance-r70-code; tar -xf - -C /tmp/frfinance-r70-code; exec python3 -B /tmp/frfinance-r70-code/frfinance_m18_15_f3b4_r70_ci.py' | tee "$RUNNER_TEMP/r70-physical.txt"
+          for marker in R70_CI_PG18_ENCRYPTED_PHYSICAL_RECONSTRUCTION=PASS R70_CI_SOURCE_MANIFEST_UNCHANGED=PASS R70_CI_PG18_OFFLINE_CHECKSUMS=PASS; do
+            grep -Fx "$marker" "$RUNNER_TEMP/r70-physical.txt"
+          done
+
       - name: R69 persistent candidate review and rollback capacity (no apply)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r69_persistent_review.py -v
 

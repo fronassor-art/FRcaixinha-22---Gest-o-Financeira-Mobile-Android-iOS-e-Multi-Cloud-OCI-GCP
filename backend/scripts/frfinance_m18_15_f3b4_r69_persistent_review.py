@@ -158,7 +158,7 @@ def parse_receipt(rc,raw):
         cap["pg_free_bytes"],cap["backup_free_bytes"],cap["same_device"]),"R69_CAPACITY_RESULT")
     return raw
 
-def remote(head,digest,code_pin,raw):
+def remote(head,digest,code_pin,raw,*,on_review=None):
     req(os.geteuid()==0 and platform.machine()=="aarch64"
         and "VERSION_CODENAME=noble" in Path("/etc/os-release").read_text().splitlines()
         and not sys.stdin.isatty() and not sys.stdout.isatty(),"R69_REMOTE_ENV")
@@ -221,7 +221,11 @@ def remote(head,digest,code_pin,raw):
                 cap=capacity(first["footprint"],pg.f_bavail*pg.f_frsize,back.f_bavail*back.f_frsize,
                     CANDIDATE.stat().st_dev==ROLLBACK_PARENT.stat().st_dev)
                 second=observe()
-                result=receipt(bind_plan(head,digest,code_pin,first,second),cap)
+                plan=bind_plan(head,digest,code_pin,first,second)
+                result=(receipt(plan,cap) if on_review is None else
+                    on_review(first,cap,observe,r59,files,evidence))
+                if on_review is not None:
+                    req(type(result) is bytes and first==observe(),"R69_POST_REVIEW_DRIFT")
         finally:
             for p in stage.iterdir():
                 req(p.name in files and p.is_file() and not p.is_symlink(),"R69_STAGE_DRIFT")
@@ -271,7 +275,7 @@ def debian(head,digest,code_pin,raw):
     req(rc in (None,0) and attempts==[True] and len(results)==1,"R69_DEBIAN_RESULT")
     sys.stdout.buffer.write(results[0]);sys.stdout.buffer.flush()
 
-def native(head,reference,protected,fresh,receipt_name,receipt_pin):
+def native(head,reference,protected,fresh,receipt_name,receipt_pin,*,on_ready=None):
     req(Path.cwd()==ROOT and Path.home()==ROOT.parent and os.environ.get("PREFIX")==str(PREFIX)
         and os.geteuid()!=0 and sys.stdin.isatty() and hexval(head,40),"R69_NATIVE_ENV")
     git=PREFIX/"bin/git"
@@ -313,6 +317,8 @@ def native(head,reference,protected,fresh,receipt_name,receipt_pin):
     evidence=r59.recovery({"record":record,"receipt_sha256":receipt_pin})
     bundle=r59.pack(head,files,evidence);digest=sha(bundle);code_pin=sha(code)
     _,audit=delivery.downloaded("FR_Finance_Auditoria_OCI_Readonly",delivery.AUDIT_SHA)
+    if on_ready is not None:
+        return on_ready(head,code,bundle,audit,preserved,directory)
     req(input("Confirme a autorizacao: "+APPROVAL+"\n").strip()==APPROVAL,"R69_APPROVAL")
     preserved()
     argv=["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",
