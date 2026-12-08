@@ -364,6 +364,9 @@ jobs:
       - name: R78-B1 signed ARM64 package and no-install simulation review guards
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r78b_package_review.py -v
 
+      - name: R78-B2-P2 exact operator report and disposable no-start protection rehearsal
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r78b2_protection.py -v
+
       - name: F3D source-only transaction and durable rollback journal
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_source_install.py -v
 
