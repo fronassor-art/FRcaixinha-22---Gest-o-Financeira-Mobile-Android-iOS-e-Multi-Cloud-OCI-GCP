@@ -496,6 +496,9 @@ jobs:
       - name: R65 three-frame challenge-bound transport contract (offline only)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r65_transport_contract.py -v
 
+      - name: R74 persistent SSH relay, AGE binding, approval and freshness protocol (CI only)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r74_persistent_delivery.py -v
+
       - name: R66 real age encrypted three-frame session and isolated adapter tests
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r66_encrypted_session.py -v
 
