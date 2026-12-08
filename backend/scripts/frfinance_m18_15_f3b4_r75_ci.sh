@@ -13,6 +13,10 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+# Existing signed Ubuntu repository; extract only, never install the service.
+(cd "$D" && apt-get download caddy)
+dpkg-deb -x "$D"/caddy_*.deb "$D/pkg"
+test -x "$D/pkg/usr/bin/caddy"
 CID="$(docker run -d --network none -e POSTGRES_PASSWORD=synthetic-ci-not-secret \
   -e POSTGRES_DB=frcaixinha_aistudio_dev --entrypoint bash postgres:18 -ec '
   mkdir /tmp/r75-tls
@@ -67,13 +71,13 @@ from pathlib import Path
 assert os.environ["GITHUB_ACTIONS"]=="true" and os.geteuid()!=0
 assert os.readlink("/proc/self/ns/net")!=sys.argv[4]
 sys.path.insert(0,sys.argv[1])
-import frfinance_m18_15_f3b4_r75_private_integration as r
+import frfinance_m18_15_f3b4_r76_https_ci as r
 values={role:"postgresql://"+role+":"+password+"@127.0.0.1:5433/frcaixinha_aistudio_dev?sslmode=verify-full"
 for role,password in (("frc_ai_app","ci-r75-application-not-secret"),("frc_ai_auth","ci-r75-authentication-not-secret"),
 ("frc_ai_verifier","ci-r75-verification-not-secret"))}
-asyncio.run(r.probe_app(values,Path(sys.argv[2])/"ca.crt",Path(sys.argv[2]),Path(sys.argv[3])))
-print("R75_CI_REAL_POOL_ASGI=PASS")
-' "$PWD/backend/scripts" "$D" "$PWD/backend/app" "$(readlink /proc/self/ns/net)" | tee "$D/result"
-for marker in R75_ROLE_TLS_BEFORE=3_OF_3_PASS R75_APPLICATION_POOL=2_PHYSICAL_AND_REUSE_PASS R75_ASGI_HEALTH=PASS R75_ROLE_TLS_AFTER=3_OF_3_PASS R75_POOL_CLOSED=PASS R75_CI_REAL_POOL_ASGI=PASS; do
+asyncio.run(r.ci_trial(values,Path(sys.argv[2])/"ca.crt",Path(sys.argv[2]),Path(sys.argv[3]),
+    Path(sys.argv[2])/"pkg/usr/bin/caddy",Path(sys.argv[5]),sys.argv[4]))
+' "$PWD/backend/scripts" "$D" "$PWD/backend/app" "$(readlink /proc/self/ns/net)" "$PWD/infra/oci/staging-reuse/Caddyfile.template" | tee "$D/result"
+for marker in R75_ROLE_TLS_BEFORE=3_OF_3_PASS R75_APPLICATION_POOL=2_PHYSICAL_AND_REUSE_PASS R75_ASGI_HEALTH=PASS R75_ROLE_TLS_AFTER=3_OF_3_PASS R75_POOL_CLOSED=PASS R75_CI_REAL_POOL_ASGI=PASS R76_CI_TLS_NEGATIVES=2_OF_2_PASS R76_CI_NEGATIVE_ROUTES=16_OF_16_PASS R76_CI_REAL_POOL_DURING_HTTPS=PASS R76_CI_TRANSPORT_CLEANUP=PASS; do
   grep -Fx "$marker" "$D/result"
 done
