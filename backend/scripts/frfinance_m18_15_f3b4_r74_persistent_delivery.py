@@ -433,9 +433,38 @@ def native_sources(head):
     bootstrap=files.pop(SELF)
     return checked_files(files),bootstrap
 
-def native(mode,head,reference,protected,fresh,receipt_name,receipt_pin,review_digest,approved):
+def read_review_plan(review_digest,plan_json=None,*,stream=None):
+    """Accept only the same canonical digest, never a changed plan.
+
+    The optional CLI input contains review metadata, not credentials.
+    Keep stdin as a TTY for every authorization and password prompt.
+    """
+    req(pin(review_digest),"R74_REVIEW_DIGEST")
+    if plan_json is None:
+        stream=sys.stdin if stream is None else stream
+        print("Cole o JSON completo R71_PLAN (somente o JSON):",flush=True)
+        for _ in range(4):
+            line=stream.readline(MAX_CTL+len("R71_PLAN=")+2)
+            req(line!="","R74_PLAN_INPUT_EOF")
+            if line.strip():break
+        else:raise Blocked("R74_PLAN_INPUT_EMPTY")
+    else:
+        req(type(plan_json) is str,"R74_PLAN_INPUT")
+        line=plan_json
+    req(len(line)<=MAX_CTL+len("R71_PLAN=")+2,"R74_JSON_LIMIT")
+    line=line.strip()
+    if line.startswith("R71_PLAN="):line=line[len("R71_PLAN="):]
+    req(bool(line),"R74_PLAN_INPUT_EMPTY")
+    try:raw=line.encode("ascii")
+    except UnicodeEncodeError:raise Blocked("R74_PLAN_INPUT_ENCODING") from None
+    reviewed=parse(raw)
+    req(type(reviewed) is dict and sha(canonical(reviewed))==review_digest,"R74_REVIEW_DIGEST")
+    return reviewed
+
+def native(mode,head,reference,protected,fresh,receipt_name,receipt_pin,review_digest,approved,*,plan_json=None):
     import getpass,warnings
     files,bootstrap=native_sources(head)
+    reviewed=read_review_plan(review_digest,plan_json)
     import frfinance_m18_15_f3b4_r69_persistent_review as review
     import frfinance_m18_15_f3b4_r70_physical_backup as physical
     import frfinance_m18_15_f3b4_r72_persistent_executor as core
@@ -446,11 +475,6 @@ def native(mode,head,reference,protected,fresh,receipt_name,receipt_pin,review_d
         _,_,evidence=review.bundle_parts(source_bundle,head,sha(source_bundle))
         record=evidence["record"];spec=record["remote"]["spec"]
         req(evidence["receipt_sha256"]==receipt_pin,"R74_RECEIPT")
-        print("Cole o JSON completo R71_PLAN (somente o JSON):",flush=True)
-        line=sys.stdin.readline(MAX_CTL+1).strip()
-        if line.startswith("R71_PLAN="):line=line[len("R71_PLAN="):]
-        reviewed=parse(line.encode("ascii"))
-        req(pin(review_digest) and sha(canonical(reviewed))==review_digest,"R74_REVIEW_DIGEST")
         token=REVIEW_TOKEN if mode=="review" else APPLY_TOKEN+":"+approved
         req(input("Confirme a autorizacao: "+token+"\n").strip()==token,"R74_APPROVAL")
         window=input("Confirme a janela de manutencao: "+WINDOW+"\n").strip()
@@ -561,7 +585,11 @@ def reason(exc):
     return v if re.fullmatch(r"(?:R74|R73|R72|R71|R70|R69|R68|R63|R59|R27|R3|R5|R6|R8|F2B)_[A-Z0-9_]{1,80}",v) else "R74_FAILED"
 def main(args):
     resource.setrlimit(resource.RLIMIT_CORE,(0,0));os.umask(0o077)
-    if len(args)==8 and args[0]=="--native-review":native("review",*args[1:],"-")
+    if len(args)==10 and args[0]=="--native-review" and args[-2]=="--plan-json":
+        native("review",*args[1:-2],"-",plan_json=args[-1])
+    elif len(args)==11 and args[0]=="--native-apply" and args[-2]=="--plan-json":
+        native("apply",*args[1:-2],plan_json=args[-1])
+    elif len(args)==8 and args[0]=="--native-review":native("review",*args[1:],"-")
     elif len(args)==9 and args[0]=="--native-apply":native("apply",*args[1:])
     elif len(args)==4 and args[0]=="--debian":debian(*args[1:])
     elif len(args)==3 and args[0]=="--remote":remote(*args[1:])

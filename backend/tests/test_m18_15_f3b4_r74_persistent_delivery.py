@@ -1,4 +1,5 @@
 import os
+import io
 from pathlib import Path
 import shutil
 import socket
@@ -72,6 +73,38 @@ class Transport(unittest.TestCase):
             run.assert_called_once_with("review",*["x"]*7,"-")
         with patch.object(r.resource,"setrlimit"),patch.object(r.os,"umask"):
             with self.assertRaisesRegex(r.Blocked,"R74_MODE"):r.main(["--apply"])
+    def test_plan_json_argument_keeps_stdin_untouched(self):
+        raw=r.canonical({"apply":"NOT_AUTHORIZED","version":1})
+        digest=r.sha(raw)
+        stream=Mock()
+        self.assertEqual(r.read_review_plan(digest,raw.decode(),stream=stream),r.parse(raw))
+        stream.readline.assert_not_called()
+    def test_plan_input_blank_line_then_plan(self):
+        raw=r.canonical({"apply":"NOT_AUTHORIZED","version":1})
+        stream=io.StringIO("\n \nR71_PLAN="+raw.decode()+"\nAPPROVAL\n")
+        self.assertEqual(r.read_review_plan(r.sha(raw),stream=stream),r.parse(raw))
+        self.assertEqual(stream.readline(),"APPROVAL\n")
+    def test_plan_input_empty_eof_and_digest_mismatch(self):
+        raw=r.canonical({"apply":"NOT_AUTHORIZED","version":1})
+        digest=r.sha(raw)
+        for stream,reason in ((io.StringIO(""),"R74_PLAN_INPUT_EOF"),
+            (io.StringIO("\n\n\n\n"),"R74_PLAN_INPUT_EMPTY")):
+            with self.assertRaisesRegex(r.Blocked,reason):r.read_review_plan(digest,stream=stream)
+        for value,reason in (("","R74_PLAN_INPUT_EMPTY"),("x"*(r.MAX_CTL+100),"R74_JSON_LIMIT"),
+            ('{"apply":"AUTHORIZED","version":1}',"R74_REVIEW_DIGEST"),
+            ('{"apply": "NOT_AUTHORIZED","version":1}',"R74_CANONICAL")):
+            with self.assertRaisesRegex(r.Blocked,reason):r.read_review_plan(digest,value)
+    def test_native_plan_json_cli_shape(self):
+        with patch.object(r.resource,"setrlimit"),patch.object(r.os,"umask"),patch.object(r,"native") as run:
+            r.main(["--native-review",*["x"]*7,"--plan-json","{}"])
+            run.assert_called_once_with("review",*["x"]*7,"-",plan_json="{}")
+            run.reset_mock()
+            r.main(["--native-apply",*["x"]*8,"--plan-json","{}"])
+            run.assert_called_once_with("apply",*["x"]*8,plan_json="{}")
+            run.reset_mock()
+            with self.assertRaisesRegex(r.Blocked,"R74_MODE"):
+                r.main(["--remote","x","x","--plan-json","{}"])
+            run.assert_not_called()
     def test_real_age_roundtrip_and_role_nonce_rejection(self):
         self.assertIsNotNone(shutil.which("age"))
         self.assertIsNotNone(shutil.which("age-keygen"))
