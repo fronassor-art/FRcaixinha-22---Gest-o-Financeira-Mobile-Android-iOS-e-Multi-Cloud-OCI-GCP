@@ -18,7 +18,7 @@ P4_HOOKS = {
         "ec9e2fc1df5d1f536b327883191db015ec7d7a7ec7708d8a00b73c9925340b46",
         "f21afbd01ae17f70d75472b69c1054dbac4abaca87f911ea0e4c16e7ff53a44c"],
     "APT::Update::Pre-Invoke": ["fef1fac1fbf5323bf5732781bb45acf7a34c2c954341050f768b2af05f29ed6a"],
-    "APT::Update::Pre-Invoke::": ["7bd5cff978d24b6b4d1981c72e105d93f3ff29b3ed6996921d09df9fbbf9bf5a5"],
+    "APT::Update::Pre-Invoke::": ["7bd5cff978d24b6b4d1981c72e105d93f3ff29b3ed6996921d09df9fbf9bf5a5"],
     "DPkg::Post-Invoke": ["273bfdb776341f219a619a21110d8ed550fac2d2e39428e0355de9df47f49621"],
     "DPkg::Post-Invoke::": [
         "778fc8476ef1432852b401b7f3a77da83cc4c14080e014676092f026e6947843",
