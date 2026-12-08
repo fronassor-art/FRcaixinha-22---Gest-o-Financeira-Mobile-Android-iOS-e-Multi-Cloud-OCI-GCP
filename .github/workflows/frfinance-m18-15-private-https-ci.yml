@@ -468,6 +468,9 @@ jobs:
       - name: R59 authorized source installation and separate rollback (disposable fixture)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r59_source_executor.py -v
 
+      - name: R69 persistent candidate review and rollback capacity (no apply)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r69_persistent_review.py -v
+
       - name: R65 three-frame challenge-bound transport contract (offline only)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r65_transport_contract.py -v
 
