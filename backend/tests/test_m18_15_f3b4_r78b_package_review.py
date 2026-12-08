@@ -2,7 +2,10 @@
 import copy
 from pathlib import Path
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/"backend/scripts"))
@@ -42,6 +45,79 @@ class Package(unittest.TestCase):
                     self.sim.replace("[arm64]","[amd64]"),self.sim.replace(self.version,"1.0")):
             with self.subTest(raw=raw),self.assertRaises(b.Blocked):
                 b.simulation(raw,self.version)
+
+    def test_simulation_precise_fail_closed_diagnostics(self):
+        cases=[
+            (self.sim+"Remv libc6 [1]\n","SIM_REMOVAL"),
+            (self.sim+"Inst libnew (1.0 Ubuntu [arm64])\n","SIM_EXTRA_ACTIONS"),
+            (self.sim.split("Conf ")[0],"SIM_ACTION_COUNT"),
+            (self.sim.replace("Inst caddy (","Inst caddy [1] ("),"SIM_ACTION"),
+            (self.sim.replace("[arm64]","[amd64]"),"SIM_ARCH"),
+            (self.sim.replace("0 upgraded","1 upgraded"),"SIM_SUMMARY"),
+            ("x"*131073,"SIM_OUTPUT"),
+        ]
+        for raw,reason in cases:
+            with self.subTest(reason=reason),self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_"+reason+"$"):
+                b.simulation(raw,self.version)
+
+    def test_isolated_simulation_uses_real_status_and_only_simulate(self):
+        with tempfile.TemporaryDirectory() as d:
+            work=Path(d);apt=work/"apt";apt.mkdir();snapshot=apt/"status";snapshot.touch()
+            status=b"Package: libc6\nStatus: install ok installed\n\n"
+            def command(args,**kw):
+                self.assertEqual(snapshot.read_bytes(),status)
+                self.assertEqual(args,["apt-get","-s","--no-install-recommends","--no-remove",
+                    "-o","Debug::NoLocking=true","install","caddy="+self.version])
+                self.assertEqual(kw,{"env":{"LC_ALL":"C","APT_CONFIG":str(apt/"apt.conf"),
+                    "HOME":str(work)},"limit":60})
+                return self.sim
+            f1=SimpleNamespace(BASE_ENV={"LC_ALL":"C"},command=Mock(side_effect=command))
+            r8=SimpleNamespace(regular=lambda p,limit:p.read_bytes())
+            self.assertEqual(b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version),
+                self.obs["simulation"])
+            f1.command.assert_called_once()
+
+    def test_simulation_command_and_status_errors_are_distinct_and_redacted(self):
+        with tempfile.TemporaryDirectory() as d:
+            work=Path(d);apt=work/"apt";apt.mkdir();snapshot=apt/"status";snapshot.touch()
+            status=b"Package: libc6\nStatus: install ok installed\n\n"
+            r8=SimpleNamespace(regular=lambda p,limit:p.read_bytes())
+            f1=SimpleNamespace(BASE_ENV={},command=Mock(side_effect=RuntimeError("private-data")))
+            with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_APT_COMMAND$"):
+                b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
+            with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_STATUS_SNAPSHOT$"):
+                b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
+            self.assertEqual(f1.command.call_count,1)
+            snapshot.write_bytes(b"")
+            def mutate(*args,**kwargs):
+                snapshot.write_bytes(b"unexpected");return self.sim
+            f1.command=Mock(side_effect=mutate)
+            with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_STATUS_DRIFT$"):
+                b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
+
+    def test_failed_review_cleans_and_reattests_before_propagating(self):
+        for fail in (False,True):
+            with self.subTest(fail=fail):
+                work=Path(tempfile.mkdtemp(prefix="frfinance-r78b1-package-",dir="/tmp"))
+                (work/"temporary").write_bytes(b"data")
+                def attest():
+                    self.assertFalse(work.exists())
+                    if fail:raise RuntimeError("drift")
+                post=Mock(side_effect=attest)
+                reason="HOST_AFTER" if fail else "SIM_EXTRA_ACTIONS"
+                with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_"+reason+"$"):
+                    with b.temporary_package_review(work,lambda _:[("/",None,None)],post):
+                        raise b.Diagnostic("R78B1_DIAG_SIM_EXTRA_ACTIONS")
+                post.assert_called_once()
+                self.assertFalse(work.exists())
+
+    def test_new_diagnostics_cross_both_relays_but_raw_data_does_not(self):
+        for hop in ("SSH","RELAY"):
+            reason="R78B1_DIAG_SIM_APT_COMMAND"
+            with self.assertRaisesRegex(b.Diagnostic,"^"+reason+"$"):
+                b.classify_reply(hop,1,b.canonical({"reason":reason}),b"private-data")
+            with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_"+hop+"_EXIT$"):
+                b.classify_reply(hop,1,b.canonical({"reason":"private-data"}),b"")
 
     def test_dpkg_no_caddy_or_pending(self):
         raw=b"Package: libc6\nStatus: install ok installed\n\n"

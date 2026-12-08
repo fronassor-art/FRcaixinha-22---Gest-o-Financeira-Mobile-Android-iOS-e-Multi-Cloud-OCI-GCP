@@ -61,6 +61,8 @@ APPROVAL="AUTORIZO_R78B1_REVISAO_PACOTE_TEMPORARIO_SEM_INSTALAR"
 LIMIT=4*1024*1024
 STAGES=frozenset("R78B1_DIAG_"+x for x in (
     "HOST_BEFORE","PACKAGE","DEPENDENCY_SIMULATION","CONFIG_REVIEW","HOST_AFTER","REMOTE","DEBIAN","NATIVE",
+    "SIM_STATUS_SNAPSHOT","SIM_APT_COMMAND","SIM_OUTPUT","SIM_REMOVAL","SIM_EXTRA_ACTIONS",
+    "SIM_ACTION_COUNT","SIM_ACTION","SIM_ARCH","SIM_SUMMARY","SIM_STATUS_DRIFT",
     "REMOTE_BOOTSTRAP","REMOTE_IDENTITY","REMOTE_STAGE","REMOTE_CLEANUP","REMOTE_RECEIPT",
     "SSH_CUSTODY","SSH_LOCATOR","SSH_RECEIPT","RELAY_RECEIPT",
     *(hop+"_"+reason for hop in ("SSH","RELAY") for reason in (
@@ -190,19 +192,64 @@ TARGETS=("/etc/caddy/Caddyfile","/etc/systemd/system/caddy.service",
 CONTROL_NAMES=frozenset(("control","md5sums","conffiles","preinst","postinst","prerm","postrm","triggers","config","templates"))
 
 def simulation(raw,version):
-    req(type(raw) is str and len(raw)<=128*1024 and re.fullmatch(VERSION_RE,version),"R78B1_SIM_SCOPE")
-    # Only one new package, no removals, no upgrades or configuration of
-    # another package. A new dependency requires a new independently reviewed
-    # signed package set, not a relaxed resolver.
+    with stage("SIM_OUTPUT"):
+        req(type(raw) is str and len(raw)<=128*1024 and re.fullmatch(VERSION_RE,version),"R78B1_SIM_SCOPE")
+    # Keep the exact original acceptance rule; finite codes disclose no
+    # package names, solver output, host paths or credentials.
     lines=[x for x in raw.splitlines() if x.startswith(("Inst ","Conf ","Remv ","Purg "))]
-    req(len(lines)==2,"R78B1_SIM_ACTIONS")
+    with stage("SIM_REMOVAL"):
+        req(not any(x.startswith(("Remv ","Purg ")) for x in lines),"R78B1_SIM_REMOVAL")
+    with stage("SIM_EXTRA_ACTIONS"):
+        req(len(lines)<=2,"R78B1_SIM_EXTRA")
+    with stage("SIM_ACTION_COUNT"):
+        req(len(lines)==2,"R78B1_SIM_ACTIONS")
     for verb,line in zip(("Inst","Conf"),lines):
-        req(re.fullmatch(verb+r" caddy(?:\:arm64)? \("+re.escape(version)+r" [^\r\n]+\)",line),
-            "R78B1_SIM_ACTION")
-        req("[arm64]" in line,"R78B1_SIM_ARCH")
-    summary=re.findall(r"(?m)^0 upgraded, 1 newly installed, 0 to remove and [0-9]+ not upgraded\.$",raw)
-    req(len(summary)==1,"R78B1_SIM_SUMMARY")
+        with stage("SIM_ACTION"):
+            req(re.fullmatch(verb+r" caddy(?:\:arm64)? \("+re.escape(version)+r" [^\r\n]+\)",line),
+                "R78B1_SIM_ACTION")
+        with stage("SIM_ARCH"):
+            req("[arm64]" in line,"R78B1_SIM_ARCH")
+    with stage("SIM_SUMMARY"):
+        summary=re.findall(r"(?m)^0 upgraded, 1 newly installed, 0 to remove and [0-9]+ not upgraded\.$",raw)
+        req(len(summary)==1,"R78B1_SIM_SUMMARY")
     return ["INSTALL_CADDY_ONLY","CONFIGURE_CADDY_ONLY"]
+
+
+def simulate_dependencies(f1,r8,work,status,status_pin,ver):
+    # The only APT verb is -s install with the existing isolated signed indexes.
+    # No new repositories, dependency downloads, host APT writes or transactions.
+    apt=work/"apt";snapshot=apt/"status"
+    with stage("SIM_STATUS_SNAPSHOT"):
+        req(snapshot.resolve(strict=True)==snapshot and
+            r8.regular(snapshot,32*1024*1024)==b"","R78B1_STATUS_SNAPSHOT")
+        snapshot.write_bytes(status)
+    env=dict(f1.BASE_ENV,APT_CONFIG=str(apt/"apt.conf"),HOME=str(work))
+    with stage("SIM_APT_COMMAND"):
+        out=f1.command(["apt-get","-s","--no-install-recommends","--no-remove",
+            "-o","Debug::NoLocking=true","install","caddy="+ver],env=env,limit=60)
+    actions=simulation(out,ver)
+    with stage("SIM_STATUS_DRIFT"):
+        req(sha(r8.regular(snapshot,32*1024*1024))==status_pin,"R78B1_STATUS_DRIFT")
+    return actions
+
+
+@contextlib.contextmanager
+def temporary_package_review(work,mount_rows,postcheck):
+    try:
+        yield
+    finally:
+        with stage("REMOTE_CLEANUP"):
+            req(work.resolve(strict=True)==work and work.parent==Path("/tmp")
+                and work.name.startswith("frfinance-r78b1-package-"),"R78B1_TEMP_SCOPE")
+            rows=mount_rows(Path("/proc/self/mountinfo").read_text())
+            req(rows and not any(p==str(work) or p.startswith(str(work)+"/") for p,_,_ in rows),"R78B1_MOUNT")
+            shutil.rmtree(work)
+            req(not os.path.lexists(work),"R78B1_TEMP_REMAINS")
+        # Even a failed resolver must reobserve preservation. Cleanup or
+        # host drift overrides the original error; neither yields a receipt.
+        with stage("HOST_AFTER"):
+            postcheck()
+
 
 def status_absent(raw):
     req(type(raw) is bytes and 0<len(raw)<=32*1024*1024,"R78B1_DPKG_STATUS")
@@ -248,8 +295,14 @@ def review_host(guard,files,ev,extra):
         targets=targets_snapshot(r8)
         tmp=os.statvfs("/tmp")
         req(tmp.f_bavail*tmp.f_frsize>=2*1024**3 and shutil.rmtree.avoids_symlink_attacks,"R78B1_TEMP_CAPACITY")
+    def postcheck():
+        after=r75.host_state(guard,files,ev);guard.check()
+        req(after==before and targets_snapshot(r8)==targets
+            and sha(r8.regular(Path("/var/lib/dpkg/status"),32*1024*1024))==status_pin
+            and not any(p.name.startswith("frfinance-r78b1-package-") for p in Path("/tmp").iterdir()),
+            "R78B1_HOST_DRIFT")
     work=Path(tempfile.mkdtemp(prefix="frfinance-r78b1-package-",dir="/tmp"))
-    try:
+    with temporary_package_review(work,mount_rows,postcheck):
         with stage("PACKAGE"):
             work.chmod(0o711)
             old_mask=os.umask(0o022)
@@ -288,35 +341,14 @@ def review_host(guard,files,ev,extra):
             req(default.resolve(strict=True)==default,"R78B1_VENDOR_CONFIG")
             package["vendor_config_sha256"]=sha(r8.regular(default,128*1024))
         with stage("DEPENDENCY_SIMULATION"):
-            # Original signed repository indexes, isolated APT configuration
-            # and a snapshot of real status. The only verb is -s install.
-            # No actual dependency download or dpkg transaction.
-            apt=work/"apt";snapshot=apt/"status"
-            req(snapshot.is_file() and snapshot.stat().st_size==0,"R78B1_STATUS_SNAPSHOT")
-            snapshot.write_bytes(status)
-            env=dict(f1.BASE_ENV,APT_CONFIG=str(apt/"apt.conf"),HOME=str(work))
-            out=f1.command(["apt-get","-s","--no-install-recommends","--no-remove",
-                "-o","Debug::NoLocking=true","install","caddy="+ver],env=env,limit=60)
-            actions=simulation(out,ver)
-            req(sha(r8.regular(snapshot,32*1024*1024))==status_pin,"R78B1_STATUS_DRIFT")
+            actions=simulate_dependencies(f1,r8,work,status,status_pin,ver)
         with stage("CONFIG_REVIEW"):
             req(blob(extra["Caddyfile"])==EXTRA["Caddyfile"][1]
                 and blob(extra["api.service.template"])==EXTRA["api.service.template"][1],"R78B1_TEMPLATE")
             guard.check()
-    finally:
-        with stage("REMOTE_CLEANUP"):
-            req(work.resolve(strict=True)==work and work.parent==Path("/tmp")
-                and work.name.startswith("frfinance-r78b1-package-"),"R78B1_TEMP_SCOPE")
-            rows=mount_rows(Path("/proc/self/mountinfo").read_text())
-            req(rows and not any(p==str(work) or p.startswith(str(work)+"/") for p,_,_ in rows),"R78B1_MOUNT")
-            shutil.rmtree(work)
-    with stage("HOST_AFTER"):
-        after=r75.host_state(guard,files,ev);guard.check()
-        req(after==before and targets_snapshot(r8)==targets
-            and sha(r8.regular(Path("/var/lib/dpkg/status"),32*1024*1024))==status_pin,
-            "R78B1_HOST_DRIFT")
-        return {"host_witness_sha256":sha(canonical(before)),"dpkg_status_sha256":status_pin,
-            "package":package,"simulation":actions,"target_states":targets}
+    return {"host_witness_sha256":sha(canonical(before)),"dpkg_status_sha256":status_pin,
+        "package":package,"simulation":actions,"target_states":targets}
+
 
 def validate_observed(observed):
     req(type(observed) is dict and set(observed)=={"host_witness_sha256","dpkg_status_sha256",
