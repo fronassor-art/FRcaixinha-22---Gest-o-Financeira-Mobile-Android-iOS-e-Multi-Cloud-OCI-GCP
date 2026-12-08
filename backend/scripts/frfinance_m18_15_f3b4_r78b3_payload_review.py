@@ -1372,6 +1372,19 @@ def p3_path(path):
     if parts[0] in P3_ALIASES:parts[0]=P3_ALIASES[parts[0]]
     return "/"+"/".join(parts)
 
+def p3_link_target(archive_path,target):
+    req(type(target) is str and re.fullmatch(r"[A-Za-z0-9_.+@:/%-]{1,512}",target)
+        and not target.startswith("//"),"P3_LINK_TARGET")
+    parts=[] if target.startswith("/") else archive_path[1:].split("/")[:-1]
+    for piece in target.split("/"):
+        if piece in ("","."):continue
+        if piece=="..":
+            req(bool(parts),"P3_LINK_ESCAPE")
+            parts.pop()
+        else:parts.append(piece)
+    req(bool(parts),"P3_LINK_ROOT")
+    return p3_path("/"+"/".join(parts))
+
 def p3_manifest(raw):
     req(type(raw) is str and 0<len(raw.encode())<=1024*1024,"P3_MANIFEST_SIZE")
     rows={}
@@ -1393,6 +1406,7 @@ def p3_manifest(raw):
         req(path not in rows and len(rows)<2048,"P3_DUP_PATH")
         rows[path]={"kind":{"d":"DIRECTORY","-":"REGULAR","l":"SYMLINK"}[kind],
                     "archive_path":rawpath}
+        if kind=="l":rows[path]["target"]=p3_link_target(rawpath,target)
     req(rows and any(x["kind"]!="DIRECTORY" for x in rows.values()),"P3_EMPTY_PAYLOAD")
     for path,row in rows.items():
         for parent in Path(path).parents:
