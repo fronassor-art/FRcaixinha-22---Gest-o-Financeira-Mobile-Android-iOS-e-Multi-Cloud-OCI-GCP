@@ -142,7 +142,7 @@ def no_mounts(work, r8):
         req(target != prefix and not target.startswith(prefix + "/"), "R67_WORK_MOUNT_LEAK")
 
 
-def run_overlay(frames, expected, lock):
+def run_overlay(frames, expected, lock, progress=lambda _:None):
     req(lock == LOCK, "R67_LOCK")
     raw = pack(frames, expected)
     delivery.prior_absent(owned=lock)
@@ -157,7 +157,9 @@ def run_overlay(frames, expected, lock):
                 "/usr/bin/python3", "-I", "-B", "-S", str(Path(__file__).resolve()),
                 "--namespace-worker", c.digest(raw), str(work),
                 os.readlink("/proc/self/ns/net"), os.readlink("/proc/self/ns/mnt")]
+            progress("WORKER_START")
             rc, out = b.run(argv, payload=raw, env=r8.ENV, limit=65536, timeout=600)
+            progress("WORKER_RETURNED")
             worker_result(rc, out)
         finally:
             no_mounts(work, r8)
@@ -166,6 +168,7 @@ def run_overlay(frames, expected, lock):
     finally:
         old.preservation(r8, state)
         delivery.prior_absent(owned=lock)
+    progress("OVERLAY_CLEANED")
     return RESULT
 
 
@@ -187,7 +190,7 @@ def stage_guard(lock):
     old.tool_custody(old.KEYGEN)
 
 
-def serve(head, captures, hashes, lock, fd, write_offer):
+def serve(head, captures, hashes, lock, fd, write_offer, progress=lambda _:None):
     """Invoked once by future pinned, authenticated outer delivery.
 
     No receipt: outer staging and lock removal must still be verified.
@@ -205,9 +208,11 @@ def serve(head, captures, hashes, lock, fd, write_offer):
         write_offer(old.offer(captures["reference"], head, expected["nonce"], recipient))
         frames, changed = receiver.receive(old.AGE, fd, identity, env)
         req(bool(changed), "R67_CHANGE_SCOPE")
+        progress("RECEIVED")
     req(not Path(tmp).exists(), "R67_IDENTITY_CLEANUP")
+    progress("IDENTITY_CLEANED")
     with contextlib.redirect_stdout(sys.stderr):
-        result = run_overlay(frames, expected, lock)
+        result = run_overlay(frames, expected, lock, progress)
     delivery.prior_absent(owned=lock)
     req(result == RESULT, "R67_SUPERVISOR_RESULT")
     return result

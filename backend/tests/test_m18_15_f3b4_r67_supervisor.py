@@ -87,9 +87,13 @@ class SupervisorTests(unittest.TestCase):
              patch.object(r,"no_mounts",side_effect=r.b.Blocked("LEAK") if leak else None) as mounts, \
              patch.object(r.shutil,"rmtree") as remove:
             path.side_effect=lambda value:work if value==str(work) else Path(value)
+            events=[]
             if worker_error or leak or drift:
-                with self.assertRaises(r.b.Blocked):r.run_overlay(self.frames,self.expected,r.LOCK)
-            else:self.assertEqual(r.run_overlay(self.frames,self.expected,r.LOCK),r.RESULT)
+                with self.assertRaises(r.b.Blocked):r.run_overlay(self.frames,self.expected,r.LOCK,events.append)
+                self.assertNotIn("OVERLAY_CLEANED",events)
+            else:
+                self.assertEqual(r.run_overlay(self.frames,self.expected,r.LOCK,events.append),r.RESULT)
+                self.assertEqual(events,["WORKER_START","WORKER_RETURNED","OVERLAY_CLEANED"])
             self.assertEqual(preserve.call_args.args,(r8,"before"))
             mounts.assert_called_once_with(work,r8)
             if leak:remove.assert_not_called()

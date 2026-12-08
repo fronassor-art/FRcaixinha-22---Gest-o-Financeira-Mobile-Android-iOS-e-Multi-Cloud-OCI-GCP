@@ -224,4 +224,32 @@ sys.exit(1)
 
 
 
+    def test_real_result_eof_retains_exit_and_remote_phase(self):
+        cases=(
+            (b"FRFINANCE_R68_PHASE=OFFER_SENT\nFRFINANCE_R68_PHASE=RECEIVED\n"
+             b"FRFINANCE_R68_PHASE=WORKER_START\nclient_loop: send disconnect: Broken pipe\n",
+             255,"R68_SSH_EOF_RC255_WORKER_START_PIPE"),
+            (b"FRFINANCE_R68_PHASE=WORKER_RETURNED\nFRFINANCE_R68_FAILURE=R67_WORKER_COMPOSE_R66_RESTORE\n",
+             1,"R67_WORKER_COMPOSE_R66_RESTORE"),
+            (b"FRFINANCE_R68_PHASE=STAGE_CLEANED\n",0,"R68_SSH_EOF_RC0_STAGE_CLEANED_UNKNOWN"),
+            (b"x"*100000+b"FRFINANCE_R68_PHASE=RECEIPT_SENT\n"
+             b"private SQL SECRET\nFRFINANCE_R68_PHASE=RECEIVED\n",1,"R68_SSH_EOF_RC1_RECEIVED_UNKNOWN"),
+        )
+        fixture="import os,sys;os.write(2,bytes.fromhex(sys.argv[1]));sys.exit(int(sys.argv[2]))"
+        for logs,rc,reason in cases:
+            # Avoid platform argv limits while still flooding stderr beyond pipe capacity.
+            if len(logs)>65536:
+                argv=[sys.executable,"-B","-c","import os,sys;os.write(2,b'x'*100000);os.write(2,bytes.fromhex(sys.argv[1]));sys.exit(1)",logs[100000:].hex()]
+            else:argv=[sys.executable,"-B","-c",fixture,logs.hex(),str(rc)]
+            with r.observed_process(argv) as child:
+                with self.assertRaisesRegex(r.Blocked,"^"+reason+"$"):
+                    r.terminal(self.w,child,"SSH",timeout=10)
+
+    def test_observed_process_nonzero_never_accepts_receipt(self):
+        raw=r.receipt(self.p,r.sha(self.raw),"e"*64)
+        fixture="import os,sys;os.write(1,bytes.fromhex(sys.argv[1]));sys.exit(1)"
+        with r.observed_process([sys.executable,"-B","-c",fixture,raw.hex()]) as child:
+            with self.assertRaisesRegex(r.Blocked,"R68_REMOTE_RESULT"):
+                r.result(self.w,child,self.p,r.sha(self.raw),"e"*64,"SSH")
+
 if __name__=="__main__":unittest.main()

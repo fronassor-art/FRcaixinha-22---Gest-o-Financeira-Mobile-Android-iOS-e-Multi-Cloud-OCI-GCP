@@ -46,3 +46,13 @@ frame, falha interna no staging OCI e pós-recibo nativo. Nenhum retry.
 Testes reais de subprocesso com input fechado, erro sanitizado, ausência de
 frame, recibo indevido e status incoerente. Sem operação real ou dados de clientes.
 Causa interna OCI ainda não demonstrada; requer prova operacional separada.
+
+## EOF sem recibo após oferta e três cifrados (auditoria OCI)
+Operador: VM ativa, sem resíduos PG/workspace, 11,1 GiB disponíveis; journal
+kernel sem linhas e dois eventos de desconexão SSH. Não prova causa interna.
+R68 recolhe exit real antes de classificar EOF e drena stderr concorrentemente
+com memória limitada, sem logs brutos; somente fases fixas e razões restritas.
+R67 indica recepção verificada, limpeza da identidade, início/retorno do worker
+privado e preservação; staging/recibo continuam exigidos, sem aceite via stderr.
+Testes com subprocessos, inundação stderr, EOF, rc 255/1/0 e recibo inválido.
+Sem alteração de SQL, retry, promoção, configuração OCI ou banco autoritativo.

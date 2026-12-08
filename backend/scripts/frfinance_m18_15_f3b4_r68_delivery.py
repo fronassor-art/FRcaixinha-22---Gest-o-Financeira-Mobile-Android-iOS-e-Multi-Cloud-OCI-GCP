@@ -17,7 +17,10 @@ import re
 import resource
 import shlex
 import stat
+import subprocess
 import sys
+import threading
+import select
 import time
 
 BASE="008197b96d0ba00dd3a4f40349720ddc2cc214cf"
@@ -65,7 +68,7 @@ PINS={
     "frfinance_m18_15_f3b4_r63_fresh_compose.py":"7af2c05110cdb597d03eb9546e0ba39f324e8103",
     "frfinance_m18_15_f3b4_r65_transport_contract.py":"5bbe9a74ca708e550c44dc8411597eb4ebc5c38b",
     "frfinance_m18_15_f3b4_r66_encrypted_session.py":"df0ee0f5599c1cc73d1183788c91f7ff179bfa10",
-    "frfinance_m18_15_f3b4_r67_supervisor.py":"1c07062246373acc6b8a0ad4250cd6be4197c5fd",
+    "frfinance_m18_15_f3b4_r67_supervisor.py":"25b4ab9ef54ca25f18c494e3b07b7259213482e5",
     "frfinance_m18_15_f3b4_r9.py":"5d56c39249a1852e13f36761b816a27539c409cb",
     "frfinance_m18_15_private_https_ci.py":"97a40e5b3bb765e32fe0b03a78d619b1ad67ff25",
 }
@@ -191,12 +194,121 @@ def read_offer(w,fd,capture,head,phase):
         and parts[2]!="0"*64 and w["RECIPIENT"].fullmatch(parts[3]),"R68_OFFER_BINDING")
     return raw,parts[2],parts[3]
 
+TRACE_PHASES=("ENTER","BUNDLE_VERIFIED","STAGED","OFFER_SENT","RECEIVED",
+    "IDENTITY_CLEANED","WORKER_START","WORKER_RETURNED","OVERLAY_CLEANED",
+    "STAGE_CLEANED","RECEIPT_SENT")
+TRACE_PREFIX=b"FRFINANCE_R68_PHASE="
+TRACE_FAILURE=b"FRFINANCE_R68_FAILURE="
+
+def remote_trace(phase):
+    req(phase in TRACE_PHASES,"R68_TRACE_PHASE")
+    try:os.write(2,TRACE_PREFIX+phase.encode("ascii")+b"\n")
+    except OSError:pass # diagnostics only; the stdout receipt remains mandatory
+
+def remote_trace_failure(exc):
+    try:os.write(2,TRACE_FAILURE+safe_reason(exc).encode("ascii")+b"\n")
+    except OSError:pass
+
+class SSHTrace:
+    """Drain stderr concurrently, retain only fixed markers and classifications.
+
+    Never write raw SSH logs, arguments, database output or archive bytes to
+    disk, stdout or the caller. Oversized lines are discarded in their entirety.
+    """
+    def __init__(self,fd):
+        self.fd=fd;self.phase="NONE";self.cause="UNKNOWN";self.failure=None
+        self.pending=b"";self.discard=False;self.stop=threading.Event()
+        self.thread=threading.Thread(target=self.read,daemon=True)
+        self.thread.start()
+
+    def line(self,line):
+        if line.startswith(TRACE_PREFIX):
+            value=line[len(TRACE_PREFIX):].decode("ascii","replace")
+            if value in TRACE_PHASES and (self.phase=="NONE" or
+                    TRACE_PHASES.index(value)>TRACE_PHASES.index(self.phase)):
+                self.phase=value
+        elif line.startswith(TRACE_FAILURE):
+            value=line[len(TRACE_FAILURE):].decode("ascii","replace")
+            if self.failure is None and SAFE_CODE.fullmatch(value):self.failure=value
+        else:
+            lower=line.lower()
+            for pattern,code in (
+                (rb"^(?:client_loop: |read: |write: |ssh: |connection )[^\r\n]*connection reset(?: by peer)?\.?$","RESET"),
+                (rb"^(?:client_loop: |write: )[^\r\n]*broken pipe\.?$","PIPE"),
+                (rb"^(?:ssh: |connection to |timeout, server )[^\r\n]*(?:timed out|not responding)\.?$","TIMEOUT"),
+                (rb"^connection [^\r\n]*closed by remote host\.?$","CLOSED"),
+                (rb"^host key verification failed\.?$","HOSTKEY"),
+                (rb"^[^\r\n]*: permission denied \(publickey[^\r\n]*$","AUTH"),
+            ):
+                if re.fullmatch(pattern,lower):
+                    self.cause=code;break
+
+    def feed(self,chunk):
+        parts=chunk.split(b"\n")
+        for i,part in enumerate(parts):
+            if not self.discard:
+                if len(self.pending)+len(part)>8192:
+                    self.pending=b"";self.discard=True
+                else:self.pending+=part
+            if i!=len(parts)-1:
+                if not self.discard:self.line(self.pending.rstrip(b"\r"))
+                self.pending=b"";self.discard=False
+
+    def read(self):
+        try:
+            while not self.stop.is_set():
+                if not select.select([self.fd],[],[],.2)[0]:continue
+                chunk=os.read(self.fd,8192)
+                if not chunk:
+                    if self.pending and not self.discard:self.line(self.pending.rstrip(b"\r"))
+                    return
+                self.feed(chunk)
+        except (OSError,ValueError):return
+
+    def finish(self):
+        self.thread.join(2)
+        if self.thread.is_alive():
+            self.stop.set();self.thread.join(1)
+
+    def reason(self,rc):
+        if self.failure is not None:return self.failure
+        status=("UNKNOWN" if rc is None else
+            "SIG"+str(-rc) if rc<0 else "RC"+str(rc))
+        return "R68_SSH_EOF_"+status+"_"+self.phase+"_"+self.cause
+
+@contextlib.contextmanager
+def observed_process(argv):
+    """Same pipe custody as R6; concurrent bounded stderr classification."""
+    p=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,bufsize=0)
+    trace=SSHTrace(p.stderr.fileno());p.r68_trace=trace
+    try:yield p
+    finally:
+        try:
+            if p.stdin and not p.stdin.closed:
+                try:p.stdin.close()
+                except BrokenPipeError:pass
+            if p.poll() is None:
+                p.terminate()
+                try:p.wait(timeout=15)
+                except subprocess.TimeoutExpired:p.kill();p.wait(timeout=15)
+        finally:
+            trace.finish()
+            p.stdout.close();p.stderr.close()
+
 def terminal(w,child,phase,timeout=1200):
     """Drain exactly one terminal frame and reap its sender before classifying."""
     end=time.monotonic()+timeout;fd=child.stdout.fileno()
     try:got=w["line"](fd,end,limit=4096)
     except w["Blocked"] as exc:
-        if str(exc)=="R6_EOF":raise Blocked("R68_"+phase+"_RESULT_EOF") from None
+        if str(exc)=="R6_EOF":
+            trace=getattr(child,"r68_trace",None)
+            if phase=="SSH" and trace is not None:
+                try:rc=child.wait(timeout=max(.01,min(10,end-time.monotonic())))
+                except subprocess.TimeoutExpired:rc=None
+                trace.finish()
+                raise Blocked(trace.reason(rc)) from None
+            raise Blocked("R68_"+phase+"_RESULT_EOF") from None
         raise
     w["eof"](fd,end)
     rc=child.wait(timeout=max(.01,end-time.monotonic()))
@@ -249,7 +361,7 @@ def relay_packets(w,in_fd,out_fd):
     w["eof"](in_fd,end)
 
 def relay(w,argv,raw,p,digest,in_fd,out_fd):
-    with w["process"](argv) as child:
+    with observed_process(argv) as child:
         w["write_all"](child.stdin.fileno(),w["initial"](raw),time.monotonic()+60)
         offered,nonce,_=read_offer(w,child.stdout.fileno(),p["captures"]["reference"],p["source_head"],"SSH")
         w["write_all"](out_fd,offered,time.monotonic()+30)
@@ -290,12 +402,15 @@ def remote(head,digest):
     req(os.geteuid()==0 and platform.machine()=="aarch64"
         and "VERSION_CODENAME=noble" in Path("/etc/os-release").read_text().splitlines()
         and not sys.stdin.isatty() and not sys.stdout.isatty(),"R68_REMOTE_ENV")
+    remote_trace("ENTER")
     fd=sys.stdin.fileno()
     files,p=decode(read_initial(fd),head,digest)
+    remote_trace("BUNDLE_VERIFIED")
     w,old=wire(files)
     out=sys.stdout.fileno()
     offered=[]
     def run(code):
+        remote_trace("STAGED")
         sys.path.insert(0,str(code))
         import importlib
         supervisor=importlib.import_module(SUPERVISOR)
@@ -304,18 +419,21 @@ def remote(head,digest):
             nonce,_=supervisor.old.parse_offer(raw,p["captures"]["reference"],head)
             offered.append(nonce)
             w["write_all"](out,raw,time.monotonic()+30)
+            remote_trace("OFFER_SENT")
         with contextlib.redirect_stdout(sys.stderr):
-            value=supervisor.serve(head,p["captures"],p["frame_sha256"],LOCK,fd,offer)
+            value=supervisor.serve(head,p["captures"],p["frame_sha256"],LOCK,fd,offer,remote_trace)
         req(value==RESULT and len(offered)==1,"R68_SUPERVISOR_RESULT")
         return value
     try:
         req(stage(files,old,run)==RESULT,"R68_STAGE_RESULT")
         old["prior_absent"]()
+        remote_trace("STAGE_CLEANED")
     except BrokenPipeError:
         raise Blocked("R68_ORACLE_STAGE_BROKEN_PIPE") from None
     try:w["write_all"](out,receipt(p,digest,offered[0]),time.monotonic()+30)
     except BrokenPipeError:
         raise Blocked("R68_ORACLE_RECEIPT_PIPE") from None
+    remote_trace("RECEIPT_SENT")
 
 def ssh_argv(w,old,dest,files,bootstrap,head,digest):
     # Retain R6 exact key, known_hosts and forwarding policy; replace only
@@ -573,6 +691,7 @@ if __name__=="__main__":
         # Only bounded protocol codes, no remote traceback, secrets or raw stderr.
         mode=sys.argv[1] if len(sys.argv)>1 else ""
         if mode in ("--remote","--debian"):
+            if mode=="--remote":remote_trace_failure(exc)
             try:
                 sys.__stdout__.buffer.write(failure_frame(exc));sys.__stdout__.buffer.flush()
             except (OSError,ValueError):pass
