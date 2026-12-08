@@ -56,3 +56,14 @@ R67 indica recepção verificada, limpeza da identidade, início/retorno do work
 privado e preservação; staging/recibo continuam exigidos, sem aceite via stderr.
 Testes com subprocessos, inundação stderr, EOF, rc 255/1/0 e recibo inválido.
 Sem alteração de SQL, retry, promoção, configuração OCI ou banco autoritativo.
+
+## R67 worker framing — operator R68_WORKER_BAD_FAILURE
+Operator on 6bea6980876e: authenticated offer and three encrypted frames sent,
+R67_WORKER_BAD_FAILURE returned. The pinned R8 mount_scope always prints
+R8_ORIGINAL_AND_CANDIDATE_LOWER_READONLY=PASS after validating the overlay.
+R67 previously rejected this prefix on both success and failure. Corrected
+exact ordered success contract and optional fixed failure prefix, preserving
+nonzero-exit rejection, cleanup, no promotion and strict unknown-output denial.
+Regression uses actual historical mount_scope with mocked syscalls plus
+subprocess pipe tests. The underlying remote restore outcome remains unproven;
+no claim of CP26-0265 / CP26-0215 / CP26-0076 acceptance or production.

@@ -33,10 +33,11 @@ class SupervisorTests(unittest.TestCase):
                 r.pack(self.frames,self.expected)
 
     def test_strict_worker_result(self):
-        good=("\n".join([*r.old.MARKERS,r.MARKER])+"\n").encode()
+        good=("\n".join([r.LOWER_MARKER,*r.old.MARKERS,r.MARKER])+"\n").encode()
         r.worker_result(0,good)
         for bad in (good+b"extra\n",good.replace(r.MARKER.encode(),b"wrong"),
-                    good+good,b"\xff",good.splitlines()[-1]):
+                    good+good,b"\xff",good.splitlines()[-1],
+                    good.split(b"\n",1)[1],good.rstrip(b"\n")):
             with self.assertRaises(r.b.Blocked):r.worker_result(0,bad)
         with self.assertRaises(r.b.Blocked):r.worker_result(1,good)
 
@@ -64,6 +65,75 @@ class SupervisorTests(unittest.TestCase):
         with self.assertRaisesRegex(r.b.Blocked,"R67_WORKER_NO_FRAME"):
             r.worker_result(1,b"")
 
+    def test_real_historical_mount_scope_output_and_worker_contract(self):
+        # Execute the real pinned mount_scope with isolated fixture paths
+        # and mocked mount syscalls: not a fabricated success receipt.
+        import contextlib, io, tempfile
+        import frfinance_m18_15_f2b_private_rollback as m
+        with tempfile.TemporaryDirectory(prefix="frfinance-f2b-r8-ci-",dir="/tmp") as tmp:
+            work=Path(tmp);original=work/"original";candidate=work/"candidate"
+            original.mkdir();candidate.mkdir()
+            mountinfo="0 0 0:0 / "+str(candidate)+" rw - overlay overlay rw"
+            captured=io.StringIO()
+            with patch.object(m.os,"geteuid",return_value=0), \
+                 patch.object(m.os,"getpid",return_value=1), \
+                 patch.object(m.os,"readlink",return_value="private"), \
+                 patch.object(m.os,"chown"), \
+                 patch.object(m,"fixture_scope"), \
+                 patch.object(m,"directory_identity"), \
+                 patch.object(m,"private_mounts",side_effect=[[],[(str(candidate),{"rw","nosuid","nodev","noexec"},"overlay")]]), \
+                 patch.object(m,"run_cmd"), \
+                 patch.object(m,"protected_mount"), \
+                 patch.object(m,"manifest",return_value="same"), \
+                 patch.object(Path,"read_text",return_value=mountinfo), \
+                 contextlib.redirect_stdout(captured):
+                self.assertEqual(m.mount_scope(original,candidate,work,"parent",ci=True),work/"lower")
+            prefix=captured.getvalue().encode()
+        self.assertEqual(prefix,(r.LOWER_MARKER+"\n").encode())
+        tail=r.worker_failure(r.b.Blocked("R66_RESTORE"),"COMPOSE")
+        with self.assertRaisesRegex(r.b.Blocked,"^R67_WORKER_COMPOSE_R66_RESTORE$"):
+            r.worker_result(1,prefix+tail)
+        good=prefix+("\n".join([*r.old.MARKERS,r.MARKER])+"\n").encode()
+        r.worker_result(0,good)
+        for bad in (prefix+prefix+tail,prefix+b"SECRET\n"+tail,tail+prefix,
+                    prefix+r.worker_failure(r.b.Blocked("R67_INTERNAL_SCOPE"),"SCOPE"),
+                    prefix+good,prefix+tail+tail):
+            with self.assertRaisesRegex(r.b.Blocked,"R67_WORKER_BAD_FAILURE"):
+                r.worker_result(1,bad)
+        with self.assertRaisesRegex(r.b.Blocked,"R67_WORKER_NO_FRAME_AFTER_LOWER"):
+            r.worker_result(1,prefix)
+        with self.assertRaisesRegex(r.b.Blocked,"R67_WORKER_MARKERS"):
+            r.worker_result(0,prefix+tail)
+
+    def test_known_command_diagnostic_and_subprocess_failure_are_sanitized(self):
+        import subprocess
+        prefix=(r.LOWER_MARKER+"\n").encode()
+        failure=r.worker_failure(RuntimeError("COMMAND_FAILED_SETPRIV"),"NAMESPACE_INIT")
+        with self.assertRaisesRegex(r.b.Blocked,"^R67_WORKER_NAMESPACE_INIT_COMMAND_FAILED_SETPRIV$"):
+            r.worker_result(1,prefix+b"F1_SUBPROCESS=SETPRIV EXIT=1\n"+failure)
+        for exc,expected in ((subprocess.CalledProcessError(1,["private-password"],stderr=b"private SQL"),
+                              "WORKER_SUBPROCESS_EXIT"),
+                             (subprocess.TimeoutExpired(["private-password"],5),"WORKER_SUBPROCESS_TIMEOUT")):
+            raw=r.worker_failure(exc,"COMPOSE")
+            self.assertNotIn(b"private",raw)
+            with self.assertRaisesRegex(r.b.Blocked,"^R67_WORKER_COMPOSE_"+expected+"$"):
+                r.worker_result(1,prefix+raw)
+        with self.assertRaisesRegex(r.b.Blocked,"R67_WORKER_BAD_FAILURE"):
+            r.worker_result(1,prefix+b"F1_SUBPROCESS=SECRET EXIT=1\n"+failure)
+
+    def test_actual_worker_pipe_with_lower_marker_and_failure(self):
+        fixture="import os,sys;os.write(1,bytes.fromhex(sys.argv[1]));sys.exit(int(sys.argv[2]))"
+        prefix=(r.LOWER_MARKER+"\n").encode()
+        for rc,raw in ((1,prefix+r.worker_failure(r.b.Blocked("R66_RESTORE"),"COMPOSE")),
+                       (0,prefix+("\n".join([*r.old.MARKERS,r.MARKER])+"\n").encode())):
+            actual,out=r.b.run([sys.executable,"-I","-B","-S","-c",fixture,raw.hex(),str(rc)],
+                limit=65536,timeout=30)
+            self.assertEqual(actual,rc)
+            if rc:
+                with self.assertRaisesRegex(r.b.Blocked,"^R67_WORKER_COMPOSE_R66_RESTORE$"):
+                    r.worker_result(actual,out)
+            else:r.worker_result(actual,out)
+
     def test_actual_worker_rejection_without_namespace(self):
         import subprocess
         rc,out=r.b.run([sys.executable,"-I","-B","-S",str(Path(r.__file__)),
@@ -73,7 +143,7 @@ class SupervisorTests(unittest.TestCase):
 
     def parent(self,worker_error=False,leak=False,drift=False):
         r8=SimpleNamespace(ENV={})
-        good=("\n".join([*r.old.MARKERS,r.MARKER])+"\n").encode()
+        good=("\n".join([r.LOWER_MARKER,*r.old.MARKERS,r.MARKER])+"\n").encode()
         work=MagicMock(spec=Path)
         work.__str__.return_value="/tmp/frfinance-f2b-r8-f3b3b-fixture"
         work.exists.return_value=False

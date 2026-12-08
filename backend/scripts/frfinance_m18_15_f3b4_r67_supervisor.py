@@ -15,6 +15,7 @@ import shutil
 import signal
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 
@@ -30,6 +31,9 @@ req = b.req
 LOCK = Path("/run/frfinance-f3b3b-f3b4-lock")
 MAGIC = b"FRFINANCE_R67_PRIVATE_WORKER_V1\n"
 MARKER = "F3B4_R67_PRIVATE_COMPOSE=VERIFIED_NOT_PROMOTED"
+# The pinned historical R8 mount_scope emits this before PG startup.
+LOWER_MARKER = "R8_ORIGINAL_AND_CANDIDATE_LOWER_READONLY=PASS"
+F1_DIAGNOSTIC = re.compile(rb"F1_SUBPROCESS=(?:IP|MOUNT|SS|SETPRIV) EXIT=-?[0-9]{1,3}")
 RESULT = "E6_FRESH_PROTECTED_COMPOSE_VERIFIED_NOT_PROMOTED"
 
 
@@ -87,10 +91,13 @@ WORKER_CODE = re.compile(
     r"(?:R(?:1|2|3|4|5|8|9|10|12|13|14|15|16|19|20|21|63|65|66|67)_[A-Z0-9_]{1,44}"
     r"|PG_CONFIG_[A-Z0-9_]{1,30}|PG_STARTUP|PG_STOP_FAILED|PG_STOP_TIMEOUT"
     r"|PROCESS_TIMEOUT|PROCESS_INPUT_CLOSED|PROCESS_LIMIT|INPUT_LIMIT|OUTPUT_LIMIT"
-    r"|NAMESPACE_INIT|RESTORE_MODE|OPERATION_MARKER|OPERATION_SCOPE|TCP_LISTENER"
+    r"|NAMESPACE_INIT|NAMESPACE_IDENTITY|NAMESPACE_EXTERNAL_ROUTE|RESTORE_MODE|OPERATION_MARKER|OPERATION_SCOPE|TCP_LISTENER"
+    r"|F2B_ORIGINAL_NOT_READONLY|F2B_ORIGINAL_SUBMOUNT|PG_SOCKET_DIRECTORY_CUSTODY|PG_SOCKET_CUSTODY"
+    r"|COMMAND_FAILED_(?:IP|MOUNT|SS|SETPRIV)|COMMAND_OUTPUT_LIMIT"
     r"|CANDIDATE_LOWER_DRIFT|LISTENER_REMAINS|SOCKET_REMAINS|PG_CATALOG_QUERY"
     r"|WORKER_INTERRUPTED|WORKER_IMPORT|WORKER_PERMISSION|WORKER_OS_ERROR"
-    r"|WORKER_TYPE|WORKER_ATTRIBUTE|WORKER_NAME|WORKER_KEY|WORKER_VALUE|WORKER_INTERNAL)"
+    r"|WORKER_TYPE|WORKER_ATTRIBUTE|WORKER_NAME|WORKER_KEY|WORKER_VALUE|WORKER_INTERNAL"
+    r"|WORKER_SUBPROCESS_EXIT|WORKER_SUBPROCESS_TIMEOUT)"
 )
 
 
@@ -100,6 +107,8 @@ def worker_failure(exc, phase):
     if not WORKER_CODE.fullmatch(value):
         value = next((code for cls, code in (
             (KeyboardInterrupt, "WORKER_INTERRUPTED"), (ImportError, "WORKER_IMPORT"),
+            (subprocess.CalledProcessError, "WORKER_SUBPROCESS_EXIT"),
+            (subprocess.TimeoutExpired, "WORKER_SUBPROCESS_TIMEOUT"),
             (PermissionError, "WORKER_PERMISSION"), (OSError, "WORKER_OS_ERROR"),
             (TypeError, "WORKER_TYPE"), (AttributeError, "WORKER_ATTRIBUTE"),
             (NameError, "WORKER_NAME"), (KeyError, "WORKER_KEY"),
@@ -109,28 +118,39 @@ def worker_failure(exc, phase):
 
 def worker_result(rc, out):
     req(type(rc) is int and type(out) is bytes and len(out) <= 65536, "R67_WORKER_OUTPUT")
+    lower = LOWER_MARKER.encode("ascii")
     if rc != 0:
-        # Never accept success markers on a nonzero exit. A missing frame is
-        # distinct from a worker guard failure (unshare/import/signal possible).
+        # The historical mount_scope prints its lower-layer proof before
+        # startup/compose. It is NOT a terminal frame or success receipt.
+        # Accept only the known optional prefix and at most one fixed F1
+        # subprocess diagnostic before a single sanitized terminal failure.
         if not out:
             raise b.Blocked("R67_WORKER_NO_FRAME")
-        if out.startswith(FAILURE) and out.endswith(b"\n") and out.count(b"\n") == 1:
+        req(out.endswith(b"\n"), "R67_WORKER_BAD_FAILURE")
+        lines = out[:-1].split(b"\n")
+        mounted = lines[0] == lower
+        if mounted:
+            lines.pop(0)
+        if lines and F1_DIAGNOSTIC.fullmatch(lines[0]):
+            lines.pop(0)
+        if not lines:
+            raise b.Blocked("R67_WORKER_NO_FRAME_AFTER_LOWER" if mounted else "R67_WORKER_NO_FRAME")
+        if len(lines) == 1 and lines[0].startswith(FAILURE):
             try:
-                phase, sep, value = out[len(FAILURE):-1].decode("ascii").partition(":")
+                phase, sep, value = lines[0][len(FAILURE):].decode("ascii").partition(":")
             except UnicodeError:
                 raise b.Blocked("R67_WORKER_BAD_FAILURE") from None
-            if sep and phase in PHASES and WORKER_CODE.fullmatch(value):
+            if (sep and phase in PHASES and WORKER_CODE.fullmatch(value)
+                    and (not mounted or phase in PHASES[3:])):
                 reason = "R67_WORKER_" + phase + "_" + value
                 req(len(reason) <= 84, "R67_WORKER_BAD_FAILURE")
                 raise b.Blocked(reason)
         raise b.Blocked("R67_WORKER_BAD_FAILURE")
-    try:
-        lines = out.decode("ascii").splitlines()
-    except UnicodeError:
-        raise b.Blocked("R67_WORKER_OUTPUT") from None
-    # Existing namespace callback marker is internal only, never an R58 receipt.
-    wanted = [*old.MARKERS, MARKER]
-    req(lines == wanted, "R67_WORKER_MARKERS")
+    # Success requires the exact historical lower-layer marker, rollback,
+    # historical operation marker, and R67 compose marker, in that order.
+    # Reject extra output, missing or duplicate markers, and nonzero exits.
+    wanted = ("\n".join([LOWER_MARKER, *old.MARKERS, MARKER]) + "\n").encode("ascii")
+    req(out == wanted, "R67_WORKER_MARKERS")
 
 
 def no_mounts(work, r8):
