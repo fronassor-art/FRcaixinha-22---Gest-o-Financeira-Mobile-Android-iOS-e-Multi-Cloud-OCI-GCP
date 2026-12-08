@@ -138,4 +138,73 @@ class Guards(unittest.TestCase):
     def test_no_duplicate_or_trailing_metadata(self):
         for raw in (b'{"a":1,"a":1}',b'{"a": 1}',b'{"a":1}\n'):
             with self.assertRaises(r.Blocked):r.parse(raw)
+
+    def test_diagnostic_stage_never_serializes_exception_payload(self):
+        secret="postgresql://user:private-password@host/db"
+        with self.assertRaisesRegex(r.Diagnostic,"^R75_DIAG_WORKER_APP_IMPORT$"):
+            with r.diagnose("WORKER_APP_IMPORT"):
+                raise RuntimeError(secret)
+        with self.assertRaisesRegex(r.Diagnostic,"^R75_DIAG_WORKER_POOL_CLOSE$"):
+            with r.diagnose("WORKER_LIFESPAN"):
+                with r.diagnose("WORKER_POOL_CLOSE"):
+                    raise ValueError(secret)
+        with self.assertRaisesRegex(r.Blocked,"^R75_DIAGNOSTIC_SCOPE$"):
+            with r.diagnose(secret):
+                self.fail("unexpected stage allowed")
+
+    def test_diagnostic_worker_namespace_relay_is_failure_only(self):
+        import io
+        import contextlib
+        code="R75_DIAG_WORKER_TLS_BEFORE"
+        output=io.StringIO()
+        with self.assertRaisesRegex(r.Diagnostic,"^"+code+"$") as failure:
+            r.check_child(1,(code+"\n").encode(),r.MARKERS,r.WORKER_DIAGNOSTICS,"R75_WORKER_RESULT")
+        with contextlib.redirect_stdout(output):
+            r.emit_child_diagnostic(failure.exception,"--namespace")
+        self.assertEqual(output.getvalue(),code+"\n")
+        with self.assertRaisesRegex(r.Diagnostic,"^"+code+"$"):
+            r.check_child(1,output.getvalue().encode(),(*r.MARKERS,r.NAMESPACE_MARKER),
+                r.DIAGNOSTICS,"R75_PRIVATE_TRIAL")
+        with self.assertRaisesRegex(r.Blocked,"^R75_PRIVATE_TRIAL$"):
+            r.check_child(0,output.getvalue().encode(),(*r.MARKERS,r.NAMESPACE_MARKER),
+                r.DIAGNOSTICS,"R75_PRIVATE_TRIAL")
+
+    def test_diagnostic_rejects_raw_duplicate_and_cross_scope(self):
+        for raw in (b"R75_DIAG_WORKER_TLS_BEFORE_private_password\n",
+                    b"R75_DIAG_WORKER_TLS_BEFORE\nR75_DIAG_WORKER_TLS_BEFORE\n",
+                    b"R75_DIAG_WORKER_TLS_BEFORE\nR75_DIAG_FAKE\n",
+                    b"R75_DIAG_NS_PG_START\n",b"password=private\n"):
+            with self.assertRaisesRegex(r.Blocked,"^R75_WORKER_RESULT$"):
+                r.check_child(1,raw,r.MARKERS,r.WORKER_DIAGNOSTICS,"R75_WORKER_RESULT")
+        import io
+        import contextlib
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output):
+            r.emit_child_diagnostic(RuntimeError("R75_DIAG_WORKER_TLS_BEFORE"),"--worker")
+            r.emit_child_diagnostic(r.Diagnostic("R75_DIAG_NS_PG_START"),"--worker")
+        self.assertEqual(output.getvalue(),"")
+
+    def test_diagnostic_success_still_requires_every_unique_marker(self):
+        markers=(*r.MARKERS,r.NAMESPACE_MARKER)
+        raw=("\n".join(markers)+"\n").encode()
+        r.check_child(0,raw,markers,r.DIAGNOSTICS,"R75_PRIVATE_TRIAL")
+        for rc,data in ((1,raw),(0,raw+raw),(0,raw+b"R75_DIAG_NS_PG_START\n"),
+                        (0,raw.replace(r.NAMESPACE_MARKER.encode(),b""))):
+            with self.assertRaisesRegex(r.Blocked,"^R75_PRIVATE_TRIAL$"):
+                r.check_child(rc,data,markers,r.DIAGNOSTICS,"R75_PRIVATE_TRIAL")
+        with self.assertRaisesRegex(r.Blocked,"^R75_CHILD_OUTPUT_LIMIT$"):
+            r.check_child(1,b"x"*(256*1024+1),markers,r.DIAGNOSTICS,"R75_PRIVATE_TRIAL")
+
+    def test_diagnostic_fixed_pg_setting_and_cleanup_precedence(self):
+        with self.assertRaisesRegex(r.Diagnostic,"^R75_DIAG_NS_PG_SETTING_SSL$"):
+            with r.diagnose("NS_PG_SETTING_SSL"):
+                raise OSError("sensitive")
+        with self.assertRaisesRegex(r.Diagnostic,"^R75_DIAG_NS_PG_STOP_AFTER_FAILURE$"):
+            try:
+                with r.diagnose("NS_WORKER_EXEC"):
+                    raise ValueError("sensitive")
+            finally:
+                with r.diagnose("NS_PG_STOP_AFTER_FAILURE"):
+                    raise RuntimeError("sensitive")
+
 if __name__=="__main__":unittest.main()

@@ -56,6 +56,62 @@ ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"}
 class Blocked(RuntimeError):pass
 def req(ok,reason):
     if not ok:raise Blocked(reason)
+# R75.5: fixed stage vocabulary only. Never serialize arbitrary exceptions,
+# subprocess stderr, database messages, DSNs, or application output.
+WORKER_STAGES=("WORKER_IMPORT","WORKER_IDENTITY","WORKER_INPUT","WORKER_CONFIG",
+    "WORKER_APP_IMPORT","WORKER_LIFESPAN","WORKER_TLS_BEFORE","WORKER_POOL_OPEN",
+    "WORKER_POOL_PHYSICAL","WORKER_POOL_REUSE","WORKER_POOL_CLOSE","WORKER_ASGI_HEALTH",
+    "WORKER_TLS_AFTER")
+NS_STAGES=("NS_IMPORT","NS_IDENTITY","NS_NETWORK","NS_PRE_MOUNT","NS_OVERLAY",
+    "NS_SOURCE_BEFORE","NS_PG_CONFIG","NS_RUNTIME","NS_PG_START","NS_WORKER_EXEC",
+    "NS_PG_STOP","NS_PG_STOP_AFTER_FAILURE","NS_LOWER_PRESERVATION","NS_LISTENERS",
+    "NS_SOURCE_AFTER")
+WORKER_DIAGNOSTICS=frozenset("R75_DIAG_"+v for v in WORKER_STAGES)
+NS_DIAGNOSTICS=frozenset("R75_DIAG_"+v for v in NS_STAGES)
+DIAGNOSTICS=WORKER_DIAGNOSTICS|NS_DIAGNOSTICS
+PG_SETTING_DIAGNOSTICS=frozenset("R75_DIAG_NS_PG_SETTING_"+v.upper() for v in (
+    "data_directory","config_file","hba_file","ssl","ssl_cert_file","ssl_key_file",
+    "ssl_ca_file","port","listen_addresses","unix_socket_directories","external_pid_file",
+    "logging_collector","log_destination","default_transaction_read_only","archive_mode",
+    "archive_command","restore_command","primary_conninfo","primary_slot_name",
+    "shared_preload_libraries","session_preload_libraries","local_preload_libraries",
+    "ssl_passphrase_command","autovacuum","max_worker_processes","max_parallel_workers",
+    "max_logical_replication_workers","max_wal_senders","archive_library",
+    "ssl_passphrase_command_supports_reload"))
+DIAGNOSTICS=DIAGNOSTICS|PG_SETTING_DIAGNOSTICS
+
+class Diagnostic(Blocked):
+    def __init__(self,code):
+        req(code in DIAGNOSTICS,"R75_DIAGNOSTIC_SCOPE")
+        super().__init__(code)
+
+@contextlib.contextmanager
+def diagnose(stage):
+    code="R75_DIAG_"+stage
+    req(code in DIAGNOSTICS,"R75_DIAGNOSTIC_SCOPE")
+    try:
+        yield
+    except Diagnostic:
+        raise
+    except Exception:
+        raise Diagnostic(code) from None
+
+def check_child(rc,raw,markers,allowed,fallback):
+    req(len(raw)<=256*1024,"R75_CHILD_OUTPUT_LIMIT")
+    lines=raw.decode("ascii",errors="replace").splitlines()
+    # A child error can only narrow a failure; it can never authorize success.
+    # Reject ambiguous, repeated, out-of-scope and unrecognized diagnostics.
+    candidates=[line for line in lines if line.startswith("R75_DIAG_")]
+    if rc!=0 and len(candidates)==1 and candidates[0] in allowed:
+        raise Diagnostic(candidates[0])
+    req(rc==0 and not candidates and all(lines.count(m)==1 for m in markers),fallback)
+
+def emit_child_diagnostic(exc,mode):
+    allowed=(WORKER_DIAGNOSTICS if mode=="--worker" else
+        DIAGNOSTICS if mode=="--namespace" else frozenset())
+    if isinstance(exc,Diagnostic) and str(exc) in allowed:
+        print(str(exc),flush=True)
+
 def canonical(v):return json.dumps(v,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode("ascii")
 def sha(v):return hashlib.sha256(v).hexdigest()
 def blob(v):return hashlib.sha1(("blob %d\0"%len(v)).encode()+v).hexdigest()
@@ -181,43 +237,50 @@ POOL_SQL="""SELECT current_user::text AS role,session_user::text AS login,curren
  current_setting('server_version_num')::int AS version FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()"""
 
 async def actual_pool(database):
-    pool=await database.get_db_pool()
+    with diagnose("WORKER_POOL_OPEN"):
+        pool=await database.get_db_pool()
     async def query(conn):
         async with conn.transaction(readonly=True):
             return app_row(await conn.fetchrow(POOL_SQL))
     try:
-        async with pool.acquire() as a,pool.acquire() as b:
-            first=await asyncio.gather(query(a),query(b))
-            req(len(set(first))==2,"R75_POOL_PHYSICAL_CONNECTIONS")
-        async with pool.acquire() as c:
-            req(await query(c) in first,"R75_POOL_REUSE")
+        with diagnose("WORKER_POOL_PHYSICAL"):
+            async with pool.acquire() as a,pool.acquire() as b:
+                first=await asyncio.gather(query(a),query(b))
+                req(len(set(first))==2,"R75_POOL_PHYSICAL_CONNECTIONS")
+        with diagnose("WORKER_POOL_REUSE"):
+            async with pool.acquire() as c:
+                req(await query(c) in first,"R75_POOL_REUSE")
         print(MARKERS[1],flush=True)
     finally:
-        await asyncio.wait_for(database.close_db_pool(),15)
-    req(database._db_pool is None and database._db_pool_binding is None,"R75_POOL_CLOSE")
+        with diagnose("WORKER_POOL_CLOSE"):
+            await asyncio.wait_for(database.close_db_pool(),15)
+    with diagnose("WORKER_POOL_CLOSE"):
+        req(database._db_pool is None and database._db_pool_binding is None,"R75_POOL_CLOSE")
     print(MARKERS[4],flush=True)
 
 async def probe_app(values,ca,home,package):
     import frfinance_m18_15_f2b_oracle_trial as r8
     import frfinance_m18_15_f2_fastapi_transport_ci as f2
-    resolved=r8.targets(values,ci=False)
-    os.environ.clear()
-    os.environ.update(f2.OFF,PATH="/usr/bin:/bin",LC_ALL="C",HOME=str(home),
-        TMPDIR=str(home),PGSSLROOTCERT=str(ca),FR_FINANCE_PIX_REAL="0",
-        FR_FINANCE_REAL_USER_ACTIVATION="0",FR_FINANCE_REAL_MAIL="0")
-    os.environ.update(DATABASE_URL=resolved[0].dsn())
-    # Explicit named DSNs; never enable the synthetic authentication exception.
-    for t in resolved:
-        if t.role=="frc_ai_auth":os.environ["AUTH_DATABASE_URL"]=t.dsn()
-        if t.role=="frc_ai_verifier":os.environ["AUTH_VERIFIER_DATABASE_URL"]=t.dsn()
-    os.chdir(home);f2.protected_app_namespace(package)
-    import asyncpg,httpx
-    from app.main import app
-    from app.config import settings
-    from app import database
-    from app.runtime_role_boundary import scope,verify
-    req(settings.DATABASE_URL==resolved[0].dsn() and not settings.SECRET_KEY
-        and not settings.is_email_provider_configured,"R75_RUNTIME_CONFIG")
+    with diagnose("WORKER_CONFIG"):
+        resolved=r8.targets(values,ci=False)
+        os.environ.clear()
+        os.environ.update(f2.OFF,PATH="/usr/bin:/bin",LC_ALL="C",HOME=str(home),
+            TMPDIR=str(home),PGSSLROOTCERT=str(ca),FR_FINANCE_PIX_REAL="0",
+            FR_FINANCE_REAL_USER_ACTIVATION="0",FR_FINANCE_REAL_MAIL="0")
+        os.environ.update(DATABASE_URL=resolved[0].dsn())
+        # Explicit named DSNs; never enable the synthetic authentication exception.
+        for t in resolved:
+            if t.role=="frc_ai_auth":os.environ["AUTH_DATABASE_URL"]=t.dsn()
+            if t.role=="frc_ai_verifier":os.environ["AUTH_VERIFIER_DATABASE_URL"]=t.dsn()
+        os.chdir(home);f2.protected_app_namespace(package)
+    with diagnose("WORKER_APP_IMPORT"):
+        import asyncpg,httpx
+        from app.main import app
+        from app.config import settings
+        from app import database
+        from app.runtime_role_boundary import scope,verify
+        req(settings.DATABASE_URL==resolved[0].dsn() and not settings.SECRET_KEY
+            and not settings.is_email_provider_configured,"R75_RUNTIME_CONFIG")
     async def roles(stage):
         for t in resolved:
             params=scope(t.dsn(),t.role,os.environ)
@@ -230,33 +293,40 @@ async def probe_app(values,ca,home,package):
                     req(row is not None and row["ro"]==row["defro"]=="on" and row["ssl"] is True,"R75_ROLE_TLS")
             finally:await conn.close(timeout=5)
         print(MARKERS[0 if stage=="before" else 3],flush=True)
-    async with app.router.lifespan_context(app):
-        await roles("before")
-        await actual_pool(database)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://private.invalid",
-            timeout=10,trust_env=False) as client:
-            response=await client.get("/api/health")
-            req(response.status_code==200 and response.json()=={
-                "status":"ONLINE","app":"FR Finance","framework":"FastAPI (Python)",
-                "database_backend":"PostgreSQL com Row-Level Security (RLS)",
-                "database_configured":True,"environment":"sandbox-development"},"R75_HEALTH")
-            # No synthetic or real session; no readiness bypass, no business route.
-            print(MARKERS[2],flush=True)
-        await roles("after")
+    with diagnose("WORKER_LIFESPAN"):
+        async with app.router.lifespan_context(app):
+            with diagnose("WORKER_TLS_BEFORE"):
+                await roles("before")
+            await actual_pool(database)
+            with diagnose("WORKER_ASGI_HEALTH"):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://private.invalid",
+                    timeout=10,trust_env=False) as client:
+                    response=await client.get("/api/health")
+                    req(response.status_code==200 and response.json()=={
+                        "status":"ONLINE","app":"FR Finance","framework":"FastAPI (Python)",
+                        "database_backend":"PostgreSQL com Row-Level Security (RLS)",
+                        "database_configured":True,"environment":"sandbox-development"},"R75_HEALTH")
+                    # No synthetic or real session; no readiness bypass, no business route.
+                    print(MARKERS[2],flush=True)
+            with diagnose("WORKER_TLS_AFTER"):
+                await roles("after")
 
 def worker(work,parent_net):
     sys.path.insert(0,str(Path(__file__).resolve().parent))
     import frfinance_m18_15_f2b_oracle_trial as r8
-    req(os.geteuid()==997 and os.getegid()==987 and not os.getgroups()
-        and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
-        and os.readlink("/proc/self/ns/net")!=parent_net,"R75_WORKER_ID")
-    status=Path("/proc/self/status").read_text()
-    req(all(re.search(r"^"+k+r":\s+0+$",status,re.M) for k in ("CapEff","CapPrm","CapBnd"))
-        and re.search(r"^NoNewPrivs:\s+1$",status,re.M),"R75_WORKER_CAPS")
-    req(Path(__file__).resolve().parent==work/"code" and not os.access(work,os.W_OK),"R75_WORKER_PATH")
-    sys.path.insert(0,str(r8.SITE))
-    values=parse(sys.stdin.buffer.read(32769),32768)
-    asyncio.run(probe_app(values,work/"pg-ca.crt",work/"asgi",r8.BASE/"backend/app"))
+    with diagnose("WORKER_IDENTITY"):
+        req(os.geteuid()==997 and os.getegid()==987 and not os.getgroups()
+            and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
+            and os.readlink("/proc/self/ns/net")!=parent_net,"R75_WORKER_ID")
+        status=Path("/proc/self/status").read_text()
+        req(all(re.search(r"^"+k+r":\s+0+$",status,re.M) for k in ("CapEff","CapPrm","CapBnd"))
+            and re.search(r"^NoNewPrivs:\s+1$",status,re.M),"R75_WORKER_CAPS")
+        req(Path(__file__).resolve().parent==work/"code" and not os.access(work,os.W_OK),"R75_WORKER_PATH")
+    with diagnose("WORKER_INPUT"):
+        sys.path.insert(0,str(r8.SITE))
+        values=parse(sys.stdin.buffer.read(32769),32768)
+    with diagnose("WORKER_IMPORT"):
+        asyncio.run(probe_app(values,work/"pg-ca.crt",work/"asgi",r8.BASE/"backend/app"))
 
 def pg_args(r8):
     settings=dict(r8.PG_SETTINGS)
@@ -273,50 +343,68 @@ def namespace(work,parent_net,parent_mount,candidate_pin,original_pin):
     sys.path.insert(0,str(Path(__file__).resolve().parent))
     import frfinance_m18_15_f2b_oracle_trial as r8
     import frfinance_m18_15_f3_deployment_trial as f3
-    req(os.geteuid()==0 and os.getpid()==1,"R75_NAMESPACE")
-    r8.f1.command(["ip","link","set","lo","up"]);r8.f1.private_namespace(parent_net)
-    req(r8.manifest(r8.ORIGINAL)[1]==original_pin and r8.manifest(r8.CANDIDATE)[1]==candidate_pin,"R75_PRE_MOUNT_DRIFT")
-    lower=r8.mount_scope(r8.ORIGINAL,r8.CANDIDATE,work,parent_mount,ci=False)
-    baseline=r8.manifest(lower)
-    req(baseline[1]==candidate_pin,"R75_LOWER_PIN")
-    for path in (r8.BASE,r8.VENV,r8.r3.CONFIG.parent):
-        r8.f1.command(["mount","--bind",path,path])
-        r8.f1.command(["mount","-o","remount,bind,ro,nosuid,nodev",path])
-    f3.verify_files(r8.BASE,f3.expected())
-    settings,args=pg_args(r8)
-    for k,value in settings.items():
-        req(r8.f1.command(r8.unprivileged("postgres",*args,"-C",k),limit=15).strip()==value,"R75_PG_SETTING_"+k.upper())
-    _,selected=r8.runtime_values()
-    pg=subprocess.Popen(r8.unprivileged("postgres",*args),env=ENV,
-        stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    with diagnose("NS_IDENTITY"):
+        req(os.geteuid()==0 and os.getpid()==1,"R75_NAMESPACE")
+    with diagnose("NS_NETWORK"):
+        r8.f1.command(["ip","link","set","lo","up"]);r8.f1.private_namespace(parent_net)
+    with diagnose("NS_PRE_MOUNT"):
+        req(r8.manifest(r8.ORIGINAL)[1]==original_pin and r8.manifest(r8.CANDIDATE)[1]==candidate_pin,"R75_PRE_MOUNT_DRIFT")
+    with diagnose("NS_OVERLAY"):
+        lower=r8.mount_scope(r8.ORIGINAL,r8.CANDIDATE,work,parent_mount,ci=False)
+        baseline=r8.manifest(lower)
+        req(baseline[1]==candidate_pin,"R75_LOWER_PIN")
+    with diagnose("NS_SOURCE_BEFORE"):
+        for path in (r8.BASE,r8.VENV,r8.r3.CONFIG.parent):
+            r8.f1.command(["mount","--bind",path,path])
+            r8.f1.command(["mount","-o","remount,bind,ro,nosuid,nodev",path])
+        f3.verify_files(r8.BASE,f3.expected())
+    with diagnose("NS_PG_CONFIG"):
+        settings,args=pg_args(r8)
+        for k,value in settings.items():
+            stage="NS_PG_SETTING_"+k.upper()
+            with diagnose(stage if "R75_DIAG_"+stage in PG_SETTING_DIAGNOSTICS else "NS_PG_CONFIG"):
+                req(r8.f1.command(r8.unprivileged("postgres",*args,"-C",k),limit=15).strip()==value,"R75_PG_SETTING_"+k.upper())
+    with diagnose("NS_RUNTIME"):
+        _,selected=r8.runtime_values()
+    with diagnose("NS_PG_START"):
+        pg=subprocess.Popen(r8.unprivileged("postgres",*args),env=ENV,
+            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    primary_failed=False
     try:
-        deadline=time.monotonic()+35
-        while True:
-            req(pg.poll() is None and time.monotonic()<deadline,"R75_PG_START")
-            p=subprocess.run([str(r8.r3.PG_BIN/"pg_isready"),"-h","127.0.0.1","-p","5433",
-                "-U","frc_ai_app","-d","frcaixinha_aistudio_dev"],env=ENV,stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
-            if p.returncode==0:break
-            time.sleep(.25)
-        child=subprocess.run(r8.unprivileged("frfinance",r8.VENV/"bin/python3","-I","-B","-S",
-            work/"code"/SELF,"--worker",work,parent_net),input=canonical(selected),env=ENV,
-            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=150)
-        req(len(child.stdout)<=256*1024,"R75_WORKER_LIMIT")
-        lines=child.stdout.decode("ascii",errors="replace").splitlines()
-        req(child.returncode==0 and all(lines.count(m)==1 for m in MARKERS),"R75_WORKER_RESULT")
+        with diagnose("NS_PG_START"):
+            deadline=time.monotonic()+35
+            while True:
+                req(pg.poll() is None and time.monotonic()<deadline,"R75_PG_START")
+                p=subprocess.run([str(r8.r3.PG_BIN/"pg_isready"),"-h","127.0.0.1","-p","5433",
+                    "-U","frc_ai_app","-d","frcaixinha_aistudio_dev"],env=ENV,stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
+                if p.returncode==0:break
+                time.sleep(.25)
+        with diagnose("NS_WORKER_EXEC"):
+            child=subprocess.run(r8.unprivileged("frfinance",r8.VENV/"bin/python3","-I","-B","-S",
+                work/"code"/SELF,"--worker",work,parent_net),input=canonical(selected),env=ENV,
+                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=150)
+            check_child(child.returncode,child.stdout,MARKERS,WORKER_DIAGNOSTICS,"R75_WORKER_RESULT")
         for m in MARKERS:print(m,flush=True)
+    except BaseException:
+        primary_failed=True
+        raise
     finally:
-        if pg.poll() is None:
-            pg.send_signal(signal.SIGINT)
-            try:pg.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                pg.kill();pg.wait(timeout=5);raise Blocked("R75_PG_STOP_TIMEOUT")
-        req(pg.returncode==0,"R75_PG_STOP")
-    req(r8.manifest(lower)==baseline and r8.manifest(r8.ORIGINAL)[1]==original_pin,"R75_LOWER_DRIFT")
-    for path in (r8.ORIGINAL,lower,r8.ORIGINAL.parent):
-        r8.protected_mount(Path("/proc/self/mountinfo").read_text(),path)
-    req(not r8.f1.command(["ss","-ltnH"]).strip() and not r8.f1.command(["ss","-lunH"]).strip(),"R75_LISTENER")
-    f3.verify_files(r8.BASE,f3.expected())
+        with diagnose("NS_PG_STOP_AFTER_FAILURE" if primary_failed else "NS_PG_STOP"):
+            if pg.poll() is None:
+                pg.send_signal(signal.SIGINT)
+                try:pg.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pg.kill();pg.wait(timeout=5);raise Blocked("R75_PG_STOP_TIMEOUT")
+            req(pg.returncode==0,"R75_PG_STOP")
+    with diagnose("NS_LOWER_PRESERVATION"):
+        req(r8.manifest(lower)==baseline and r8.manifest(r8.ORIGINAL)[1]==original_pin,"R75_LOWER_DRIFT")
+        for path in (r8.ORIGINAL,lower,r8.ORIGINAL.parent):
+            r8.protected_mount(Path("/proc/self/mountinfo").read_text(),path)
+    with diagnose("NS_LISTENERS"):
+        req(not r8.f1.command(["ss","-ltnH"]).strip() and not r8.f1.command(["ss","-lunH"]).strip(),"R75_LISTENER")
+    with diagnose("NS_SOURCE_AFTER"):
+        f3.verify_files(r8.BASE,f3.expected())
     print(NAMESPACE_MARKER,flush=True)
 
 def historical_package_match(stable,host,runtime_pin,units,expected,previous):
@@ -445,8 +533,7 @@ def trial(guard,files,ev,stage,bootstrap):
             "--mount-proc","--propagation","private","/usr/bin/python3","-I","-B","-S",str(code/SELF),
             "--namespace",str(work),os.readlink("/proc/self/ns/net"),os.readlink("/proc/self/ns/mnt"),
             ev["receipt"]["candidate_manifest"],ev["plan"]["host"]["original_manifest"]])
-        lines=raw.decode("ascii",errors="replace").splitlines()
-        req(rc==0 and all(lines.count(m)==1 for m in (*MARKERS,NAMESPACE_MARKER)),"R75_PRIVATE_TRIAL")
+        check_child(rc,raw,(*MARKERS,NAMESPACE_MARKER),DIAGNOSTICS,"R75_PRIVATE_TRIAL")
     finally:
         rows=mount_rows(Path("/proc/self/mountinfo").read_text())
         req(bool(rows) and not any(p==str(work) or p.startswith(str(work)+"/") for p,_,_ in rows),"R75_WORK_MOUNT_LEAK")
@@ -609,13 +696,17 @@ def main(args):
     elif len(args)==5 and args[0]=="--native-reviewed":native(*args[1:],review=REVIEW)
     elif len(args)==4 and args[0]=="--debian":debian(*args[1:])
     elif len(args)==4 and args[0]=="--remote":remote(*args[1:])
-    elif len(args)==3 and args[0]=="--worker":worker(Path(args[1]),args[2])
-    elif len(args)==6 and args[0]=="--namespace":namespace(Path(args[1]),*args[2:])
+    elif len(args)==3 and args[0]=="--worker":
+        with diagnose("WORKER_IMPORT"):worker(Path(args[1]),args[2])
+    elif len(args)==6 and args[0]=="--namespace":
+        with diagnose("NS_IMPORT"):namespace(Path(args[1]),*args[2:])
     else:raise Blocked("R75_MODE")
 if __name__=="__main__":
     try:main(sys.argv[1:])
     except BaseException as exc:
         code=reason(exc)
+        if sys.argv[1:2] in (["--worker"],["--namespace"]):
+            emit_child_diagnostic(exc,sys.argv[1])
         if sys.argv[1:2] in (["--remote"],["--debian"]):
             try:sys.stdout.buffer.write(canonical({"reason":code}));sys.stdout.buffer.flush()
             except Exception:pass
