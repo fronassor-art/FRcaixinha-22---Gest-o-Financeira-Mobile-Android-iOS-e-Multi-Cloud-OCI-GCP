@@ -65,6 +65,7 @@ WORKER_STAGES=("WORKER_IMPORT","WORKER_IDENTITY","WORKER_INPUT","WORKER_CONFIG",
 NS_STAGES=("NS_IMPORT","NS_IDENTITY","NS_NETWORK","NS_PRE_MOUNT","NS_OVERLAY",
     "NS_SOURCE_BEFORE","NS_PG_CONFIG","NS_RUNTIME","NS_PG_START","NS_WORKER_EXEC",
     "NS_PG_STOP","NS_PG_STOP_AFTER_FAILURE","NS_LOWER_PRESERVATION","NS_LISTENERS",
+    "NS_LOWER_MANIFEST","NS_ORIGINAL_MANIFEST","NS_MOUNT_BEFORE","NS_MOUNT_AFTER",
     "NS_SOURCE_AFTER")
 WORKER_DIAGNOSTICS=frozenset("R75_DIAG_"+v for v in WORKER_STAGES)
 NS_DIAGNOSTICS=frozenset("R75_DIAG_"+v for v in NS_STAGES)
@@ -339,6 +340,40 @@ def pg_args(r8):
     return settings,[r8.r3.PG_BIN/"postgres","-D",r8.CANDIDATE,
         *[v for k,value in settings.items() for v in ("-c",k+"="+value)]]
 
+def protected_topology(raw,original,candidate,lower):
+    """Exactly the R8 private overlay topology, not an exception to leaf protection."""
+    from frfinance_m18_15_f2b_mount_rollback import private_mounts,protected_mount
+    parent=original.parent
+    req(candidate.parent==parent and candidate!=original and parent not in lower.parents
+        and lower!=parent,"R75_MOUNT_PATH_SCOPE")
+    rows=private_mounts(raw)
+    protected_mount(raw,original)
+    protected_mount(raw,lower)
+    parent_opts=[opts for path,opts,_ in rows if path==str(parent)]
+    req(len(parent_opts)==1 and {"ro","nosuid","nodev","noexec"}<=parent_opts[0]
+        and "rw" not in parent_opts[0],"R75_PARENT_READONLY")
+    descendants=[path for path,_,_ in rows if path.startswith(str(parent)+"/")]
+    # The two mounts created by mount_scope are mandatory and exhaustive.
+    # This rejects duplicates, other siblings and nested mounts at either leaf.
+    req(sorted(descendants)==sorted((str(original),str(candidate))),"R75_PARENT_CHILDREN")
+    candidate_opts=[opts for path,opts,_ in rows if path==str(candidate)]
+    req(len(candidate_opts)==1 and {"rw","nosuid","nodev","noexec"}<=candidate_opts[0]
+        and "ro" not in candidate_opts[0],"R75_OVERLAY_FLAGS")
+    # Paths are canonical fixed paths without mountinfo escape characters.
+    # Capture exact records, including mount IDs, devices, roots, flags,
+    # filesystem type and superblock options; compare across the rehearsal.
+    scope={str(parent),str(original),str(candidate),str(lower)}
+    records=[line for line in raw.splitlines() if line.split()[4] in scope]
+    req(len(records)==4,"R75_MOUNT_RECORDS")
+    overlay=[line for line in records if line.split()[4]==str(candidate)]
+    req(len(overlay)==1 and overlay[0].split(" - ",1)[1].split()[0]=="overlay",
+        "R75_OVERLAY_TYPE")
+    # Exact backing layers must be the already-created temporary workspace.
+    opts=set(overlay[0].split(" - ",1)[1].split()[2].split(","))
+    req({"lowerdir="+str(lower),"upperdir="+str(lower.parent/"upper"),
+        "workdir="+str(lower.parent/"overlay-work")}<=opts,"R75_OVERLAY_BACKING")
+    return tuple(sorted(records))
+
 def namespace(work,parent_net,parent_mount,candidate_pin,original_pin):
     sys.path.insert(0,str(Path(__file__).resolve().parent))
     import frfinance_m18_15_f2b_oracle_trial as r8
@@ -353,6 +388,9 @@ def namespace(work,parent_net,parent_mount,candidate_pin,original_pin):
         lower=r8.mount_scope(r8.ORIGINAL,r8.CANDIDATE,work,parent_mount,ci=False)
         baseline=r8.manifest(lower)
         req(baseline[1]==candidate_pin,"R75_LOWER_PIN")
+    with diagnose("NS_MOUNT_BEFORE"):
+        topology=protected_topology(Path("/proc/self/mountinfo").read_text(),
+            r8.ORIGINAL,r8.CANDIDATE,lower)
     with diagnose("NS_SOURCE_BEFORE"):
         for path in (r8.BASE,r8.VENV,r8.r3.CONFIG.parent):
             r8.f1.command(["mount","--bind",path,path])
@@ -397,10 +435,13 @@ def namespace(work,parent_net,parent_mount,candidate_pin,original_pin):
                 except subprocess.TimeoutExpired:
                     pg.kill();pg.wait(timeout=5);raise Blocked("R75_PG_STOP_TIMEOUT")
             req(pg.returncode==0,"R75_PG_STOP")
-    with diagnose("NS_LOWER_PRESERVATION"):
-        req(r8.manifest(lower)==baseline and r8.manifest(r8.ORIGINAL)[1]==original_pin,"R75_LOWER_DRIFT")
-        for path in (r8.ORIGINAL,lower,r8.ORIGINAL.parent):
-            r8.protected_mount(Path("/proc/self/mountinfo").read_text(),path)
+    with diagnose("NS_LOWER_MANIFEST"):
+        req(r8.manifest(lower)==baseline,"R75_LOWER_DRIFT")
+    with diagnose("NS_ORIGINAL_MANIFEST"):
+        req(r8.manifest(r8.ORIGINAL)[1]==original_pin,"R75_ORIGINAL_DRIFT")
+    with diagnose("NS_MOUNT_AFTER"):
+        req(protected_topology(Path("/proc/self/mountinfo").read_text(),
+            r8.ORIGINAL,r8.CANDIDATE,lower)==topology,"R75_MOUNT_TOPOLOGY_DRIFT")
     with diagnose("NS_LISTENERS"):
         req(not r8.f1.command(["ss","-ltnH"]).strip() and not r8.f1.command(["ss","-lunH"]).strip(),"R75_LISTENER")
     with diagnose("NS_SOURCE_AFTER"):
@@ -540,8 +581,10 @@ def trial(guard,files,ev,stage,bootstrap):
         r8.f1.offline()
         req(work.resolve(strict=True)==work and work.parent==Path("/tmp") and work.name.startswith("frfinance-f2b-r8-r75-"),"R75_CLEANUP_SCOPE")
         shutil.rmtree(work)
-    delivery.prior_absent(owned=LOCK)
-    req(host_state(guard,files,ev)==before,"R75_AFTER_DRIFT")
+        # Also prove host preservation on a failed namespace trial. A failed
+        # preservation check supersedes the functional diagnostic.
+        delivery.prior_absent(owned=LOCK)
+        req(host_state(guard,files,ev)==before,"R75_AFTER_DRIFT")
     return before[2]
 
 def remote(head,digest,bootstrap_pin):

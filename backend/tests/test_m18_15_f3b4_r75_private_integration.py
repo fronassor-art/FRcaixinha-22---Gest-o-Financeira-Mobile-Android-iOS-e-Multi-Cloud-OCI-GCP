@@ -207,4 +207,63 @@ class Guards(unittest.TestCase):
                 with r.diagnose("NS_PG_STOP_AFTER_FAILURE"):
                     raise RuntimeError("sensitive")
 
+
+    def test_r756_exact_mount_topology_and_strict_leaf_guard(self):
+        from frfinance_m18_15_f2b_mount_rollback import protected_mount
+        parent=Path("/var/lib/postgresql/18")
+        original=parent/"frfinance";candidate=parent/".e6"
+        lower=Path("/tmp/frfinance-f2b-r8-test/lower")
+        ro="ro,nosuid,nodev,noexec"
+        rw="rw,nosuid,nodev,noexec"
+        def line(mid,pid,dev,root,path,flags,fs,source,superopts):
+            return f"{mid} {pid} {dev} {root} {path} {flags} - {fs} {source} {superopts}"
+        records=[
+            line(10,1,"8:1","/var/lib/postgresql/18",parent,ro,"ext4","/dev/sda1","rw"),
+            line(11,10,"8:1","/var/lib/postgresql/18/frfinance",original,ro,"ext4","/dev/sda1","rw"),
+            line(12,10,"0:44","/",candidate,rw,"overlay","overlay",
+                f"rw,lowerdir={lower},upperdir={lower.parent/'upper'},workdir={lower.parent/'overlay-work'}"),
+            line(13,1,"8:1","/var/lib/postgresql/18/.e6",lower,ro,"ext4","/dev/sda1","rw"),
+        ]
+        raw="\n".join(records)
+        # The former R75 check necessarily failed on the valid parent.
+        with self.assertRaisesRegex(RuntimeError,"F2B_ORIGINAL_SUBMOUNT"):
+            protected_mount(raw,parent)
+        baseline=r.protected_topology(raw,original,candidate,lower)
+        self.assertEqual(len(baseline),4)
+        self.assertEqual(r.protected_topology("\n".join(reversed(records)),original,candidate,lower),baseline)
+        # Changed mount identity remains structurally valid but cannot match baseline.
+        drift=raw.replace("12 10 0:44","42 10 0:44")
+        self.assertNotEqual(r.protected_topology(drift,original,candidate,lower),baseline)
+        bad=[
+            raw.replace(f"{parent} {ro}",f"{parent} {rw}"),
+            raw.replace(f"{original} {ro}",f"{original} {rw}"),
+            raw.replace(f"{lower} {ro}",f"{lower} {rw}"),
+            raw.replace(f"{candidate} {rw}",f"{candidate} {ro}"),
+            raw.replace(" - overlay overlay "," - tmpfs tmpfs "),
+            raw.replace(f"lowerdir={lower}", "lowerdir=/unapproved"),
+            raw.replace(f"upperdir={lower.parent/'upper'}","upperdir=/unapproved"),
+            raw.replace(f"workdir={lower.parent/'overlay-work'}","workdir=/unapproved"),
+            raw.replace(" - ext4"," shared:42 - ext4",1),
+            "\n".join(records[:2]+records[3:]),
+            raw+"\n"+records[2],
+        ]
+        for p in (parent/"extra",original/"extra",candidate/"extra",lower/"extra"):
+            bad.append(raw+"\n"+line(14,10,"0:45","/",p,rw,"tmpfs","tmpfs","rw"))
+        for invalid in bad:
+            with self.subTest(case=bad.index(invalid)):
+                with self.assertRaises(RuntimeError):
+                    r.protected_topology(invalid,original,candidate,lower)
+
+    def test_r756_path_scope_and_distinct_manifest_diagnostics(self):
+        parent=Path("/var/lib/postgresql/18")
+        original=parent/"frfinance";candidate=parent/".e6"
+        for other,lower in ((original,Path("/tmp/lower")),(Path("/tmp/e6"),Path("/tmp/lower")),
+                            (candidate,parent/"lower")):
+            with self.assertRaisesRegex(r.Blocked,"R75_MOUNT_PATH_SCOPE"):
+                r.protected_topology("",original,other,lower)
+        for stage in ("NS_LOWER_MANIFEST","NS_ORIGINAL_MANIFEST","NS_MOUNT_BEFORE","NS_MOUNT_AFTER"):
+            with self.assertRaisesRegex(r.Diagnostic,"^R75_DIAG_"+stage+"$"):
+                with r.diagnose(stage):
+                    raise RuntimeError("private details")
+
 if __name__=="__main__":unittest.main()
