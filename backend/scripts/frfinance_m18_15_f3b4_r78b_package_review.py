@@ -66,6 +66,7 @@ STAGES=frozenset("R78B1_DIAG_"+x for x in (
     "SIM_ACTION_COUNT","SIM_ACTION","SIM_ARCH","SIM_SUMMARY","SIM_STATUS_DRIFT",
     "SIM_INDEX_SCOPE","SIM_INDEX_UPDATE","SIM_INDEX_SIGNATURE","SIM_PACKAGE_DRIFT",
     "SIM_APT_UNMET","SIM_APT_NO_CANDIDATE","SIM_APT_TIMEOUT","SIM_APT_OUTPUT",
+    "SIM_PLAN_FORMAT","SIM_PLAN_METADATA","SIM_PLAN_BINDING",
     "REMOTE_BOOTSTRAP","REMOTE_IDENTITY","REMOTE_STAGE","REMOTE_CLEANUP","REMOTE_RECEIPT",
     "SSH_CUSTODY","SSH_LOCATOR","SSH_RECEIPT","RELAY_RECEIPT",
     *(hop+"_"+reason for hop in ("SSH","RELAY") for reason in (
@@ -319,7 +320,121 @@ def run_solver(env,work,version):
     return output
 
 
-def simulate_dependencies(f1,r8,work,status,status_pin,ver):
+PLAN_NAME_RE=r"[a-z0-9][a-z0-9+.\-]{1,127}"
+PLAN_MAX_PACKAGES=16
+PLAN_RESULT="DEPENDENCY_ACTIONS_REVIEW_REQUIRED_NO_INSTALL"
+
+def parse_extra_actions(raw,version):
+    # Only public archive package names and versions leave the host.
+    # Refuse unknown formats, removals and unpaired actions; no policy
+    # change to the original Caddy-only success path.
+    with stage("SIM_PLAN_FORMAT"):
+        req(type(raw) is str and len(raw)<131072 and re.fullmatch(VERSION_RE,version),"R78B1_PLAN_INPUT")
+        lines=[x for x in raw.splitlines() if x.startswith(("Inst ","Conf ","Remv ","Purg "))]
+        req(2<len(lines)<=2*PLAN_MAX_PACKAGES,"R78B1_PLAN_COUNT")
+        pattern=(r"(Inst|Conf) ("+PLAN_NAME_RE+r")(?::(arm64|all))?"
+            r"(?: \[("+VERSION_RE+r")\])? \(("+VERSION_RE+r") [^\r\n\[\]]+ \[(arm64|all)\]\)")
+        packages={};configured=set();order=[]
+        for line in lines:
+            m=re.fullmatch(pattern,line)
+            req(m is not None,"R78B1_PLAN_ACTION_FORMAT")
+            verb,name,suffix,old,ver,arch=m.groups()
+            req(suffix in (None,arch) or (suffix=="arm64" and arch=="all"),"R78B1_PLAN_ARCH")
+            if verb=="Inst":
+                req(name not in packages and (old is None or old!=ver),"R78B1_PLAN_DUPLICATE")
+                packages[name]={"name":name,"architecture":arch,"version":ver,"old_version":old}
+            else:
+                req(old is None and name in packages and name not in configured
+                    and (ver,arch)==(packages[name]["version"],packages[name]["architecture"]),
+                    "R78B1_PLAN_CONFIG_PAIR")
+                configured.add(name)
+            order.append({"verb":verb,"name":name})
+        req(set(packages)==configured and "caddy" in packages and
+            packages["caddy"]=={"name":"caddy","architecture":"arm64","version":version,"old_version":None},
+            "R78B1_PLAN_CADDY")
+        summaries=re.findall(r"(?m)^([0-9]+) upgraded, ([0-9]+) newly installed, 0 to remove and [0-9]+ not upgraded\.$",raw)
+        req(len(summaries)==1,"R78B1_PLAN_SUMMARY")
+        upgraded,new=map(int,summaries[0])
+        req(upgraded==sum(p["old_version"] is not None for p in packages.values())
+            and new==len(packages)-upgraded,"R78B1_PLAN_SUMMARY_COUNT")
+        return {"packages":list(packages.values()),"order":order,"upgraded":upgraded,"new":new,"removed":0}
+
+def signed_plan_record(raw,p):
+    # apt-cache reads the already verified main/universe index. Never
+    # include filenames, descriptions, dependencies or other raw output.
+    with stage("SIM_PLAN_METADATA"):
+        req(type(raw) is str and 0<len(raw)<=1024*1024,"R78B1_PLAN_RECORD_SIZE")
+        records=set()
+        for para in raw.strip().split("\n\n"):
+            fields={}
+            for line in para.splitlines():
+                if line and not line[0].isspace() and ": " in line:
+                    k,v=line.split(": ",1)
+                    req(k not in fields,"R78B1_PLAN_DUPLICATE_FIELD");fields[k]=v
+            if tuple(fields.get(k) for k in ("Package","Version","Architecture"))!=(
+                p["name"],p["version"],p["architecture"]):continue
+            filename=fields.get("Filename","")
+            match=re.fullmatch(r"pool/(main|universe)/[A-Za-z0-9.+~_/-]+\.deb",filename)
+            digest=fields.get("SHA256","");size=fields.get("Size","")
+            # Installed status entries without a signed archive record
+            # are not evidence. Reject malformed or conflicting records.
+            if not filename and not digest and not size:continue
+            req(match is not None and ".." not in filename.split("/")
+                and pin(digest) and re.fullmatch(r"[1-9][0-9]{0,8}",size)
+                and int(size)<=100000000,"R78B1_PLAN_RECORD")
+            records.add((digest,int(size),match.group(1)))
+        req(len(records)==1,"R78B1_PLAN_RECORD_AMBIGUOUS")
+        digest,size,component=next(iter(records))
+        return {"sha256":digest,"size":size,"component":component}
+
+def collect_extra_actions(f1,env,raw,version):
+    plan=parse_extra_actions(raw,version)
+    with stage("SIM_PLAN_METADATA"):
+        for p in plan["packages"]:
+            record=f1.command(["apt-cache","show",p["name"]+"="+p["version"]],env=env,limit=15)
+            p.update(signed_plan_record(record,p))
+    return plan
+
+def validate_extra_plan(plan,package):
+    with stage("SIM_PLAN_BINDING"):
+        req(type(plan) is dict and set(plan)=={"packages","order","upgraded","new","removed"},
+            "R78B1_PLAN_SCOPE")
+        packages=plan["packages"];order=plan["order"]
+        req(type(packages) is list and 2<=len(packages)<=PLAN_MAX_PACKAGES
+            and type(order) is list and len(order)==2*len(packages),"R78B1_PLAN_LENGTH")
+        by_name={}
+        for p in packages:
+            req(type(p) is dict and set(p)=={"name","architecture","version","old_version","sha256","size","component"}
+                and type(p["name"]) is str and re.fullmatch(PLAN_NAME_RE,p["name"])
+                and p["name"] not in by_name and p["architecture"] in ("arm64","all")
+                and type(p["version"]) is str and re.fullmatch(VERSION_RE,p["version"])
+                and (p["old_version"] is None or (type(p["old_version"]) is str
+                    and re.fullmatch(VERSION_RE,p["old_version"]) and p["old_version"]!=p["version"]))
+                and pin(p["sha256"]) and type(p["size"]) is int and 0<p["size"]<=100000000
+                and p["component"] in ("main","universe"),"R78B1_PLAN_PACKAGE")
+            by_name[p["name"]]=p
+        installed=[];configured=set()
+        for a in order:
+            req(type(a) is dict and set(a)=={"verb","name"} and type(a["name"]) is str
+                and a["name"] in by_name,"R78B1_PLAN_ORDER")
+            name=a["name"]
+            if a["verb"]=="Inst":
+                req(name not in installed,"R78B1_PLAN_ORDER_DUP");installed.append(name)
+            else:
+                req(a["verb"]=="Conf" and name in installed and name not in configured,"R78B1_PLAN_ORDER_PAIR")
+                configured.add(name)
+        req(installed==list(by_name) and set(installed)==configured,"R78B1_PLAN_ORDER_SCOPE")
+        upgraded=sum(p["old_version"] is not None for p in packages)
+        req(all(type(plan[k]) is int for k in ("upgraded","new","removed"))
+            and (plan["upgraded"],plan["new"],plan["removed"])==(upgraded,len(packages)-upgraded,0),
+            "R78B1_PLAN_COUNTS")
+        c=by_name.get("caddy")
+        req(c is not None and c["old_version"] is None and
+            all(c[k]==package[k] for k in ("name","architecture","version","sha256","size")),
+            "R78B1_PLAN_CADDY_PIN")
+        return plan
+
+def simulate_dependencies(f1,r8,work,status,status_pin,ver,*,report_extra=False):
     # No dependency downloads, host APT writes or transactions.
     apt=work/"apt";snapshot=apt/"status"
     with stage("SIM_STATUS_SNAPSHOT"):
@@ -331,7 +446,10 @@ def simulate_dependencies(f1,r8,work,status,status_pin,ver):
         with stage("SIM_APT_COMMAND"):
             req(re.fullmatch(VERSION_RE,ver),"R78B1_SOLVER_VERSION")
             out=run_solver(env,work,ver)
-        return simulation(out,ver)
+        try:return simulation(out,ver)
+        except Diagnostic as exc:
+            if not report_extra or str(exc)!="R78B1_DIAG_SIM_EXTRA_ACTIONS":raise
+            return collect_extra_actions(f1,env,out,ver)
     finally:
         with stage("SIM_STATUS_DRIFT"):
             req(sha(r8.regular(snapshot,32*1024*1024))==status_pin,"R78B1_STATUS_DRIFT")
@@ -446,7 +564,8 @@ def review_host(guard,files,ev,extra):
             package["vendor_config_sha256"]=sha(r8.regular(default,128*1024))
         with stage("DEPENDENCY_SIMULATION"):
             prepare_solver_indexes(f1,r8,work,package)
-            actions=simulate_dependencies(f1,r8,work,status,status_pin,ver)
+            actions=simulate_dependencies(f1,r8,work,status,status_pin,ver,report_extra=True)
+            if type(actions) is dict:validate_extra_plan(actions,package)
         with stage("CONFIG_REVIEW"):
             req(blob(extra["Caddyfile"])==EXTRA["Caddyfile"][1]
                 and blob(extra["api.service.template"])==EXTRA["api.service.template"][1],"R78B1_TEMPLATE")
@@ -501,6 +620,47 @@ def verify_result(r74,files,raw,head,ev,code_pin):
     req(type(obj) is dict and obj==receipt_result(r74,files,head,ev,code_pin,
         {k:obj.get(k) for k in keys}),"R78B1_RESULT_BINDING")
     return obj
+
+def dependency_report_result(r74,files,head,ev,code_pin,observed):
+    # Keep receipt_result/verify_result strictly Caddy-only. This is
+    # evidence of a blocked simulation, never an installation receipt.
+    plan=observed["simulation"]
+    validate_extra_plan(plan,observed["package"])
+    result=receipt_result(r74,files,head,ev,code_pin,
+        dict(observed,simulation=["INSTALL_CADDY_ONLY","CONFIGURE_CADDY_ONLY"]))
+    result.update(result=PLAN_RESULT,simulation=plan,
+        package_scripts_review="CADDY_HASHES_ONLY_DEPENDENCIES_NOT_DOWNLOADED",
+        install_plan="BLOCKED_REQUIRES_EXACT_DEPENDENCY_AND_ROLLBACK_REVIEW",
+        host_preservation="REOBSERVED_AFTER_TEMP_CLEANUP")
+    req(len(canonical(result))<=16384,"R78B1_PLAN_REPORT_LIMIT")
+    return result
+
+def exchange_result(r74,files,head,ev,code_pin,observed):
+    if type(observed.get("simulation")) is dict:
+        return dependency_report_result(r74,files,head,ev,code_pin,observed)
+    return receipt_result(r74,files,head,ev,code_pin,observed)
+
+def verify_exchange_result(r74,files,raw,head,ev,code_pin):
+    obj=parse(raw)
+    if type(obj) is dict and obj.get("result")==PLAN_RESULT:
+        keys=("host_witness_sha256","dpkg_status_sha256","package","simulation","target_states")
+        req(obj==dependency_report_result(r74,files,head,ev,code_pin,
+            {k:obj.get(k) for k in keys}),"R78B1_PLAN_REPORT_BINDING")
+        return obj
+    return verify_result(r74,files,raw,head,ev,code_pin)
+
+def emit_native_result(result,verified):
+    # A verified blocked report travels with protocol success but exits
+    # the operator command nonzero. It can never print a PASS receipt.
+    if verified["result"]==PLAN_RESULT:
+        print("R78B1_DEPENDENCY_REPORT="+result.decode("ascii"),flush=True)
+        print("R78B1_PACKAGE_REVIEW=BLOCKED_EXTRA_ACTIONS",flush=True)
+        print("R78B1_REMOTE_STATE=PRESERVED_AFTER_TEMP_CLEANUP",flush=True)
+        print("R78B1_PACKAGE_INSTALLATIONS=NONE\nR78B1_DATABASE_AUTHORITY=TERMUX_UNCHANGED\nR78B1_DEPLOYMENT=NOT_AUTHORIZED\nR78B1_PRODUCTION=BLOCKED",flush=True)
+        return 2
+    print("R78B1_RECEIPT="+result.decode("ascii"))
+    print("R78B1_PACKAGE_REVIEW=PASS_NO_INSTALL\nR78B1_PERSISTENT_DB_WRITES=NONE\nR78B1_DATABASE_AUTHORITY=TERMUX_UNCHANGED\nR78B1_DEPLOYMENT=NOT_AUTHORIZED\nR78B1_PRODUCTION=BLOCKED")
+    return 0
 
 def initial(raw):
     req(type(raw) is bytes and 0<len(raw)<=LIMIT,"R78B1_INPUT_LIMIT")
@@ -649,7 +809,7 @@ def remote(head,digest,bootstrap_pin):
                     folder.rmdir()
         with stage("REMOTE_CLEANUP"):old["prior_absent"]()
         with stage("REMOTE_RECEIPT"):
-            sys.stdout.buffer.write(canonical(receipt_result(r74,files,head,ev,bootstrap_pin,observed)))
+            sys.stdout.buffer.write(canonical(exchange_result(r74,files,head,ev,bootstrap_pin,observed)))
             sys.stdout.buffer.flush()
 
 def debian(head,digest,bootstrap_pin):
@@ -681,7 +841,7 @@ def debian(head,digest,bootstrap_pin):
                     "-o","ServerAliveInterval=10","-o","ServerAliveCountMax=3","-i",str(old["KEY"]),"ubuntu@"+dest,cmd]
                 result=exchange(r74,argv,initial(raw)+initial(bootstrap),1200,hop="SSH")
                 with stage("SSH_RECEIPT"):
-                    verify_result(r74,files,result,head,ev,bootstrap_pin)
+                    verify_exchange_result(r74,files,result,head,ev,bootstrap_pin)
                 results.append(result);return 0
             except BaseException as exc:
                 failures.append(exc if isinstance(exc,Diagnostic) else Diagnostic("R78B1_DIAG_DEBIAN"));raise
@@ -722,6 +882,7 @@ def native(head,plan_json,restore_json,prior_json,deploy_json,https_json):
     _,audit=delivery.downloaded("FR_Finance_Auditoria_OCI_Readonly",delivery.AUDIT_SHA)
     print("R78B1_R78A_RECEIPT_SHA256=VERIFIED",flush=True)
     print("R78B1_SCOPE=SIGNED_TEMPORARY_PACKAGE_AND_INSTALL_SIMULATION_ONLY",flush=True)
+    print("R78B1_EXTRA_ACTIONS=REPORT_ONLY_NO_INSTALL",flush=True)
     token=input("Confirme a autorizacao: "+approval_token(head,code_pin)+"\n").strip()
     window=input("Confirme a janela de manutencao: "+WINDOW+"\n").strip()
     raw=pack(r74,r75,head,files,raw74,extra,plan,restore,prior,deploy,https,code_pin,token,window)
@@ -731,23 +892,22 @@ def native(head,plan_json,restore_json,prior_json,deploy_json,https_json):
         result=exchange(r74,["proot-distro","login","debian","--",DEBIAN,"-I","-B","-u","-c",
             bootstrap.decode(),"--debian",head,sha(raw),code_pin],initial(envelope),1260,hop="RELAY")
         with stage("RELAY_RECEIPT"):
-            verify_result(r74,files,result,head,ev,code_pin)
+            verified=verify_exchange_result(r74,files,result,head,ev,code_pin)
         cap.preflight(head)
         req(r74.native_sources(head)==(files,raw74) and read("backend/scripts/"+SELF)==bootstrap
             and checked_extra({n:read(rel) for n,(rel,_) in EXTRA.items()})==extra,"R78B1_LOCAL_DRIFT")
     except BaseException:
         print("R78B1_REMOTE_STATE=UNCONFIRMED_NO_RETRY",flush=True);raise
-    print("R78B1_RECEIPT="+result.decode("ascii"))
-    print("R78B1_PACKAGE_REVIEW=PASS_NO_INSTALL\nR78B1_PERSISTENT_DB_WRITES=NONE\nR78B1_DATABASE_AUTHORITY=TERMUX_UNCHANGED\nR78B1_DEPLOYMENT=NOT_AUTHORIZED\nR78B1_PRODUCTION=BLOCKED")
+    return emit_native_result(result,verified)
 
 def main(args):
     resource.setrlimit(resource.RLIMIT_CORE,(0,0));os.umask(0o077)
-    if len(args)==7 and args[0]=="--native":native(*args[1:])
+    if len(args)==7 and args[0]=="--native":return native(*args[1:])
     elif len(args)==4 and args[0]=="--remote":remote(*args[1:])
     elif len(args)==4 and args[0]=="--debian":debian(*args[1:])
     else:raise Blocked("R78B1_MODE")
 if __name__=="__main__":
-    try:main(sys.argv[1:])
+    try:exit_code=main(sys.argv[1:])
     except BaseException as exc:
         mode=sys.argv[1:2]
         reason=str(exc) if isinstance(exc,Diagnostic) and str(exc) in STAGES else (
@@ -757,3 +917,4 @@ if __name__=="__main__":
             try:sys.stdout.buffer.write(canonical({"reason":reason}));sys.stdout.buffer.flush()
             except Exception:pass
         print("R78B1_REASON="+reason,file=sys.stderr,flush=True);sys.exit(1)
+    sys.exit(exit_code or 0)

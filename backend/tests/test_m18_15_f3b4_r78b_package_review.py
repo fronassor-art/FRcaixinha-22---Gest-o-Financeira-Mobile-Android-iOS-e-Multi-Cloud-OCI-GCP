@@ -1,5 +1,7 @@
 """R78-B1 isolated review guards, no OCI, no package installation."""
 import copy
+import contextlib
+import io
 import subprocess
 from pathlib import Path
 import sys
@@ -171,10 +173,13 @@ class Package(unittest.TestCase):
             self.assertEqual(len(target),1)
             index=Path(target[0])
             self.assertEqual(index.parent,apt/"lists")
-            def stanza(name,version,depends=""):
-                return f"Package: {name}\nVersion: {version}\nArchitecture: arm64\n"+(
-                    f"Depends: {depends}\n" if depends else "")+f"Filename: {name}.deb\nSize: 100\nDescription: fixture\n\n"
-            f1=SimpleNamespace(BASE_ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+            def stanza(name,version,depends="",arch="arm64"):
+                return f"Package: {name}\nVersion: {version}\nArchitecture: {arch}\n"+(
+                    f"Depends: {depends}\n" if depends else "")+f"Filename: pool/main/{name}.deb\nSHA256: "+("2"*64 if name=="caddy" else "9"*64)+"\nSize: 100\nDescription: fixture\n\n"
+            def command(args,**kw):
+                self.assertEqual(args[0],"apt-cache")
+                return subprocess.check_output(args,env=kw["env"],text=True,timeout=kw["limit"])
+            f1=SimpleNamespace(BASE_ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"},command=command)
             r8=SimpleNamespace(regular=lambda p,limit:p.read_bytes())
             cases=[
                 (stanza("caddy",self.version,"libc6 (>= 2.34)"),None),
@@ -192,6 +197,15 @@ class Package(unittest.TestCase):
                             b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version)
                     self.assertEqual(snapshot.read_bytes(),status)
                     self.assertEqual(list((apt/"archives").iterdir()),[])
+            snapshot.write_bytes(b"")
+            index.write_text(stanza("caddy",self.version,"libextra, helper-data")+
+                stanza("libextra","1")+stanza("helper-data","1.2",arch="all"))
+            plan=b.simulate_dependencies(f1,r8,work,status,b.sha(status),self.version,report_extra=True)
+            self.assertEqual({p["name"] for p in plan["packages"]},{"caddy","libextra","helper-data"})
+            self.assertEqual(next(p["architecture"] for p in plan["packages"] if p["name"]=="helper-data"),"all")
+            self.assertEqual(b.validate_extra_plan(plan,dict(self.obs["package"],size=100)),plan)
+            self.assertEqual(snapshot.read_bytes(),status)
+            self.assertEqual(list((apt/"archives").iterdir()),[])
     def test_solver_timeout_and_raw_failure_redaction(self):
         with tempfile.TemporaryDirectory() as d:
             work=Path(d)
@@ -217,6 +231,82 @@ class Package(unittest.TestCase):
             with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_SIM_APT_OUTPUT$"):
                 b.bounded_solver([sys.executable,"-I","-B","-c",
                     "import sys;sys."+stream+".write('x'*140000)"],{})
+
+    def extra_fixture(self):
+        v=self.version
+        return ("0 upgraded, 2 newly installed, 0 to remove and 10 not upgraded.\n"
+            "Inst helper-data (1.2 Ubuntu [all])\n"
+            f"Inst caddy ({v} Ubuntu [arm64])\n"
+            "Conf helper-data (1.2 Ubuntu [all])\n"
+            f"Conf caddy ({v} Ubuntu [arm64])\n")
+
+    def plan_fixture(self):
+        plan=b.parse_extra_actions(self.extra_fixture(),self.version)
+        for p in plan["packages"]:
+            p.update(sha256="2"*64 if p["name"]=="caddy" else "9"*64,
+                size=12345 if p["name"]=="caddy" else 100,component="universe" if p["name"]=="caddy" else "main")
+        return plan
+
+    def test_extra_plan_typed_actions_and_fail_closed(self):
+        raw=self.extra_fixture()
+        plan=self.plan_fixture()
+        self.assertEqual(b.validate_extra_plan(plan,self.obs["package"]),plan)
+        self.assertEqual([p["architecture"] for p in plan["packages"]],["all","arm64"])
+        with self.assertRaisesRegex(b.Diagnostic,"SIM_EXTRA_ACTIONS"):
+            b.simulation(raw,self.version)
+        for broken in (raw+"Remv other [1]\n",raw.replace("Conf helper-data","Conf private/path"),
+                       raw.replace("[all]","[amd64]"),raw.replace("2 newly","3 newly"),
+                       raw.replace("Conf helper-data","Conf caddy"),raw.replace("Inst helper-data","Inst caddy"),
+                       raw.replace(self.version,"9.9")):
+            with self.subTest(broken=broken),self.assertRaisesRegex(b.Diagnostic,"SIM_PLAN_FORMAT"):
+                b.parse_extra_actions(broken,self.version)
+        upgraded=raw.replace("0 upgraded, 2 newly","1 upgraded, 1 newly").replace(
+            "Inst helper-data (","Inst helper-data [1.0] (")
+        self.assertEqual(b.parse_extra_actions(upgraded,self.version)["packages"][0]["old_version"],"1.0")
+
+    def test_signed_extra_record_rejects_drift_and_ambiguous_metadata(self):
+        p=self.plan_fixture()["packages"][0]
+        record="Package: helper-data\nVersion: 1.2\nArchitecture: all\nFilename: pool/main/h/helper-data.deb\nSHA256: "+"9"*64+"\nSize: 100\n"
+        self.assertEqual(b.signed_plan_record(record,p),{"sha256":"9"*64,"size":100,"component":"main"})
+        self.assertEqual(b.signed_plan_record(record+"\n"+record,p)["size"],100)
+        for bad in (record.replace("pool/main","pool/multiverse"),
+                    record.replace("pool/main/h/","pool/main/../"),record.replace("Architecture: all","Architecture: amd64"),
+                    record+"\n"+record.replace("9"*64,"8"*64),record.replace("Size: 100","Size: 0")):
+            with self.subTest(bad=bad),self.assertRaisesRegex(b.Diagnostic,"SIM_PLAN_METADATA"):
+                b.signed_plan_record(bad,p)
+
+    def test_extra_report_distinct_from_receipt_and_exit_nonzero(self):
+        observed=dict(self.obs,simulation=self.plan_fixture())
+        report=b.exchange_result(None,None,"9"*40,self.ev,"a"*64,observed)
+        raw=b.canonical(report)
+        self.assertEqual(b.verify_exchange_result(None,None,raw,"9"*40,self.ev,"a"*64),report)
+        self.assertEqual(report["result"],b.PLAN_RESULT)
+        self.assertEqual(report["host_preservation"],"REOBSERVED_AFTER_TEMP_CLEANUP")
+        self.assertEqual(report["package_installations"],"NONE")
+        self.assertEqual(report["deployment"],"NOT_AUTHORIZED")
+        self.assertEqual(report["production"],"BLOCKED")
+        with self.assertRaises(b.Blocked):
+            b.verify_result(None,None,raw,"9"*40,self.ev,"a"*64)
+        for field,val in (("production","READY"),("host_preservation","NONE"),("package_installations","YES"),
+                          ("source_head","8"*40),("result","SIGNED_PACKAGE_SIMULATED_NO_INSTALL")):
+            with self.subTest(field=field),self.assertRaises(b.Blocked):
+                b.verify_exchange_result(None,None,b.canonical(dict(report,**{field:val})),"9"*40,self.ev,"a"*64)
+        for field,val in (("sha256","8"*64),("size",1),("version","9"),("architecture","all")):
+            plan=copy.deepcopy(observed["simulation"])
+            plan["packages"][1][field]=val
+            with self.assertRaises(b.Blocked):
+                b.exchange_result(None,None,"9"*40,self.ev,"a"*64,dict(observed,simulation=plan))
+        plan=copy.deepcopy(observed["simulation"]);plan["order"].reverse()
+        with self.assertRaises(b.Blocked):b.validate_extra_plan(plan,self.obs["package"])
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(b.emit_native_result(raw,report),2)
+        self.assertIn("R78B1_DEPENDENCY_REPORT=",out.getvalue())
+        self.assertIn("R78B1_PACKAGE_REVIEW=BLOCKED_EXTRA_ACTIONS",out.getvalue())
+        self.assertNotIn("R78B1_RECEIPT=",out.getvalue())
+        self.assertNotIn("PASS_NO_INSTALL",out.getvalue())
+        for hop in ("SSH","RELAY"):
+            self.assertEqual(b.classify_reply(hop,0,raw,b"private-data"),raw)
 
     def test_failed_review_cleans_and_reattests_before_propagating(self):
         for fail in (False,True):
