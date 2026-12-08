@@ -470,11 +470,72 @@ class Package(unittest.TestCase):
             # deepcopy preserves shared references only in altered.
             with self.assertRaises(b.Blocked):
                 b.exchange_result(None,None,"9"*40,ev,"a"*64,altered)
+            # A changed dpkg digest with the exact original package set
+            # produces only a separate, blocked report; the script bytes
+            # can still be examined without accepting the new baseline.
+            drift=copy.deepcopy(observed);drift["dpkg_status_sha256"]="8"*64
+            dr=b.exchange_result(None,None,"9"*40,ev,"a"*64,drift)
+            self.assertEqual(dr["result"],b.R5_RESULT)
+            self.assertEqual(dr["artifact_review"],"EXACT_PUBLIC_SCRIPTS_ONLY_NOT_EXECUTED")
+            self.assertEqual(dr["prior_dpkg_status_sha256"],prior["dpkg_status_sha256"])
+            self.assertEqual(dr["drift"],{"dpkg_status":True,"target_fields":[],"package_fields":[],"simulation":False})
+            self.assertEqual(b.verify_exchange_result(None,None,b.canonical(dr),"9"*40,ev,"a"*64),dr)
+            with self.assertRaises(b.Blocked):b.verify_result(None,None,b.canonical(dr),"9"*40,ev,"a"*64)
+            for k,v in (("historical_baseline","REBASED"),("package_installations","YES"),("drift",{}),
+                        ("prior_dpkg_status_sha256","8"*64),("production","READY")):
+                with self.assertRaises(b.Blocked):
+                    b.verify_exchange_result(None,None,b.canonical(dict(dr,**{k:v})),"9"*40,ev,"a"*64)
+            buf=io.StringIO()
+            with contextlib.redirect_stdout(buf):self.assertEqual(b.emit_native_result(b.canonical(dr),dr),3)
+            self.assertIn("R78B1R5_DRIFT_REPORT=",buf.getvalue())
+            self.assertNotIn("PASS_NO_INSTALL",buf.getvalue())
             out=io.StringIO()
             with contextlib.redirect_stdout(out):
                 self.assertEqual(b.emit_native_result(raw,report),2)
             self.assertIn("R78B1R4_ARTIFACT_REPORT=",out.getvalue())
             self.assertNotIn("PASS_NO_INSTALL",out.getvalue())
+
+    def test_r5_target_drift_stops_before_package_acquisition(self):
+        prior=b.parse(b.R3_REPORT)
+        ev={"approved":prior["restore_plan_sha256"],"receipt":{"candidate_manifest":prior["candidate_manifest"]}}
+        obs={k:prior[k] for k in ("host_witness_sha256","dpkg_status_sha256","target_states")}
+        obs["target_states"]=dict(obs["target_states"],**{b.TARGETS[1]:"MASK_DEV_NULL"})
+        obs.update(package=None,simulation=None,artifact_reviews=None)
+        dr=b.exchange_result(None,None,"9"*40,ev,"a"*64,obs)
+        self.assertEqual(dr["drift"]["target_fields"],[b.TARGETS[1]])
+        self.assertIsNone(dr["drift"]["simulation"])
+        self.assertEqual(dr["artifact_review"],"NOT_PERFORMED")
+        self.assertEqual(b.verify_exchange_result(None,None,b.canonical(dr),"9"*40,ev,"a"*64),dr)
+        for key,val in (("package",prior["package"]),("simulation",prior["simulation"]),("artifact_reviews",{})):
+            with self.assertRaises(b.Blocked):
+                b.exchange_result(None,None,"9"*40,ev,"a"*64,dict(obs,**{key:val}))
+
+    def test_r5_package_and_simulation_drift_no_extra_artifact_download(self):
+        prior=b.parse(b.R3_REPORT)
+        ev={"approved":prior["restore_plan_sha256"],"receipt":{"candidate_manifest":prior["candidate_manifest"]}}
+        obs={k:copy.deepcopy(prior[k]) for k in b.R5_KEYS if k!="artifact_reviews"}
+        obs["artifact_reviews"]=None
+        obs["package"]["contents_sha256"]="8"*64
+        dr=b.exchange_result(None,None,"9"*40,ev,"a"*64,obs)
+        self.assertEqual(dr["drift"]["package_fields"],["contents_sha256"])
+        self.assertEqual(dr["drift"]["simulation"],False)
+        self.assertEqual(dr["artifact_review"],"NOT_PERFORMED")
+        obs["simulation"]=["INSTALL_CADDY_ONLY","CONFIGURE_CADDY_ONLY"]
+        dr=b.exchange_result(None,None,"9"*40,ev,"a"*64,obs)
+        self.assertTrue(dr["drift"]["simulation"])
+        self.assertEqual(b.verify_exchange_result(None,None,b.canonical(dr),"9"*40,ev,"a"*64),dr)
+        for bad in (dict(obs,artifact_reviews={}),dict(obs,dpkg_status_sha256="invalid"),
+                    dict(obs,host_witness_sha256="8"*64),dict(obs,simulation=["unknown"])):
+            with self.assertRaises(b.Blocked):
+                b.exchange_result(None,None,"9"*40,ev,"a"*64,bad)
+
+    def test_r5_no_drift_cannot_be_reported_as_drift(self):
+        prior=b.parse(b.R3_REPORT)
+        ev={"approved":prior["restore_plan_sha256"],"receipt":{"candidate_manifest":prior["candidate_manifest"]}}
+        obs={k:prior[k] for k in b.R5_KEYS if k!="artifact_reviews"}
+        obs["artifact_reviews"]=None
+        with self.assertRaises(b.Blocked):
+            b.drift_report_result(None,None,"9"*40,ev,"a"*64,obs)
 
     def test_approval_bound_to_r78a(self):
         self.assertEqual(b.approval_token("9"*40,"a"*64),
