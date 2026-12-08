@@ -58,7 +58,11 @@ PREFIX=ROOT.parent.parent/"usr"
 LOCK=Path("/run/frfinance-f3b3b-f3b4-lock")
 DEBIAN="/root/.venvs/oci-cli/bin/python"
 WINDOW="AUTORIZO_JANELA_COOPERATIVA_E6_SEM_STARTS_EXTERNOS"
-APPROVAL="AUTORIZO_R78B1_REVISAO_PACOTE_TEMPORARIO_SEM_INSTALAR"
+APPROVAL="AUTORIZO_R78B1_R4_REVISAO_DOIS_PACOTES_SEM_INSTALAR"
+R3_REPORT=bytes("{\"authority\":\"TERMUX_UNCHANGED\",\"candidate_manifest\":\"a2aa67ea0287cc2942bb2a693a30d72b915ce4118c55134e79cbe7698a97eb5d\",\"database_connections\":\"NONE\",\"deployment\":\"NOT_AUTHORIZED\",\"dpkg_status_sha256\":\"1a3e8c586206f494bdeaf5e241fea3592212c586bf60f3fcde0a9bcc262ef71a\",\"executor_sha256\":\"f79d6e3b25b8fba9f76ab9416d848118e4244d6a57a552d84c52ee0403be8030\",\"host_preservation\":\"REOBSERVED_AFTER_TEMP_CLEANUP\",\"host_witness_sha256\":\"23e01830ca8f61d5db3ab0b132cce4cb64c599d7358d549dfae4b3f90621ff77\",\"install_plan\":\"BLOCKED_REQUIRES_EXACT_DEPENDENCY_AND_ROLLBACK_REVIEW\",\"oci_cloud_rules\":\"NOT_REATTESTED_BY_HOST_REVIEW\",\"package\":{\"architecture\":\"arm64\",\"binary_sha256\":\"6da742da7bb1a73f89c01a1e098aaa5df3ba0f4dab4cbf229b614ea5d4030a3c\",\"contents_sha256\":\"00a437cefcf4d2aed6b6f292385132940dd4982c06971e0214f074e22b2e8e66\",\"control_sha256\":{\"conffiles\":\"42103f9025c41e84fc67aa5dda744dc75fa243bdd3edc5ac3440aec89a7a0f11\",\"control\":\"8bee127038b6dff012829d53bdb0d7a028350c8770298d7e815c4786b88f318f\",\"md5sums\":\"e7a3497bd4f50bb52cef850d6ecfc8d6a0fa8187874e909a51e69fec323bb0f7\",\"postinst\":\"61e41b0b9aa3409abada3ec3f589592bebb83eb631d2168feca45e8c3614c926\",\"postrm\":\"168ed13b8ad21e72780561f14d15a7632680269948b4f61598a28f46acbabd62\",\"prerm\":\"7bc9264d9c99efd82ed9527b7a827f407abf970744a7f7925ed57081d79e8401\"},\"depends\":\"libc6 (>= 2.34), libzstd1 (>= 1.5.5), libnss3-tools, media-types\",\"name\":\"caddy\",\"sha256\":\"83c00e66c175a8f86c5085a0a67c802cc72f7b43bb4f55eae024041a3e6ac686\",\"size\":9457164,\"vendor_config_sha256\":\"66177d46fa761acb07208065db9b0274cb1b12c02ac43b9bfc9857b698b1ccfe\",\"vendor_unit_path\":\"/lib/systemd/system/caddy.service\",\"vendor_unit_sha256\":\"df2189b76e606ba16f620a348a4ecab446c6760234363566d473a2a51636ebe7\",\"version\":\"2.6.2-6ubuntu0.24.04.3\"},\"package_installations\":\"NONE\",\"package_scripts_review\":\"CADDY_HASHES_ONLY_DEPENDENCIES_NOT_DOWNLOADED\",\"persistent_db_writes\":\"NONE\",\"production\":\"BLOCKED\",\"public_listener\":\"NONE\",\"r78_plan_sha256\":\"c5e834ebb19ce540fee4cd0734c1f2a8fe46bfd7ea53db0fc4c2691d1fab15f9\",\"r78a_receipt_sha256\":\"995c7b9ec63570582699467a2cf6bc7f9f3a233a127a34dcb2b0fdad133d3c33\",\"restore_plan_sha256\":\"90ca823d395928b9cf4f9359698cb8e949207d1f5654f2048e192d862b583339\",\"result\":\"DEPENDENCY_ACTIONS_REVIEW_REQUIRED_NO_INSTALL\",\"service_starts\":\"NONE\",\"simulation\":{\"new\":2,\"order\":[{\"name\":\"libnss3-tools\",\"verb\":\"Inst\"},{\"name\":\"caddy\",\"verb\":\"Inst\"},{\"name\":\"libnss3-tools\",\"verb\":\"Conf\"},{\"name\":\"caddy\",\"verb\":\"Conf\"}],\"packages\":[{\"architecture\":\"arm64\",\"component\":\"main\",\"name\":\"libnss3-tools\",\"old_version\":null,\"sha256\":\"f6f1f244dcf90322f2c8733589c35ee0c66f647ea065b1ac9f5452afe110c4dd\",\"size\":597572,\"version\":\"2:3.98-1ubuntu0.3\"},{\"architecture\":\"arm64\",\"component\":\"universe\",\"name\":\"caddy\",\"old_version\":null,\"sha256\":\"83c00e66c175a8f86c5085a0a67c802cc72f7b43bb4f55eae024041a3e6ac686\",\"size\":9457164,\"version\":\"2.6.2-6ubuntu0.24.04.3\"}],\"removed\":0,\"upgraded\":0},\"source_head\":\"e9f41171ce854338eabfe0e93859710d9e8708a2\",\"target_states\":{\"/etc/caddy/Caddyfile\":\"ABSENT\",\"/etc/fr-finance/explicitly-reviewed-staging-deploy\":\"ABSENT\",\"/etc/systemd/system/caddy.service\":\"ABSENT\",\"/etc/systemd/system/fr-finance-staging-api.service\":\"ABSENT\",\"/usr/sbin/policy-rc.d\":\"ABSENT\"}}","ascii")
+R4_RESULT="EXACT_TWO_PACKAGE_ARTIFACT_REVIEW_NO_INSTALL"
+R4_OUTPUT_LIMIT=65536
+REVIEW_TEXT_NAMES=frozenset(("preinst","postinst","prerm","postrm","config","triggers","conffiles","control"))
 LIMIT=4*1024*1024
 STAGES=frozenset("R78B1_DIAG_"+x for x in (
     "HOST_BEFORE","PACKAGE","DEPENDENCY_SIMULATION","CONFIG_REVIEW","HOST_AFTER","REMOTE","DEBIAN","NATIVE",
@@ -67,6 +71,7 @@ STAGES=frozenset("R78B1_DIAG_"+x for x in (
     "SIM_INDEX_SCOPE","SIM_INDEX_UPDATE","SIM_INDEX_SIGNATURE","SIM_PACKAGE_DRIFT",
     "SIM_APT_UNMET","SIM_APT_NO_CANDIDATE","SIM_APT_TIMEOUT","SIM_APT_OUTPUT",
     "SIM_PLAN_FORMAT","SIM_PLAN_METADATA","SIM_PLAN_BINDING",
+    "R4_PRIOR","R4_PLAN_DRIFT","R4_DOWNLOAD","R4_CONTROL","R4_REPORT",
     "REMOTE_BOOTSTRAP","REMOTE_IDENTITY","REMOTE_STAGE","REMOTE_CLEANUP","REMOTE_RECEIPT",
     "SSH_CUSTODY","SSH_LOCATOR","SSH_RECEIPT","RELAY_RECEIPT",
     *(hop+"_"+reason for hop in ("SSH","RELAY") for reason in (
@@ -157,7 +162,7 @@ def checked_r78a(extra,ev):
 
 def approval_token(head,code_pin):
     req(pin(head,40) and pin(code_pin),"R78B1_APPROVAL_PIN")
-    return APPROVAL+":"+head+":"+R78A_RECEIPT_SHA+":"+code_pin
+    return APPROVAL+":"+head+":"+R78A_RECEIPT_SHA+":"+sha(R3_REPORT)+":"+code_pin
 
 def pack(r74,r75,head,files,raw74,extra,plan,restore,prior,deploy,https,code_pin,token,window):
     checked_extra(extra);r74.checked_files(files)
@@ -502,12 +507,94 @@ def targets_snapshot(r8):
     req(result[TARGETS[-1]]=="ABSENT","R78B1_START_MARKER")
     return result
 
+def verified_r3(r74,files,ev):
+    with stage("R4_PRIOR"):
+        prior=parse(R3_REPORT)
+        req(prior["source_head"]=="e9f41171ce854338eabfe0e93859710d9e8708a2"
+            and prior["executor_sha256"]=="f79d6e3b25b8fba9f76ab9416d848118e4244d6a57a552d84c52ee0403be8030",
+            "R4_PRIOR_PIN")
+        keys=("host_witness_sha256","dpkg_status_sha256","package","simulation","target_states")
+        req(prior==dependency_report_result(r74,files,prior["source_head"],ev,prior["executor_sha256"],
+            {k:prior[k] for k in keys}),"R4_PRIOR_BINDING")
+        req([p["name"] for p in prior["simulation"]["packages"]]==["libnss3-tools","caddy"]
+            and prior["simulation"]["new"]==2 and prior["simulation"]["upgraded"]==0
+            and prior["simulation"]["removed"]==0 and set(prior["target_states"].values())=={"ABSENT"},
+            "R4_PRIOR_SCOPE")
+        return prior
+
+def public_control_text(raw):
+    req(type(raw) is bytes and 0<len(raw)<=8192,"R4_PUBLIC_TEXT_SIZE")
+    value=raw.decode("utf-8",errors="strict")
+    req(all(c in "\t\n\r" or c.isprintable() for c in value),"R4_PUBLIC_TEXT_CHAR")
+    return value
+
+
+def review_control(r8,folder):
+    with stage("R4_CONTROL"):
+        req(folder.resolve(strict=True)==folder and folder.is_dir(),"R4_CONTROL_DIR")
+        hashes={};texts={}
+        for p in sorted(folder.iterdir()):
+            req(p.name in CONTROL_NAMES and p.resolve(strict=True)==p and p.lstat().st_uid==0,"R4_CONTROL_FILE")
+            raw=r8.regular(p,1024*1024);hashes[p.name]=sha(raw)
+            if p.name in REVIEW_TEXT_NAMES:
+                texts[p.name]=public_control_text(raw)
+            elif p.name=="templates":
+                raise Blocked("R4_TEMPLATE_MANUAL_SCOPE")
+        req("control" in hashes and set(texts)==set(hashes)&REVIEW_TEXT_NAMES,
+            "R4_CONTROL_MISSING")
+        return {"sha256":hashes,"public_text":texts}
+
+def package_review_metadata(f1,r8,work,prior,caddy_controls):
+    # Reacquire only the exact signed libnss3-tools artifact. No install,
+    # no package script execution, no persistent package cache.
+    with stage("R4_DOWNLOAD"):
+        dependency=prior["simulation"]["packages"][0]
+        req(dependency["name"]=="libnss3-tools" and dependency["architecture"]=="arm64"
+            and dependency["old_version"] is None,"R4_DEP_SCOPE")
+        apt=work/"apt";download=apt/"dependency-download"
+        download.mkdir(mode=0o755);download.chmod(0o755)
+        account=pwd.getpwnam("_apt")
+        os.chown(download,account.pw_uid,account.pw_gid)
+        env=dict(f1.BASE_ENV,APT_CONFIG=str(apt/"apt.conf"),HOME=str(work))
+        f1.command(["apt-get","download","libnss3-tools="+dependency["version"]],
+            env=env,cwd=download,limit=180)
+        files=list(download.iterdir())
+        req(len(files)==1 and files[0].suffix==".deb" and stat.S_ISREG(files[0].lstat().st_mode),
+            "R4_DOWNLOAD_COUNT")
+        deb=work/"dependency.deb"
+        f1.copy_download(files[0],deb,dependency["size"])
+        f1.verify_package(deb,dependency["sha256"],dependency["size"])
+        for field,key in (("Package","name"),("Architecture","architecture"),("Version","version")):
+            req(f1.command(["dpkg-deb","--field",deb,field]).strip()==dependency[key],"R4_DEB_IDENTITY")
+        manifest=f1.command(["dpkg-deb","--contents",deb],limit=60)
+        req(0<len(manifest)<=1024*1024,"R4_PAYLOAD_MANIFEST")
+        # Report only public archive metadata, never host file contents.
+        # Include all paths bearing service/activation hooks, without
+        # asserting absence of side effects elsewhere.
+        activation=[]
+        for line in manifest.splitlines():
+            parts=line.split(maxsplit=5)
+            req(len(parts)==6 and parts[5].startswith("./"),"R4_PAYLOAD_FORMAT")
+            path=parts[5].split(" -> ",1)[0]
+            if any(marker in path for marker in ("/systemd/","/init.d/","/cron.","/dbus-1/","/udev/","/tmpfiles.d/","/sysusers.d/")):
+                if not path.endswith("/"):
+                    req(re.fullmatch(r"\./[A-Za-z0-9_.+@/\-]{1,300}",path),"R4_ACTIVATION_PATH")
+                    activation.append(path)
+        req(len(activation)<=64 and len(set(activation))==len(activation),"R4_ACTIVATION_COUNT")
+        control=work/"dependency-control"
+        f1.command(["dpkg-deb","--control",deb,control],limit=30)
+    controls=review_control(r8,control)
+    return {"libnss3-tools":{"artifact":dependency,"contents_sha256":sha(manifest.encode()),
+        "activation_paths":sorted(activation),"control":controls},
+        "caddy":{"artifact":prior["simulation"]["packages"][1],"control":caddy_controls}}
+
 def review_host(guard,files,ev,extra):
     import frfinance_m18_15_f2b_oracle_trial as r8
     import frfinance_m18_15_f3b4_r75_private_integration as r75
     from frfinance_m18_15_f2b_mount_rollback import mount_rows
     f1=r8.f1
     a=checked_r78a(extra,ev)
+    prior=verified_r3(None,files,ev)
     with stage("HOST_BEFORE"):
         req(not any(p.name.startswith("frfinance-r78b1-package-") for p in Path("/tmp").iterdir()),"R78B1_PRIOR_WORKSPACE")
         before=r75.host_state(guard,files,ev)
@@ -515,6 +602,8 @@ def review_host(guard,files,ev,extra):
         status=r8.regular(Path("/var/lib/dpkg/status"),32*1024*1024)
         status_pin=status_absent(status)
         targets=targets_snapshot(r8)
+        with stage("R4_PLAN_DRIFT"):
+            req(status_pin==prior["dpkg_status_sha256"] and targets==prior["target_states"],"R4_HOST_PIN")
         tmp=os.statvfs("/tmp")
         req(tmp.f_bavail*tmp.f_frsize>=2*1024**3 and shutil.rmtree.avoids_symlink_attacks,"R78B1_TEMP_CAPACITY")
     def postcheck():
@@ -566,12 +655,16 @@ def review_host(guard,files,ev,extra):
             prepare_solver_indexes(f1,r8,work,package)
             actions=simulate_dependencies(f1,r8,work,status,status_pin,ver,report_extra=True)
             if type(actions) is dict:validate_extra_plan(actions,package)
+            with stage("R4_PLAN_DRIFT"):
+                req(package==prior["package"] and actions==prior["simulation"],"R4_EXACT_PLAN")
+            caddy_controls=review_control(r8,control)
+            reviews=package_review_metadata(f1,r8,work,prior,caddy_controls)
         with stage("CONFIG_REVIEW"):
             req(blob(extra["Caddyfile"])==EXTRA["Caddyfile"][1]
                 and blob(extra["api.service.template"])==EXTRA["api.service.template"][1],"R78B1_TEMPLATE")
             guard.check()
     return {"host_witness_sha256":sha(canonical(before)),"dpkg_status_sha256":status_pin,
-        "package":package,"simulation":actions,"target_states":targets}
+        "package":package,"simulation":actions,"target_states":targets,"artifact_reviews":reviews}
 
 
 def validate_observed(observed):
@@ -635,13 +728,62 @@ def dependency_report_result(r74,files,head,ev,code_pin,observed):
     req(len(canonical(result))<=16384,"R78B1_PLAN_REPORT_LIMIT")
     return result
 
+def validate_control_review(obj):
+    with stage("R4_REPORT"):
+        req(type(obj) is dict and set(obj)=={"sha256","public_text"},"R4_CONTROL_REVIEW")
+        hashes=obj["sha256"];texts=obj["public_text"]
+        req(type(hashes) is dict and "control" in hashes and set(hashes)<=CONTROL_NAMES
+            and "templates" not in hashes and all(pin(v) for v in hashes.values())
+            and type(texts) is dict and set(texts)==set(hashes)&REVIEW_TEXT_NAMES,"R4_CONTROL_KEYS")
+        for name,value in texts.items():
+            req(type(value) is str and public_control_text(value.encode("utf-8"))==value
+                and sha(value.encode("utf-8"))==hashes[name],"R4_CONTROL_TEXT_PIN")
+    return obj
+
+def artifact_review_result(r74,files,head,ev,code_pin,observed):
+    prior=verified_r3(r74,files,ev)
+    keys=("host_witness_sha256","dpkg_status_sha256","package","simulation","target_states")
+    with stage("R4_REPORT"):
+        req(set(observed)==set(keys)|{"artifact_reviews"} and
+            all(observed[k]==prior[k] for k in keys),"R4_OBSERVED_DRIFT")
+        reviews=observed["artifact_reviews"]
+        req(type(reviews) is dict and set(reviews)=={"libnss3-tools","caddy"},"R4_REVIEW_SCOPE")
+        caddy=reviews["caddy"];dep=reviews["libnss3-tools"]
+        req(type(caddy) is dict and set(caddy)=={"artifact","control"}
+            and caddy["artifact"]==prior["simulation"]["packages"][1]
+            and validate_control_review(caddy["control"])["sha256"]==prior["package"]["control_sha256"],
+            "R4_CADDY_REVIEW")
+        req(type(dep) is dict and set(dep)=={"artifact","contents_sha256","activation_paths","control"}
+            and dep["artifact"]==prior["simulation"]["packages"][0]
+            and pin(dep["contents_sha256"]),"R4_DEP_REVIEW")
+        validate_control_review(dep["control"])
+        paths=dep["activation_paths"]
+        req(type(paths) is list and len(paths)<=64 and all(type(p) is str and
+            re.fullmatch(r"\./[A-Za-z0-9_.+@/\-]{1,300}",p) and ".." not in p.split("/") for p in paths)
+            and paths==sorted(set(paths)),"R4_ACTIVATION_REVIEW")
+        result=dependency_report_result(r74,files,head,ev,code_pin,{k:observed[k] for k in keys})
+        result.update(result=R4_RESULT,r3_report_sha256=sha(R3_REPORT),artifact_reviews=reviews,
+            package_scripts_review="PUBLIC_SIGNED_SCRIPTS_EXPOSED_NOT_EXECUTED_MANUAL_REVIEW_REQUIRED",
+            install_plan="BLOCKED_REQUIRES_SCRIPT_REVIEW_NO_START_PROTECTION_AND_ROLLBACK",
+            preinstall_protection={"caddy_mask":"REQUIRED_NOT_APPLIED","api_mask":"REQUIRED_NOT_APPLIED",
+                "policy_rc_d":"REQUIRED_NOT_APPLIED","direct_start_review":"PENDING",
+                "rollback":"PENDING_RESTORE_PROOF_NO_APPLY"})
+        req(len(canonical(result))<=R4_OUTPUT_LIMIT,"R4_REPORT_LIMIT")
+    return result
+
 def exchange_result(r74,files,head,ev,code_pin,observed):
+    if "artifact_reviews" in observed:
+        return artifact_review_result(r74,files,head,ev,code_pin,observed)
     if type(observed.get("simulation")) is dict:
         return dependency_report_result(r74,files,head,ev,code_pin,observed)
     return receipt_result(r74,files,head,ev,code_pin,observed)
 
 def verify_exchange_result(r74,files,raw,head,ev,code_pin):
-    obj=parse(raw)
+    obj=parse(raw,R4_OUTPUT_LIMIT)
+    if type(obj) is dict and obj.get("result")==R4_RESULT:
+        keys=("host_witness_sha256","dpkg_status_sha256","package","simulation","target_states","artifact_reviews")
+        req(obj==artifact_review_result(r74,files,head,ev,code_pin,{k:obj.get(k) for k in keys}),"R4_REPORT_BINDING")
+        return obj
     if type(obj) is dict and obj.get("result")==PLAN_RESULT:
         keys=("host_witness_sha256","dpkg_status_sha256","package","simulation","target_states")
         req(obj==dependency_report_result(r74,files,head,ev,code_pin,
@@ -652,6 +794,11 @@ def verify_exchange_result(r74,files,raw,head,ev,code_pin):
 def emit_native_result(result,verified):
     # A verified blocked report travels with protocol success but exits
     # the operator command nonzero. It can never print a PASS receipt.
+    if verified["result"]==R4_RESULT:
+        print("R78B1R4_ARTIFACT_REPORT="+result.decode("ascii"),flush=True)
+        print("R78B1R4_REVIEW=ARTIFACTS_VERIFIED_MANUAL_REVIEW_REQUIRED",flush=True)
+        print("R78B1_REMOTE_STATE=PRESERVED_AFTER_TEMP_CLEANUP\nR78B1_PACKAGE_INSTALLATIONS=NONE\nR78B1_DATABASE_AUTHORITY=TERMUX_UNCHANGED\nR78B1_DEPLOYMENT=NOT_AUTHORIZED\nR78B1_PRODUCTION=BLOCKED",flush=True)
+        return 2
     if verified["result"]==PLAN_RESULT:
         print("R78B1_DEPENDENCY_REPORT="+result.decode("ascii"),flush=True)
         print("R78B1_PACKAGE_REVIEW=BLOCKED_EXTRA_ACTIONS",flush=True)
@@ -702,7 +849,7 @@ def classify_reply(hop,rc,raw,stderr):
                 raise transport_error(hop,"NETWORK")
         raise transport_error(hop,"EXIT")
     if not raw:raise transport_error(hop,"EMPTY")
-    try:obj=parse(raw)
+    try:obj=parse(raw,R4_OUTPUT_LIMIT)
     except Exception:raise transport_error(hop,"FORMAT") from None
     if type(obj) is not dict or "reason" in obj:
         raise transport_error(hop,"PROTOCOL")
@@ -750,7 +897,7 @@ def exchange(r74,argv,payload,timeout,*,hop):
                         if not part:close_stream(stream);continue
                         if name=="out":
                             out.extend(part)
-                            if len(out)>16384:raise transport_error(hop,"OUTPUT_LIMIT")
+                            if len(out)>R4_OUTPUT_LIMIT:raise transport_error(hop,"OUTPUT_LIMIT")
                         else:
                             # Bounded rolling diagnostic tail, even when the
                             # remote writes more than a pipe buffer to stderr.
@@ -841,7 +988,8 @@ def debian(head,digest,bootstrap_pin):
                     "-o","ServerAliveInterval=10","-o","ServerAliveCountMax=3","-i",str(old["KEY"]),"ubuntu@"+dest,cmd]
                 result=exchange(r74,argv,initial(raw)+initial(bootstrap),1200,hop="SSH")
                 with stage("SSH_RECEIPT"):
-                    verify_exchange_result(r74,files,result,head,ev,bootstrap_pin)
+                    verified=verify_exchange_result(r74,files,result,head,ev,bootstrap_pin)
+                    req(verified["result"]==R4_RESULT,"R4_EXPECTED_REPORT")
                 results.append(result);return 0
             except BaseException as exc:
                 failures.append(exc if isinstance(exc,Diagnostic) else Diagnostic("R78B1_DIAG_DEBIAN"));raise
@@ -882,7 +1030,9 @@ def native(head,plan_json,restore_json,prior_json,deploy_json,https_json):
     _,audit=delivery.downloaded("FR_Finance_Auditoria_OCI_Readonly",delivery.AUDIT_SHA)
     print("R78B1_R78A_RECEIPT_SHA256=VERIFIED",flush=True)
     print("R78B1_SCOPE=SIGNED_TEMPORARY_PACKAGE_AND_INSTALL_SIMULATION_ONLY",flush=True)
-    print("R78B1_EXTRA_ACTIONS=REPORT_ONLY_NO_INSTALL",flush=True)
+    verified_r3(r74,files,ev)
+    print("R78B1R4_R3_REPORT_SHA256="+sha(R3_REPORT),flush=True)
+    print("R78B1_EXTRA_ACTIONS=EXACT_TWO_SIGNED_ARTIFACTS_REVIEW_ONLY",flush=True)
     token=input("Confirme a autorizacao: "+approval_token(head,code_pin)+"\n").strip()
     window=input("Confirme a janela de manutencao: "+WINDOW+"\n").strip()
     raw=pack(r74,r75,head,files,raw74,extra,plan,restore,prior,deploy,https,code_pin,token,window)
@@ -893,6 +1043,7 @@ def native(head,plan_json,restore_json,prior_json,deploy_json,https_json):
             bootstrap.decode(),"--debian",head,sha(raw),code_pin],initial(envelope),1260,hop="RELAY")
         with stage("RELAY_RECEIPT"):
             verified=verify_exchange_result(r74,files,result,head,ev,code_pin)
+            req(verified["result"]==R4_RESULT,"R4_EXPECTED_REPORT")
         cap.preflight(head)
         req(r74.native_sources(head)==(files,raw74) and read("backend/scripts/"+SELF)==bootstrap
             and checked_extra({n:read(rel) for n,(rel,_) in EXTRA.items()})==extra,"R78B1_LOCAL_DRIFT")

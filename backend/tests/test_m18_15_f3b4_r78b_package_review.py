@@ -369,9 +369,116 @@ class Package(unittest.TestCase):
         with self.assertRaisesRegex(b.Diagnostic,"^R78B1_DIAG_PACKAGE$"):
             b.exchange(None,[sys.executable,"-I","-B","-c",child],b"test",5,hop="SSH")
 
+    def test_actual_r3_report_and_exact_plan(self):
+        prior=b.parse(b.R3_REPORT)
+        ev={"approved":prior["restore_plan_sha256"],"receipt":{"candidate_manifest":prior["candidate_manifest"]}}
+        self.assertEqual(b.verified_r3(None,None,ev),prior)
+        self.assertEqual(prior["simulation"]["new"],2)
+        self.assertEqual(prior["simulation"]["upgraded"],0)
+        self.assertEqual(prior["simulation"]["removed"],0)
+        with self.assertRaises(b.Blocked):
+            b.verified_r3(None,None,self.ev)
+        with patch.object(b,"R3_REPORT",b.canonical(dict(prior,production="READY"))):
+            with self.assertRaises(b.Blocked):b.verified_r3(None,None,ev)
+
+    def test_control_review_public_text_hash_and_scope(self):
+        raw="#!/bin/sh\nexit 0\n"
+        obj={"sha256":{"control":b.sha(b"Package: fixture\n"),"postinst":b.sha(raw.encode())},
+            "public_text":{"control":"Package: fixture\n","postinst":raw}}
+        self.assertEqual(b.validate_control_review(obj),obj)
+        for bad in (dict(obj,public_text={"control":"Package: fixture\n","postinst":"changed"}),
+                    dict(obj,public_text={"control":"Package: fixture\n","postinst":raw+"\x00"}),
+                    dict(obj,sha256=dict(obj["sha256"],templates="1"*64)),
+                    dict(obj,public_text={"control":"Package: fixture\n"})):
+            with self.assertRaises(b.Blocked):b.validate_control_review(bad)
+
+    def test_r4_download_exact_signed_dependency_and_no_script_execution(self):
+        prior=b.parse(b.R3_REPORT);dep=prior["simulation"]["packages"][0]
+        with tempfile.TemporaryDirectory() as d:
+            work=Path(d);(work/"apt").mkdir()
+            calls=[]
+            def command(args,**kw):
+                args=list(map(str,args));calls.append(args)
+                if args[:2]==["apt-get","download"]:
+                    self.assertEqual(args,["apt-get","download","libnss3-tools="+dep["version"]])
+                    self.assertEqual(kw["cwd"],work/"apt/dependency-download")
+                    (kw["cwd"]/"fixture.deb").write_bytes(b"untrusted-fixture")
+                    return ""
+                if args[:2]==["dpkg-deb","--field"]:
+                    return {"Package":dep["name"],"Version":dep["version"],"Architecture":dep["architecture"]}[args[-1]]
+                if args[:2]==["dpkg-deb","--contents"]:
+                    return "-rw-r--r-- root/root 10 2026-01-01 00:00 ./usr/bin/certutil\n"
+                if args[:2]==["dpkg-deb","--control"]:
+                    Path(args[-1]).mkdir()
+                    return ""
+                self.fail("Unexpected command "+str(args))
+            f1=SimpleNamespace(BASE_ENV={},command=Mock(side_effect=command),copy_download=Mock(),
+                verify_package=Mock())
+            caddy={"sha256":{},"public_text":{}}
+            dep_control={"sha256":{"control":"7"*64},"public_text":{"control":"fixture"}}
+            with patch.object(b.os,"chown"),patch.object(b.pwd,"getpwnam",return_value=SimpleNamespace(pw_uid=1,pw_gid=1)),patch.object(b,"review_control",return_value=dep_control):
+                result=b.package_review_metadata(f1,None,work,prior,caddy)
+            self.assertEqual(result["libnss3-tools"]["artifact"],dep)
+            self.assertEqual(result["libnss3-tools"]["activation_paths"],[])
+            f1.verify_package.assert_called_once_with(work/"dependency.deb",dep["sha256"],dep["size"])
+            self.assertEqual(len(calls),6)
+        with tempfile.TemporaryDirectory() as d:
+            work=Path(d);(work/"apt").mkdir()
+            def command(args,**kw):
+                (kw["cwd"]/"fixture.deb").write_bytes(b"untrusted-fixture")
+                return ""
+            f1=SimpleNamespace(BASE_ENV={},command=Mock(side_effect=command),copy_download=Mock(),
+                verify_package=Mock(side_effect=RuntimeError("hash mismatch")))
+            with patch.object(b.os,"chown"),patch.object(b.pwd,"getpwnam",return_value=SimpleNamespace(pw_uid=1,pw_gid=1)),patch.object(b,"review_control") as inspect:
+                with self.assertRaisesRegex(b.Diagnostic,"R4_DOWNLOAD"):
+                    b.package_review_metadata(f1,None,work,prior,caddy)
+                inspect.assert_not_called()
+            self.assertEqual(f1.command.call_count,1)
+
+    def test_r4_public_control_utf8_and_bounds(self):
+        self.assertEqual(b.public_control_text("Descrição\n".encode()),"Descrição\n")
+        for raw in (b"x"*8193,b"\x1b[31m",b"\xff",b""):
+            with self.assertRaises((b.Blocked,UnicodeError)):b.public_control_text(raw)
+
+    def test_r4_report_binds_exact_plan_and_cannot_authorize_install(self):
+        prior=b.parse(b.R3_REPORT)
+        ev={"approved":prior["restore_plan_sha256"],"receipt":{"candidate_manifest":prior["candidate_manifest"]}}
+        # Synthetic control texts with matching hashes. Substitute the
+        # historical receipt only within this fixture, never runtime.
+        controls={"control":"Package: caddy\n","postinst":"#!/bin/sh\nexit 0\n","prerm":"#!/bin/sh\nexit 0\n"}
+        control={"sha256":{k:b.sha(v.encode()) for k,v in controls.items()},"public_text":controls}
+        prior["package"]["control_sha256"]=control["sha256"]
+        dep_text={"control":"Package: libnss3-tools\n"}
+        dep_control={"sha256":{k:b.sha(v.encode()) for k,v in dep_text.items()},"public_text":dep_text}
+        observed={k:prior[k] for k in ("host_witness_sha256","dpkg_status_sha256","package","simulation","target_states")}
+        observed["artifact_reviews"]={"caddy":{"artifact":prior["simulation"]["packages"][1],"control":control},
+            "libnss3-tools":{"artifact":prior["simulation"]["packages"][0],"contents_sha256":"7"*64,
+                "activation_paths":[],"control":dep_control}}
+        with patch.object(b,"R3_REPORT",b.canonical(prior)):
+            report=b.exchange_result(None,None,"9"*40,ev,"a"*64,observed)
+            raw=b.canonical(report)
+            self.assertEqual(b.verify_exchange_result(None,None,raw,"9"*40,ev,"a"*64),report)
+            self.assertEqual(report["result"],b.R4_RESULT)
+            self.assertEqual(report["package_installations"],"NONE")
+            self.assertEqual(report["preinstall_protection"]["caddy_mask"],"REQUIRED_NOT_APPLIED")
+            for k,v in (("production","READY"),("deployment","AUTHORIZED"),
+                        ("r3_report_sha256","0"*64),("package_installations","YES")):
+                with self.assertRaises(b.Blocked):
+                    b.verify_exchange_result(None,None,b.canonical(dict(report,**{k:v})),"9"*40,ev,"a"*64)
+            altered=copy.deepcopy(observed)
+            altered["simulation"]["packages"][0]["version"]="9"
+            # deepcopy preserves shared references only in altered.
+            with self.assertRaises(b.Blocked):
+                b.exchange_result(None,None,"9"*40,ev,"a"*64,altered)
+            out=io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(b.emit_native_result(raw,report),2)
+            self.assertIn("R78B1R4_ARTIFACT_REPORT=",out.getvalue())
+            self.assertNotIn("PASS_NO_INSTALL",out.getvalue())
+
     def test_approval_bound_to_r78a(self):
         self.assertEqual(b.approval_token("9"*40,"a"*64),
-            b.APPROVAL+":"+"9"*40+":"+b.R78A_RECEIPT_SHA+":"+"a"*64)
+            b.APPROVAL+":"+"9"*40+":"+b.R78A_RECEIPT_SHA+":"+b.sha(b.R3_REPORT)+":"+"a"*64)
         self.assertNotEqual(a.approval_token("9"*40,"a"*64),b.approval_token("9"*40,"a"*64))
 
 if __name__=="__main__":unittest.main()
