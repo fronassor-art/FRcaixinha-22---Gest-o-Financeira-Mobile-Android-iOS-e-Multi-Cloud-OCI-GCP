@@ -189,6 +189,15 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Cache e isolamento de dependências Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          # M41841: reusable public dependency cache only in this trusted branch/PR.
+          cache-read-only: ${{ !(github.repository == 'fronassor-art/FRcaixinha-22---Gest-o-Financeira-Mobile-Android-iOS-e-Multi-Cloud-OCI-GCP' && ((github.event_name == 'pull_request' && github.event.pull_request.number == 2 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'atualizacao-ai-studio-9b46a63187') || (github.event_name == 'push' && github.ref == 'refs/heads/atualizacao-ai-studio-9b46a63187'))) }}
+          gradle-home-cache-includes: |
+            caches/modules-2
+          cache-cleanup: on-success
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -243,9 +252,18 @@ jobs:
 
       - name: Montar APK debug da branch original
         working-directory: android
+        shell: bash
         run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace :app:assembleDebug
+          LOG="$RUNNER_TEMP/fr-finance-m39052-gradle.log"
+          if ./gradlew --no-daemon --stacktrace :app:assembleDebug 2>&1 | tee "$LOG"; then
+            exit 0
+          fi
+          if grep -Eqi 'Received status code 429|Too Many Requests|HTTP (429)' "$LOG"; then
+            echo "::error::M41841_MAVEN_RATE_LIMIT=BLOCKED; preserve cache and stop."
+          fi
+          exit 1
 
       - name: Validar arquivo APK gerado
         shell: bash

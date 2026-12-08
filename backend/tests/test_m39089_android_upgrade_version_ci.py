@@ -129,3 +129,25 @@ def test_m41841_cache_scope_and_rate_limit_preserve_real_apk_gate():
     assert "--offline" not in build
     assert "assembleDebug" in build
     assert "M39089_APK_MAIN_SIGNING_AND_VERSION=PASS" in android
+
+
+def test_m39052_reuses_trusted_dependency_cache_without_weakening_diagnostic_gate():
+    workflow = (ROOT / ".github/workflows/frfinance-special-credit-m39010.yml").read_text()
+    job = workflow.split("\n  apk-debug-local:\n", 1)[1]
+    def cache_block(value):
+        return value.split("uses: gradle/actions/setup-gradle@v4", 1)[1].split("- name:", 1)[0].strip()
+    assert cache_block(job) == cache_block(_android_job())
+    build = job.split("- name: Montar APK debug da branch original", 1)[1].split("- name: Validar arquivo APK gerado", 1)[0]
+    assert "set -euo pipefail" in build
+    assert "./gradlew --no-daemon --stacktrace :app:assembleDebug" in build
+    assert build.count("./gradlew") == 1
+    assert "Received status code 429" in build and "M41841_MAVEN_RATE_LIMIT=BLOCKED" in build
+    assert build.strip().endswith("exit 1")
+    assert "continue-on-error" not in job and "--offline" not in job
+    assert "secrets." not in job and "assembleRelease" not in job
+    assert 'FR_FINANCE_ANDROID_PARALLEL_DIAGNOSTIC: "1"' in job
+    assert 'VITE_API_URL: "http://127.0.0.1:8000"' in job
+    assert 'FR_FINANCE_PIX_REAL: "OFF"' in job
+    assert 'assert package == "com.frcaixinha.app.aistudio.diag"' in job
+    assert 'M39052_SIGNING=RUNNER_DEBUG_KEY_NOT_STABLE' in job
+    assert "if-no-files-found: error" in job
