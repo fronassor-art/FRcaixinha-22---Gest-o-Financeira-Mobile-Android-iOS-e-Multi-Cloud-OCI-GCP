@@ -98,18 +98,22 @@ class AdapterTests(unittest.TestCase):
         r8 = SimpleNamespace(r3=SimpleNamespace(PG_BIN=Path("/pg")),
                              unprivileged=lambda user,*args: [str(x) for x in args])
         work=Path("/tmp/frfinance-f2b-r8-f3b3b-fixture")
-        def rehearse(ref,pro,fresh,pa,fa,extract,render,report,restore,guard):
+        def rehearse(ref,pro,fresh,pa,fa,extract,render,report,restore,guard,*,read_metadata,typed_query):
             self.assertEqual((pa,fa),(b"protected",b"fresh"))
             with self.assertRaises(r.b.Blocked): render(fa)
+            read_metadata(); typed_query(b"temporary-proof-only")
             render(pa); restore(b"protected-composed")
             return {"protected_catalog":"EXACT","current_content":"EXACT","production":"BLOCKED"}
         with patch.object(r.b,"unframe",side_effect=lambda raw,head:(raw,raw)), \
              patch.object(r.compose,"plan"), patch.object(r.compose,"rehearse",side_effect=rehearse), \
-             patch.object(r.r3,"assert_overlay") as guard, patch.object(r.b,"checked",return_value=b"sql") as call:
+             patch.object(r.r3,"assert_overlay") as guard, patch.object(r.typed.meta,"parse",return_value=({}, {}, {})), \
+             patch.object(r.b,"checked",return_value=b"sql") as call:
             r.operation(frames,expected,work,"parent")(r8,work/"lower",work/"sock",None)
             self.assertGreaterEqual(guard.call_count,5)
-            self.assertEqual(call.call_count,2)
-            render,restore=call.call_args_list
+            self.assertEqual(call.call_count,4)
+            metadata,proof,render,restore=call.call_args_list
+            self.assertEqual(metadata.kwargs['payload'],r.typed.meta.sql('oracle').encode())
+            self.assertEqual(proof.kwargs['payload'],b'temporary-proof-only')
             self.assertEqual(render.kwargs["payload"],b"protected")
             self.assertIn("--single-transaction",restore.args[0])
             self.assertIn("ON_ERROR_STOP=1",restore.args[0])

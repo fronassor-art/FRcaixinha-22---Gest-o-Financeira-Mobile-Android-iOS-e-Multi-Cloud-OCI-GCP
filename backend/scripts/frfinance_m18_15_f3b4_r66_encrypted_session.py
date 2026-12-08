@@ -18,6 +18,7 @@ import frfinance_m18_15_f3b4_r2 as r2
 import frfinance_m18_15_f3b4_r3 as r3
 import frfinance_m18_15_f3b4_r5 as wire
 import frfinance_m18_15_f3b4_r15 as data
+import frfinance_m18_15_f3b4_r19 as typed
 import frfinance_m18_15_f3b4_r63_fresh_compose as compose
 import frfinance_m18_15_f3b4_r65_transport_contract as contract
 import frfinance_m18_15_f3b3b_catalog_compare as overlay
@@ -121,6 +122,17 @@ def operation(frames, expected, work, parent_mount):
             b.parse(raw)
             return raw
 
+        def read_metadata():
+            guard()
+            raw=b.checked(psql,payload=typed.meta.sql("oracle").encode(),
+                env=overlay.ENV,limit=typed.meta.LIMIT,timeout=120,reason="R66_TYPED_METADATA")
+            return typed.meta.parse(raw)
+
+        def typed_query(sql):
+            guard()
+            return b.checked(psql,payload=sql,env=overlay.ENV,
+                limit=b.MAX_REPORT,timeout=180,reason="R66_TYPED_QUERY")
+
         def extract(archive):
             guard()
             return data.extract(restore_tool, archive, overlay.ENV)
@@ -141,7 +153,8 @@ def operation(frames, expected, work, parent_mount):
             guard()
 
         result = compose.rehearse(reference, protected, fresh,
-            protected_archive, fresh_archive, extract, render, report, restore, guard)
+            protected_archive, fresh_archive, extract, render, report, restore, guard,
+            read_metadata=read_metadata,typed_query=typed_query)
         req(result["protected_catalog"] == "EXACT" and result["current_content"] == "EXACT"
             and result["production"] == "BLOCKED", "R66_POSTCONDITION")
         guard()

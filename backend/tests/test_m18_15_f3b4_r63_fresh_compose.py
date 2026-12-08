@@ -49,6 +49,49 @@ class Composition(unittest.TestCase):
         for v in (None,b"",b"\\N",b"\\.",b"\n\\! echo bad", "ação".encode()):
             self.assertEqual(r.data.field(r.field(v)),v)
 
+class TypedCopies(unittest.TestCase):
+    def setUp(self):
+        self.old={"stable":(("id","stamp"),[(b"1",b"2026-12-06 10:00:00+00")]),
+                  "sessions":(("id",),[(b"1",)])}
+        self.new={"stable":(("id","stamp"),[(b"1",b"2026-12-06 07:00:00-03")]),
+                  "sessions":(("id",),[(b"2",)])}
+        self.p={"data":{"stable":(1,"a"),"sessions":(1,"b")},"sequences":{}}
+        self.z={"data":{"stable":(1,"a"),"sessions":(1,"c")},"sequences":{}}
+        self.meta={n:{"columns":[[c,"","",True] for c in cols]} for n,(cols,_) in self.old.items()}
+        self.changed=frozenset({"sessions"})
+
+    def prove(self,query,guard=lambda:None):
+        return r.verified_copy_tables(self.old,{},self.new,{},self.changed,
+            self.p,self.z,self.meta,query,guard,oracle=True)
+
+    def test_both_archives_proven_and_unchanged_bytes_retained(self):
+        from unittest.mock import Mock
+        query=Mock(side_effect=[b"protected-result",b"fresh-result"])
+        guard=Mock()
+        with patch.object(r.typed,"build_sql",side_effect=[b"protected-sql",b"fresh-sql"]) as build, \
+             patch.object(r.typed,"verify_rows") as check:
+            verified=self.prove(query,guard)
+        self.assertEqual(verified,{"stable":self.old["stable"],"sessions":self.new["sessions"]})
+        self.assertEqual(build.call_args_list[0].args[0],self.old)
+        self.assertEqual(build.call_args_list[1].args[0],self.new)
+        self.assertEqual(check.call_args_list[0].args,(b"protected-result",self.p))
+        self.assertEqual(check.call_args_list[1].args,(b"fresh-result",self.z))
+        self.assertEqual(guard.call_count,4)
+
+    def test_reject_bad_fingerprint_scope_and_columns(self):
+        from unittest.mock import Mock
+        query=Mock(return_value=b"proof")
+        with patch.object(r.typed,"build_sql",return_value=b"temp"), \
+             patch.object(r.typed,"verify_rows",side_effect=[None,r.b.Blocked("R19_ROW_FINGERPRINT_MISMATCH")]):
+            with self.assertRaisesRegex(r.b.Blocked,"R19_ROW_FINGERPRINT_MISMATCH"):self.prove(query)
+        query.reset_mock()
+        self.changed=frozenset({"stable"})
+        with self.assertRaisesRegex(r.b.Blocked,"R63_TYPED_CHANGE_SCOPE"):self.prove(query)
+        self.changed=frozenset({"sessions"})
+        self.new["stable"]=(("stamp","id"),self.new["stable"][1])
+        with self.assertRaisesRegex(r.b.Blocked,"R63_TYPED_COLUMNS"):self.prove(query)
+        query.assert_not_called()
+
 class Fingerprints(unittest.TestCase):
     def setUp(self):
         self.base={"context":{"tables":2},"catalog":{"acl":"old"},

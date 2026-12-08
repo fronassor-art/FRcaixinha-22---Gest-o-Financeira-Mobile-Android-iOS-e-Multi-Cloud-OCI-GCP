@@ -67,3 +67,16 @@ nonzero-exit rejection, cleanup, no promotion and strict unknown-output denial.
 Regression uses actual historical mount_scope with mocked syscalls plus
 subprocess pipe tests. The underlying remote restore outcome remains unproven;
 no claim of CP26-0265 / CP26-0215 / CP26-0076 acceptance or production.
+
+## R63 typed COPY equivalence — operator R67_WORKER_COMPOSE_R63_UNCHANGED_COPY
+On c600c25e92df, R68 reached COMPOSE and rejected unequal COPY text for
+an unchanged table. Existing R20 proves typed equivalence (e.g. timestamptz
+UTC versus -03), not arbitrary normalization. Reuse R19 temporary-table
+reconstruction and exact report fingerprints for BOTH protected and fresh
+archives, against verified E6 metadata; retain protected bytes on unchanged
+tables and use only the authorized fresh delta. R63 literal comparator,
+protected template, sequence checks, post-restore fingerprints and rollback
+remain mandatory. CI exercises PG18 timezone dumps, NULL/text/instant and
+changed-data tampering, protected tampering and transactional FK rollback.
+Actual representation causing operator failure is not independently known.
+No SQL migration or original DB change. CP26-0265 remains pending OCI receipt.

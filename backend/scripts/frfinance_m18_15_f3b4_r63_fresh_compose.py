@@ -9,6 +9,7 @@ Never execute SQL or DDL from the newer (less protected) archive.
 from collections import Counter
 import frfinance_m18_15_f3b4_backup as b
 import frfinance_m18_15_f3b4_r15 as data
+import frfinance_m18_15_f3b4_r19 as typed
 import frfinance_m18_15_f3b4_r21 as retained
 import frfinance_m18_15_f3b4_r3 as r3
 
@@ -97,6 +98,35 @@ def compose(template,old_tables,old_seq,new_tables,new_seq,changed):
         "R63_TEMPLATE_COVERAGE")
     return bytes(output)
 
+def verified_copy_tables(old,oseq,new,nseq,changed,protected,fresh,metadata,
+                         typed_query,guard,*,oracle):
+    """Prove both archives using PostgreSQL's types and pinned reports.
+
+    R19's historical inventory preflight is specific to the old R7A capture.
+    Reuse its temporary-table SQL and exact row-fingerprint verifier, not
+    that inventory. The caller owns the authenticated private overlay.
+    Never normalize values by guessing types in Python; keep protected COPY
+    bytes for unchanged tables, fresh bytes only for the approved delta.
+    """
+    data.coverage(old,oseq,protected)
+    data.coverage(new,nseq,fresh)
+    req(oseq==nseq and set(old)==set(new)==set(metadata),"R63_TYPED_SCOPE")
+    actual_changed=frozenset(n for n in old if protected["data"][n]!=fresh["data"][n])
+    req(type(changed) is frozenset and bool(changed) and changed<=ALLOWED
+        and changed==actual_changed,"R63_TYPED_CHANGE_SCOPE")
+    for n in old:
+        cols=tuple(c[0] for c in metadata[n]["columns"] if not c[1])
+        req(old[n][0]==new[n][0]==cols,"R63_TYPED_COLUMNS")
+    # Verify EVERY table on both sides, even when bytes already match.
+    # R19 executes only pg_temp reconstruction and ROLLBACK with row_security
+    # on, canonical UTC/type settings and exact aggregate hash comparison.
+    for tables,report in ((old,protected),(new,fresh)):
+        guard()
+        raw=typed_query(typed.build_sql(tables,metadata,oracle=oracle))
+        typed.verify_rows(raw,report)
+        guard()
+    return {n:(new[n] if n in changed else old[n]) for n in old}
+
 def verify_result(protected,fresh,actual):
     p,z,a=map(b.parse,(protected,fresh,actual))
     req(a["context"]==p["context"] and a["catalog"]==p["catalog"],
@@ -105,7 +135,7 @@ def verify_result(protected,fresh,actual):
         "R63_POST_FRESH_CONTENT")
 
 def rehearse(reference,protected,fresh,protected_archive,fresh_archive,
-             extract,render_protected,read_report,restore,guard):
+             extract,render_protected,read_report,restore,guard,*,read_metadata,typed_query):
     """Callback engine for isolated tests / future E6 supervisor only.
 
     restore must run the composed script in one transaction, with psql -X,
@@ -118,9 +148,17 @@ def rehearse(reference,protected,fresh,protected_archive,fresh_archive,
     req(not any(b.compare(protected,read_report()).values()),
         "R63_INITIAL_PROTECTED_DRIFT")
     old,oseq=extract(protected_archive);new,nseq=extract(fresh_archive)
-    data.coverage(old,oseq,b.parse(protected))
-    data.coverage(new,nseq,b.parse(fresh))
-    script=compose(render_protected(protected_archive),old,oseq,new,nseq,changed)
+    p,z=b.parse(protected),b.parse(fresh)
+    guard()
+    live,metadata,role=read_metadata()
+    req(live==p and role["name"]=="frc_ai_owner"
+        and all(m["rls"] and m["force"] for m in metadata.values()),
+        "R63_TYPED_PROTECTED_BASELINE")
+    verified=verified_copy_tables(old,oseq,new,nseq,changed,p,z,metadata,
+        typed_query,guard,oracle=True)
+    # The strict byte comparator still sees the protected unchanged bytes.
+    # Only independently proven changed data is taken from fresh.
+    script=compose(render_protected(protected_archive),old,oseq,verified,nseq,changed)
     guard()
     req(not any(b.compare(protected,read_report()).values()),"R63_PRE_RESTORE_DRIFT")
     restore(script)
