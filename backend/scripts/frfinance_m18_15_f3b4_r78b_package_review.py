@@ -58,8 +58,16 @@ PREFIX=ROOT.parent.parent/"usr"
 LOCK=Path("/run/frfinance-f3b3b-f3b4-lock")
 DEBIAN="/root/.venvs/oci-cli/bin/python"
 WINDOW="AUTORIZO_JANELA_COOPERATIVA_E6_SEM_STARTS_EXTERNOS"
-APPROVAL="AUTORIZO_R78B1_R5_REATTESTAR_E_REVISAR_SEM_INSTALAR"
-R3_REPORT=bytes("{\"authority\":\"TERMUX_UNCHANGED\",\"candidate_manifest\":\"a2aa67ea0287cc2942bb2a693a30d72b915ce4118c55134e79cbe7698a97eb5d\",\"database_connections\":\"NONE\",\"deployment\":\"NOT_AUTHORIZED\",\"dpkg_status_sha256\":\"1a3e8c586206f494bdeaf5e241fea3592212c586bf60f3fcde0a9bcc262ef71a\",\"executor_sha256\":\"f79d6e3b25b8fba9f76ab9416d848118e4244d6a57a552d84c52ee0403be8030\",\"host_preservation\":\"REOBSERVED_AFTER_TEMP_CLEANUP\",\"host_witness_sha256\":\"23e01830ca8f61d5db3ab0b132cce4cb64c599d7358d549dfae4b3f90621ff77\",\"install_plan\":\"BLOCKED_REQUIRES_EXACT_DEPENDENCY_AND_ROLLBACK_REVIEW\",\"oci_cloud_rules\":\"NOT_REATTESTED_BY_HOST_REVIEW\",\"package\":{\"architecture\":\"arm64\",\"binary_sha256\":\"6da742da7bb1a73f89c01a1e098aaa5df3ba0f4dab4cbf229b614ea5d4030a3c\",\"contents_sha256\":\"00a437cefcf4d2aed6b6f292385132940dd4982c06971e0214f074e22b2e8e66\",\"control_sha256\":{\"conffiles\":\"42103f9025c41e84fc67aa5dda744dc75fa243bdd3edc5ac3440aec89a7a0f11\",\"control\":\"8bee127038b6dff012829d53bdb0d7a028350c8770298d7e815c4786b88f318f\",\"md5sums\":\"e7a3497bd4f50bb52cef850d6ecfc8d6a0fa8187874e909a51e69fec323bb0f7\",\"postinst\":\"61e41b0b9aa3409abada3ec3f589592bebb83eb631d2168feca45e8c3614c926\",\"postrm\":\"168ed13b8ad21e72780561f14d15a7632680269948b4f61598a28f46acbabd62\",\"prerm\":\"7bc9264d9c99efd82ed9527b7a827f407abf970744a7f7925ed57081d79e8401\"},\"depends\":\"libc6 (>= 2.34), libzstd1 (>= 1.5.5), libnss3-tools, media-types\",\"name\":\"caddy\",\"sha256\":\"83c00e66c175a8f86c5085a0a67c802cc72f7b43bb4f55eae024041a3e6ac686\",\"size\":9457164,\"vendor_config_sha256\":\"66177d46fa761acb07208065db9b0274cb1b12c02ac43b9bfc9857b698b1ccfe\",\"vendor_unit_path\":\"/lib/systemd/system/caddy.service\",\"vendor_unit_sha256\":\"df2189b76e606ba16f620a348a4ecab446c6760234363566d473a2a51636ebe7\",\"version\":\"2.6.2-6ubuntu0.24.04.3\"},\"package_installations\":\"NONE\",\"package_scripts_review\":\"CADDY_HASHES_ONLY_DEPENDENCIES_NOT_DOWNLOADED\",\"persistent_db_writes\":\"NONE\",\"production\":\"BLOCKED\",\"public_listener\":\"NONE\",\"r78_plan_sha256\":\"c5e834ebb19ce540fee4cd0734c1f2a8fe46bfd7ea53db0fc4c2691d1fab15f9\",\"r78a_receipt_sha256\":\"995c7b9ec63570582699467a2cf6bc7f9f3a233a127a34dcb2b0fdad133d3c33\",\"restore_plan_sha256\":\"90ca823d395928b9cf4f9359698cb8e949207d1f5654f2048e192d862b583339\",\"result\":\"DEPENDENCY_ACTIONS_REVIEW_REQUIRED_NO_INSTALL\",\"service_starts\":\"NONE\",\"simulation\":{\"new\":2,\"order\":[{\"name\":\"libnss3-tools\",\"verb\":\"Inst\"},{\"name\":\"caddy\",\"verb\":\"Inst\"},{\"name\":\"libnss3-tools\",\"verb\":\"Conf\"},{\"name\":\"caddy\",\"verb\":\"Conf\"}],\"packages\":[{\"architecture\":\"arm64\",\"component\":\"main\",\"name\":\"libnss3-tools\",\"old_version\":null,\"sha256\":\"f6f1f244dcf90322f2c8733589c35ee0c66f647ea065b1ac9f5452afe110c4dd\",\"size\":597572,\"version\":\"2:3.98-1ubuntu0.3\"},{\"architecture\":\"arm64\",\"component\":\"universe\",\"name\":\"caddy\",\"old_version\":null,\"sha256\":\"83c00e66c175a8f86c5085a0a67c802cc72f7b43bb4f55eae024041a3e6ac686\",\"size\":9457164,\"version\":\"2.6.2-6ubuntu0.24.04.3\"}],\"removed\":0,\"upgraded\":0},\"source_head\":\"e9f41171ce854338eabfe0e93859710d9e8708a2\",\"target_states\":{\"/etc/caddy/Caddyfile\":\"ABSENT\",\"/etc/fr-finance/explicitly-reviewed-staging-deploy\":\"ABSENT\",\"/etc/systemd/system/caddy.service\":\"ABSENT\",\"/etc/systemd/system/fr-finance-staging-api.service\":\"ABSENT\",\"/usr/sbin/policy-rc.d\":\"ABSENT\"}}","ascii")
+APPROVAL="AUTORIZO_R78B1_R6_CORRECAO_E_REVISAO_SEM_INSTALAR"
+R3_RECORDED_REPORT=bytes("{\"authority\":\"TERMUX_UNCHANGED\",\"candidate_manifest\":\"a2aa67ea0287cc2942bb2a693a30d72b915ce4118c55134e79cbe7698a97eb5d\",\"database_connections\":\"NONE\",\"deployment\":\"NOT_AUTHORIZED\",\"dpkg_status_sha256\":\"1a3e8c586206f494bdeaf5e241fea3592212c586bf60f3fcde0a9bcc262ef71a\",\"executor_sha256\":\"f79d6e3b25b8fba9f76ab9416d848118e4244d6a57a552d84c52ee0403be8030\",\"host_preservation\":\"REOBSERVED_AFTER_TEMP_CLEANUP\",\"host_witness_sha256\":\"23e01830ca8f61d5db3ab0b132cce4cb64c599d7358d549dfae4b3f90621ff77\",\"install_plan\":\"BLOCKED_REQUIRES_EXACT_DEPENDENCY_AND_ROLLBACK_REVIEW\",\"oci_cloud_rules\":\"NOT_REATTESTED_BY_HOST_REVIEW\",\"package\":{\"architecture\":\"arm64\",\"binary_sha256\":\"6da742da7bb1a73f89c01a1e098aaa5df3ba0f4dab4cbf229b614ea5d4030a3c\",\"contents_sha256\":\"00a437cefcf4d2aed6b6f292385132940dd4982c06971e0214f074e22b2e8e66\",\"control_sha256\":{\"conffiles\":\"42103f9025c41e84fc67aa5dda744dc75fa243bdd3edc5ac3440aec89a7a0f11\",\"control\":\"8bee127038b6dff012829d53bdb0d7a028350c8770298d7e815c4786b88f318f\",\"md5sums\":\"e7a3497bd4f50bb52cef850d6ecfc8d6a0fa8187874e909a51e69fec323bb0f7\",\"postinst\":\"61e41b0b9aa3409abada3ec3f589592bebb83eb631d2168feca45e8c3614c926\",\"postrm\":\"168ed13b8ad21e72780561f14d15a7632680269948b4f61598a28f46acbabd62\",\"prerm\":\"7bc9264d9c99efd82ed9527b7a827f407abf970744a7f7925ed57081d79e8401\"},\"depends\":\"libc6 (>= 2.34), libzstd1 (>= 1.5.5), libnss3-tools, media-types\",\"name\":\"caddy\",\"sha256\":\"83c00e66c175a8f86c5085a0a67c802cc72f7b43bb4f55eae024041a3e6ac686\",\"size\":9457164,\"vendor_config_sha256\":\"66177d46fa761acb07208065db9b0274cb1b12c02ac43b9bfc9857b698b1ccfe\",\"vendor_unit_path\":\"/lib/systemd/system/caddy.service\",\"vendor_unit_sha256\":\"df2189b76e606ba16f620a348a4ecab446c6760234363566d473a2a51636ebe7\",\"version\":\"2.6.2-6ubuntu0.24.04.3\"},\"package_installations\":\"NONE\",\"package_scripts_review\":\"CADDY_HASHES_ONLY_DEPENDENCIES_NOT_DOWNLOADED\",\"persistent_db_writes\":\"NONE\",\"production\":\"BLOCKED\",\"public_listener\":\"NONE\",\"r78_plan_sha256\":\"c5e834ebb19ce540fee4cd0734c1f2a8fe46bfd7ea53db0fc4c2691d1fab15f9\",\"r78a_receipt_sha256\":\"995c7b9ec63570582699467a2cf6bc7f9f3a233a127a34dcb2b0fdad133d3c33\",\"restore_plan_sha256\":\"90ca823d395928b9cf4f9359698cb8e949207d1f5654f2048e192d862b583339\",\"result\":\"DEPENDENCY_ACTIONS_REVIEW_REQUIRED_NO_INSTALL\",\"service_starts\":\"NONE\",\"simulation\":{\"new\":2,\"order\":[{\"name\":\"libnss3-tools\",\"verb\":\"Inst\"},{\"name\":\"caddy\",\"verb\":\"Inst\"},{\"name\":\"libnss3-tools\",\"verb\":\"Conf\"},{\"name\":\"caddy\",\"verb\":\"Conf\"}],\"packages\":[{\"architecture\":\"arm64\",\"component\":\"main\",\"name\":\"libnss3-tools\",\"old_version\":null,\"sha256\":\"f6f1f244dcf90322f2c8733589c35ee0c66f647ea065b1ac9f5452afe110c4dd\",\"size\":597572,\"version\":\"2:3.98-1ubuntu0.3\"},{\"architecture\":\"arm64\",\"component\":\"universe\",\"name\":\"caddy\",\"old_version\":null,\"sha256\":\"83c00e66c175a8f86c5085a0a67c802cc72f7b43bb4f55eae024041a3e6ac686\",\"size\":9457164,\"version\":\"2.6.2-6ubuntu0.24.04.3\"}],\"removed\":0,\"upgraded\":0},\"source_head\":\"e9f41171ce854338eabfe0e93859710d9e8708a2\",\"target_states\":{\"/etc/caddy/Caddyfile\":\"ABSENT\",\"/etc/fr-finance/explicitly-reviewed-staging-deploy\":\"ABSENT\",\"/etc/systemd/system/caddy.service\":\"ABSENT\",\"/etc/systemd/system/fr-finance-staging-api.service\":\"ABSENT\",\"/usr/sbin/policy-rc.d\":\"ABSENT\"}}","ascii")
+# R3 and R5 operator returns agree on the same postrm digest; R4
+# transcribed one digit incorrectly. Preserve the erroneous record verbatim.
+R3_RECORDED_SHA="23fd83a839841c9b6d44b72ae0ec79b5a8bdb2ec94d26b1df26f9a07e3eb78d9"
+R3_REPORT_SHA="8e2922f09844ce5d65dd83493ce360d5f2812b888d1d944a168757de6a74f7ef"
+R3_POSTRM_TRANSCRIBED=b"168ed13b8ad21e72780561f14d15a7632680269948b4f61598a28f46acbabd62"
+R3_POSTRM_OBSERVED=b"168ed13b8ad21e72780561f14d15a7633680269948b4f61598a28f46acbabd62"
+R3_REPORT=R3_RECORDED_REPORT.replace(R3_POSTRM_TRANSCRIBED,R3_POSTRM_OBSERVED)
+R3_CORRECTION="POSTRM_SINGLE_HEX_DIGIT_TRANSCRIPTION_R3_R5_MATCH"
 R4_RESULT="EXACT_TWO_PACKAGE_ARTIFACT_REVIEW_NO_INSTALL"
 R5_RESULT="R3_BASELINE_DRIFT_REVIEW_REQUIRED_NO_INSTALL"
 R5_KEYS=("host_witness_sha256","dpkg_status_sha256","package","simulation","target_states","artifact_reviews")
@@ -74,7 +82,7 @@ STAGES=frozenset("R78B1_DIAG_"+x for x in (
     "SIM_APT_UNMET","SIM_APT_NO_CANDIDATE","SIM_APT_TIMEOUT","SIM_APT_OUTPUT",
     "SIM_PLAN_FORMAT","SIM_PLAN_METADATA","SIM_PLAN_BINDING",
     "R4_PRIOR","R4_PLAN_DRIFT","R4_DOWNLOAD","R4_CONTROL","R4_REPORT",
-    "R5_DRIFT_REPORT",
+    "R5_DRIFT_REPORT","R6_TRANSCRIPTION",
     "REMOTE_BOOTSTRAP","REMOTE_IDENTITY","REMOTE_STAGE","REMOTE_CLEANUP","REMOTE_RECEIPT",
     "SSH_CUSTODY","SSH_LOCATOR","SSH_RECEIPT","RELAY_RECEIPT",
     *(hop+"_"+reason for hop in ("SSH","RELAY") for reason in (
@@ -163,11 +171,26 @@ def checked_r78a(extra,ev):
     exec(compile(extra[R78A],R78A,"exec"),ns)
     return ns["verify_result"](None,None,R78A_RECEIPT,R78A_HEAD,ev,R78A_CODE)
 
+def verify_r3_transcription():
+    with stage("R6_TRANSCRIPTION"):
+        req(sha(R3_RECORDED_REPORT)==R3_RECORDED_SHA and sha(R3_REPORT)==R3_REPORT_SHA
+            and R3_RECORDED_REPORT.count(R3_POSTRM_TRANSCRIBED)==1
+            and len(R3_RECORDED_REPORT)==len(R3_REPORT)
+            and sum(x!=y for x,y in zip(R3_RECORDED_REPORT,R3_REPORT))==1,
+            "R6_TRANSCRIPTION_HASH")
+        original=parse(R3_RECORDED_REPORT);corrected=parse(R3_REPORT)
+        req(original["package"]["control_sha256"]["postrm"]==R3_POSTRM_TRANSCRIBED.decode("ascii"),
+            "R6_TRANSCRIPTION_FIELD")
+        original["package"]["control_sha256"]["postrm"]=R3_POSTRM_OBSERVED.decode("ascii")
+        req(original==corrected,"R6_TRANSCRIPTION_ONLY_POSTRM")
+        return corrected
+
 def approval_token(head,code_pin):
     req(pin(head,40) and pin(code_pin),"R78B1_APPROVAL_PIN")
-    return APPROVAL+":"+head+":"+R78A_RECEIPT_SHA+":"+sha(R3_REPORT)+":"+code_pin
+    return APPROVAL+":"+head+":"+R78A_RECEIPT_SHA+":"+R3_RECORDED_SHA+":"+sha(R3_REPORT)+":"+code_pin
 
 def pack(r74,r75,head,files,raw74,extra,plan,restore,prior,deploy,https,code_pin,token,window):
+    verify_r3_transcription()
     checked_extra(extra);r74.checked_files(files)
     req(blob(raw74)==r75.R74_PIN,"R78B1_R74_PIN")
     ev=checked_evidence(r75,plan,restore,prior,extra)
@@ -776,6 +799,7 @@ def artifact_review_result(r74,files,head,ev,code_pin,observed):
         reviews=validate_artifact_reviews(prior,observed["artifact_reviews"])
         result=dependency_report_result(r74,files,head,ev,code_pin,{k:observed[k] for k in keys})
         result.update(result=R4_RESULT,r3_report_sha256=sha(R3_REPORT),artifact_reviews=reviews,
+            r3_recorded_report_sha256=R3_RECORDED_SHA,r3_transcription_correction=R3_CORRECTION,
             package_scripts_review="PUBLIC_SIGNED_SCRIPTS_EXPOSED_NOT_EXECUTED_MANUAL_REVIEW_REQUIRED",
             install_plan="BLOCKED_REQUIRES_SCRIPT_REVIEW_NO_START_PROTECTION_AND_ROLLBACK",
             preinstall_protection={"caddy_mask":"REQUIRED_NOT_APPLIED","api_mask":"REQUIRED_NOT_APPLIED",
@@ -818,7 +842,8 @@ def drift_report_result(r74,files,head,ev,code_pin,observed):
         status_changed=observed["dpkg_status_sha256"]!=prior["dpkg_status_sha256"]
         req(status_changed or target_changed or package_fields or simulation_changed,"R5_NO_DRIFT")
         result={"result":R5_RESULT,"source_head":head,"executor_sha256":code_pin,
-            "r3_report_sha256":sha(R3_REPORT),"r78a_receipt_sha256":R78A_RECEIPT_SHA,
+            "r3_report_sha256":sha(R3_REPORT),"r3_recorded_report_sha256":R3_RECORDED_SHA,
+            "r3_transcription_correction":R3_CORRECTION,"r78a_receipt_sha256":R78A_RECEIPT_SHA,
             "r78_plan_sha256":PLAN_SHA,"restore_plan_sha256":ev["approved"],
             "candidate_manifest":ev["receipt"]["candidate_manifest"],
             "authority":"TERMUX_UNCHANGED","production":"BLOCKED","deployment":"NOT_AUTHORIZED",
@@ -1106,8 +1131,11 @@ def native(head,plan_json,restore_json,prior_json,deploy_json,https_json):
     _,audit=delivery.downloaded("FR_Finance_Auditoria_OCI_Readonly",delivery.AUDIT_SHA)
     print("R78B1_R78A_RECEIPT_SHA256=VERIFIED",flush=True)
     print("R78B1_SCOPE=SIGNED_TEMPORARY_PACKAGE_AND_INSTALL_SIMULATION_ONLY",flush=True)
+    verify_r3_transcription()
     verified_r3(r74,files,ev)
-    print("R78B1R4_R3_REPORT_SHA256="+sha(R3_REPORT),flush=True)
+    print("R78B1R6_TRANSCRIPTION=VERIFIED_SINGLE_POSTRM_DIGIT",flush=True)
+    print("R78B1R6_RECORDED_R3_SHA256="+R3_RECORDED_SHA,flush=True)
+    print("R78B1R6_CORRECTED_R3_SHA256="+R3_REPORT_SHA,flush=True)
     print("R78B1_EXTRA_ACTIONS=EXACT_TWO_SIGNED_ARTIFACTS_REVIEW_ONLY",flush=True)
     print("R78B1R5_SCOPE=DRIFT_REPORT_NO_REBASE_NO_INSTALL",flush=True)
     token=input("Confirme a autorizacao: "+approval_token(head,code_pin)+"\n").strip()

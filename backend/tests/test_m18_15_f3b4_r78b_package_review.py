@@ -537,9 +537,33 @@ class Package(unittest.TestCase):
         with self.assertRaises(b.Blocked):
             b.drift_report_result(None,None,"9"*40,ev,"a"*64,obs)
 
+    def test_r6_single_digit_transcription_correction_exact_and_auditable(self):
+        prior=b.parse(b.R3_RECORDED_REPORT)
+        corrected=b.verify_r3_transcription()
+        self.assertEqual(b.sha(b.R3_RECORDED_REPORT),"23fd83a839841c9b6d44b72ae0ec79b5a8bdb2ec94d26b1df26f9a07e3eb78d9")
+        self.assertEqual(b.sha(b.R3_REPORT),"8e2922f09844ce5d65dd83493ce360d5f2812b888d1d944a168757de6a74f7ef")
+        self.assertEqual(prior["package"]["control_sha256"]["postrm"],"168ed13b8ad21e72780561f14d15a7632680269948b4f61598a28f46acbabd62")
+        self.assertEqual(corrected["package"]["control_sha256"]["postrm"],"168ed13b8ad21e72780561f14d15a7633680269948b4f61598a28f46acbabd62")
+        prior["package"]["control_sha256"]["postrm"]="168ed13b8ad21e72780561f14d15a7633680269948b4f61598a28f46acbabd62"
+        self.assertEqual(prior,corrected)
+        self.assertEqual(sum(x!=y for x,y in zip(b.R3_RECORDED_REPORT,b.R3_REPORT)),1)
+        self.assertEqual(b.R3_REPORT,b.canonical(corrected))
+        self.assertEqual(corrected["simulation"]["new"],2)
+        self.assertEqual(corrected["simulation"]["upgraded"],0)
+        self.assertEqual(corrected["simulation"]["removed"],0)
+
+    def test_r6_reject_wrong_record_or_other_field_change(self):
+        corrected=b.parse(b.R3_REPORT)
+        for raw in (b.R3_RECORDED_REPORT,b.canonical(dict(corrected,production="READY")),
+                    b.canonical(dict(corrected,dpkg_status_sha256="7"*64))):
+            with patch.object(b,"R3_REPORT",raw),self.assertRaisesRegex(b.Diagnostic,"R6_TRANSCRIPTION"):
+                b.verify_r3_transcription()
+        with patch.object(b,"R3_RECORDED_REPORT",b.R3_REPORT),self.assertRaisesRegex(b.Diagnostic,"R6_TRANSCRIPTION"):
+            b.verify_r3_transcription()
+
     def test_approval_bound_to_r78a(self):
         self.assertEqual(b.approval_token("9"*40,"a"*64),
-            b.APPROVAL+":"+"9"*40+":"+b.R78A_RECEIPT_SHA+":"+b.sha(b.R3_REPORT)+":"+"a"*64)
+            b.APPROVAL+":"+"9"*40+":"+b.R78A_RECEIPT_SHA+":"+b.R3_RECORDED_SHA+":"+b.sha(b.R3_REPORT)+":"+"a"*64)
         self.assertNotEqual(a.approval_token("9"*40,"a"*64),b.approval_token("9"*40,"a"*64))
 
 if __name__=="__main__":unittest.main()
