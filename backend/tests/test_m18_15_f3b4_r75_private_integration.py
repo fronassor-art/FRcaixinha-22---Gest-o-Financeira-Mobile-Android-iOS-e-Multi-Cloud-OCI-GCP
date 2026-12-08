@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 import frfinance_m18_15_f3b4_r75_private_integration as r
 
@@ -102,6 +102,39 @@ class Guards(unittest.TestCase):
         stable={"source":p["host"]["source_manifest"],"journal":p["host"]["journal_sha256"],"original":(3,p["host"]["original_manifest"]),"host":"a"*64}
         with self.assertRaisesRegex(r.Blocked,"^R75_BASELINE_HOST$"):
             r.require_restore_baseline(stable,(q["candidate_entries"],q["candidate_manifest"]),p["host"],q)
+    def test_review_exact_binding_and_new_consent(self):
+        p,q,d=fixture()
+        review={**r.REVIEW,"restore_plan_sha256":d,
+            "restore_receipt_sha256":r.sha(r.canonical(q)),
+            "historical_host_sha256":p["host"]["host_sha256"]}
+        with patch.object(r,"REVIEW",review):
+            ev=r.evidence(p,q,d,review)
+            self.assertEqual(ev["plan"],p)
+            self.assertEqual(r.approval_token(ev),r.REVIEW_APPROVAL+":"+d+":"+r.sha(r.canonical(review)))
+            self.assertNotEqual(r.approval_token(ev),r.APPROVAL+":"+d)
+            with self.assertRaises(r.Blocked):r.evidence(p,q,d,{**review,"production":"READY"})
+            with self.assertRaises(r.Blocked):r.evidence(p,{**q,"nonce":"9"*64},d,review)
+            root=Path(__file__).resolve().parents[2]
+            raw74=(root/"backend/scripts"/r.R74).read_bytes();old=r.load_r74(raw74)
+            files={n:(root/old.PAYLOAD.get(n,"backend/scripts/"+n)).read_bytes() for n in old.PINS}
+            with self.assertRaisesRegex(r.Blocked,"^R75_APPROVAL$"):
+                r.pack(old,"7"*40,files,raw74,ev,"8"*64,r.APPROVAL+":"+d,r.WINDOW)
+            raw=r.pack(old,"7"*40,files,raw74,ev,"8"*64,r.approval_token(ev),r.WINDOW)
+            self.assertEqual(r.unpack(raw,"7"*40,r.sha(raw))[2]["evidence"],ev)
+            result=r.receipt_result("7"*40,ev,"8"*64,r.sha(r.journal_bytes(d)))
+            self.assertEqual(result["host_review_sha256"],r.sha(r.canonical(review)))
+            self.assertEqual(r.verify_result(r.canonical(result),"7"*40,ev,"8"*64),result)
+            with self.assertRaises(r.Blocked):r.verify_result(r.canonical(result),"7"*40,r.evidence(p,q,d),"8"*64)
+    def test_review_only_exact_observed_host_and_package(self):
+        review=r.REVIEW
+        r.require_reviewed_host(review,review["observed_host_sha256"],review["dpkg_status_sha256"])
+        for observed,package in ((None,review["dpkg_status_sha256"]),
+            (review["historical_host_sha256"],review["dpkg_status_sha256"]),
+            (review["observed_host_sha256"],"9"*64)):
+            with self.assertRaisesRegex(r.Blocked,"^R75_REVIEW_OBSERVATION$"):
+                r.require_reviewed_host(review,observed,package)
+        with self.assertRaises(r.Blocked):
+            r.require_reviewed_host({**review,"operation":"CUTOVER"},review["observed_host_sha256"],review["dpkg_status_sha256"])
     def test_no_duplicate_or_trailing_metadata(self):
         for raw in (b'{"a":1,"a":1}',b'{"a": 1}',b'{"a":1}\n'):
             with self.assertRaises(r.Blocked):r.parse(raw)

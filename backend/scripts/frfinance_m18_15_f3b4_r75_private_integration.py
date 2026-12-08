@@ -37,6 +37,16 @@ INTENT=Path("/root/FR_FINANCE_M18_15_F3B4_R73_PERSISTENT_INTENT.jsonl")
 DEBIAN="/root/.venvs/oci-cli/bin/python"
 APPROVAL="AUTORIZO_R75_INTEGRACAO_PRIVADA_E6_SEM_ESCRITA_PERSISTENTE"
 WINDOW="AUTORIZO_JANELA_COOPERATIVA_E6_SEM_STARTS_EXTERNOS"
+REVIEW_APPROVAL="AUTORIZO_R75_4_INTEGRACAO_PRIVADA_HOST_REVISADO"
+# Evidence supplied by the operator, not an automatic authorization.
+REVIEW={"version":1,"operation":"PRIVATE_E6_OVERLAY_ONLY",
+    "restore_plan_sha256":"90ca823d395928b9cf4f9359698cb8e949207d1f5654f2048e192d862b583339",
+    "restore_receipt_sha256":"bdfc6eeaf515640ea1f73a58e2a6782c07386bbaf869222fccb33c168beec766",
+    "historical_host_sha256":"d873d9ea5a7056467b68a00aab7d50175de0ab3e0b1de776efddb8f203a461ea",
+    "observed_host_sha256":"7105c3030df0163f4cdab5c0e5e806de3313f9d40a4a539d60f494fa26f9fd4b",
+    "dpkg_status_sha256":"1a3e8c586206f494bdeaf5e241fea3592212c586bf60f3fcde0a9bcc262ef71a",
+    "review_utc":"2026-12-08T12:37:17Z","compatibility":"OPERATOR_REVIEW_PASS",
+    "authority":"TERMUX_UNCHANGED","production":"BLOCKED"}
 PHASES=("INTENT","STARTING","TRANSACTION","VERIFIED","STOPPING","OFFLINE_VERIFIED","COMPLETE")
 MARKERS=("R75_ROLE_TLS_BEFORE=3_OF_3_PASS","R75_APPLICATION_POOL=2_PHYSICAL_AND_REUSE_PASS",
          "R75_ASGI_HEALTH=PASS","R75_ROLE_TLS_AFTER=3_OF_3_PASS","R75_POOL_CLOSED=PASS")
@@ -61,7 +71,7 @@ def parse(raw,limit=16384):
     req(canonical(obj)==raw,"R75_CANONICAL")
     return obj
 
-def evidence(plan,receipt,approved):
+def evidence(plan,receipt,approved,review=None):
     req(pin(approved) and type(plan) is dict and sha(canonical(plan))==approved,"R75_PLAN_PIN")
     req(set(plan)=={"version","review_sha256","source_head","executor_sha256","host",
         "operation","authority","cutover","production"} and type(plan["version"]) is int and plan["version"]==1
@@ -82,7 +92,25 @@ def evidence(plan,receipt,approved):
         and type(receipt["candidate_entries"]) is int and receipt["candidate_entries"]>0
         and pin(receipt["candidate_manifest"]) and pin(receipt["nonce"])
         and receipt["candidate_manifest"] not in (h["original_manifest"],h["candidate_manifest"]),"R75_RESTORE_RECEIPT")
-    return {"plan":plan,"receipt":receipt,"approved":approved}
+    ev={"plan":plan,"receipt":receipt,"approved":approved}
+    if review is not None:
+        req(type(review) is dict and canonical(review)==canonical(REVIEW)
+            and approved==review["restore_plan_sha256"]
+            and sha(canonical(receipt))==review["restore_receipt_sha256"]
+            and h["host_sha256"]==review["historical_host_sha256"],"R75_REVIEW_BINDING")
+        ev["review"]=dict(review)
+    return ev
+
+def approval_token(ev):
+    if "review" in ev:
+        return REVIEW_APPROVAL+":"+ev["approved"]+":"+sha(canonical(ev["review"]))
+    return APPROVAL+":"+ev["approved"]
+
+def require_reviewed_host(review,observed,package):
+    req(type(review) is dict and canonical(review)==canonical(REVIEW)
+        and pin(observed) and observed==review["observed_host_sha256"]
+        and pin(package) and package==review["dpkg_status_sha256"],
+        "R75_REVIEW_OBSERVATION")
 
 def journal_bytes(approved):
     req(pin(approved),"R75_PLAN_PIN")
@@ -107,10 +135,10 @@ def load_r74(raw):
     return mod
 
 def pack(r74,head,files,raw74,ev,code_pin,token,window):
-    req(pin(head,40) and pin(code_pin) and token==APPROVAL+":"+ev["approved"] and window==WINDOW,"R75_APPROVAL")
+    ev=evidence(ev["plan"],ev["receipt"],ev["approved"],ev.get("review"))
+    req(pin(head,40) and pin(code_pin) and token==approval_token(ev) and window==WINDOW,"R75_APPROVAL")
     req(blob(raw74)==R74_PIN,"R75_R74_CODE_PIN")
     r74.checked_files(files)
-    ev=evidence(ev["plan"],ev["receipt"],ev["approved"])
     return canonical({"head":head,"files":{n:r74.b64(v) for n,v in files.items()},
         "r74":r74.b64(raw74),"evidence":ev,"code_sha256":code_pin,"token":token,"window":window})
 def unpack(raw,head,digest):
@@ -128,11 +156,13 @@ def unpack(raw,head,digest):
     return r74,files,obj
 
 def receipt_result(head,ev,code_pin,journal):
-    return {"source_head":head,"executor_sha256":code_pin,"restore_plan_sha256":ev["approved"],
+    result={"source_head":head,"executor_sha256":code_pin,"restore_plan_sha256":ev["approved"],
         "candidate_manifest":ev["receipt"]["candidate_manifest"],"candidate_entries":ev["receipt"]["candidate_entries"],
         "completed_intent_sha256":journal,"result":"PRIVATE_POOL_ASGI_VERIFIED_OVERLAY_DISCARDED",
         "authority":"TERMUX_UNCHANGED","production":"BLOCKED","persistent_db_writes":"NONE",
         "public_listener":"NONE","real_sessions":"NONE"}
+    if "review" in ev:result["host_review_sha256"]=sha(canonical(ev["review"]))
+    return result
 def verify_result(raw,head,ev,code_pin):
     v=parse(raw)
     req(type(v) is dict and pin(v.get("completed_intent_sha256")) and
@@ -376,9 +406,14 @@ def host_state(guard,files,ev):
             h["host_sha256"],historical_package_digests())
         req(r59.maintenance(r8,inventory)==units and r8.f1.host_snapshot()==host,"R75_DPKG_DRIFT")
         guard.check()
-        if observed:raise Blocked("R75_DPKG_MATCH_"+observed.upper()) from None
-        raise Blocked("R75_BASELINE_HOST_DPKG_NOT_PROVEN") from None
-    req(r59.maintenance(r8,inventory)==units,"R75_UNITS_DRIFT")
+        if not observed:raise Blocked("R75_BASELINE_HOST_DPKG_NOT_PROVEN") from None
+        if "review" not in ev:raise Blocked("R75_DPKG_MATCH_"+observed.upper()) from None
+        # A separate exact operator approval is required by pack/unpack.
+        # Reproduce the old aggregate on every observation; do not change R74.
+        require_reviewed_host(ev["review"],observed,host[1][0])
+    else:
+        req("review" not in ev,"R75_REVIEW_NOT_APPLICABLE")
+    req(r59.maintenance(r8,inventory)==units and r8.f1.host_snapshot()==host,"R75_UNITS_DRIFT")
     r8.r3.pg_command("pg_checksums","--check","-D",r8.CANDIDATE,limit=180)
     guard.check()
     return stable,candidate,completed_journal(INTENT,ev["approved"])
@@ -533,11 +568,11 @@ def debian(head,digest,bootstrap_pin):
     req(not failures and rc in (None,0) and attempts==[True] and len(results)==1,"R75_DEBIAN_RESULT")
     sys.stdout.buffer.write(results[0]);sys.stdout.buffer.flush()
 
-def native(head,approved,plan_json,receipt_json):
+def native(head,approved,plan_json,receipt_json,review=None):
     import frfinance_m18_15_f3b4_r74_persistent_delivery as r74
     import frfinance_m18_15_f3b3a_catalog_capture as cap
     import frfinance_m18_15_f3b3c_delivery as delivery
-    ev=evidence(parse(plan_json.encode("ascii")),parse(receipt_json.encode("ascii")),approved)
+    ev=evidence(parse(plan_json.encode("ascii")),parse(receipt_json.encode("ascii")),approved,review)
     files,raw74=r74.native_sources(head);req(blob(raw74)==R74_PIN,"R75_R74_CODE_PIN")
     cap.preflight(head)
     git=str(PREFIX/"bin/git")
@@ -549,7 +584,7 @@ def native(head,approved,plan_json,receipt_json):
     subprocess.check_call([git,"-C",str(ROOT),"merge-base","--is-ancestor",RESTORE_HEAD,head],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
     bootstrap=own();code_pin=sha(bootstrap)
     _,audit=delivery.downloaded("FR_Finance_Auditoria_OCI_Readonly",delivery.AUDIT_SHA)
-    token=APPROVAL+":"+approved
+    token=approval_token(ev)
     req(input("Confirme a autorizacao: "+token+"\n").strip()==token,"R75_APPROVAL")
     window=input("Confirme a janela de manutencao: "+WINDOW+"\n").strip()
     raw=pack(r74,head,files,raw74,ev,code_pin,token,window)
@@ -571,6 +606,7 @@ def reason(exc):
 def main(args):
     resource.setrlimit(resource.RLIMIT_CORE,(0,0));os.umask(0o077)
     if len(args)==5 and args[0]=="--native":native(*args[1:])
+    elif len(args)==5 and args[0]=="--native-reviewed":native(*args[1:],review=REVIEW)
     elif len(args)==4 and args[0]=="--debian":debian(*args[1:])
     elif len(args)==4 and args[0]=="--remote":remote(*args[1:])
     elif len(args)==3 and args[0]=="--worker":worker(Path(args[1]),args[2])
