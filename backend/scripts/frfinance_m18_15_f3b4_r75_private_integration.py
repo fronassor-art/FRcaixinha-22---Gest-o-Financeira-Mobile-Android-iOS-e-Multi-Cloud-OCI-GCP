@@ -289,6 +289,16 @@ def namespace(work,parent_net,parent_mount,candidate_pin,original_pin):
     f3.verify_files(r8.BASE,f3.expected())
     print(NAMESPACE_MARKER,flush=True)
 
+def require_restore_baseline(stable,candidate,h,receipt):
+    # Preserve every original predicate. Report only names, never host data.
+    checks=(("HOST",sha(canonical(stable))==h["host_sha256"]),
+        ("SOURCE",stable["source"]==h["source_manifest"]),
+        ("JOURNAL",stable["journal"]==h["journal_sha256"]),
+        ("ORIGINAL",stable["original"][1]==h["original_manifest"]),
+        ("CANDIDATE",candidate==(receipt["candidate_entries"],receipt["candidate_manifest"])))
+    failed="_".join(name for name,ok in checks if not ok)
+    req(not failed,"R75_BASELINE_"+failed)
+
 def host_state(guard,files,ev):
     import frfinance_m18_15_f2b_oracle_trial as r8
     import frfinance_m18_15_f3d_source_install as source
@@ -320,9 +330,7 @@ def host_state(guard,files,ev):
     stable={"identity":ids,"original":original,"source":source_pin,"journal":journal,
         "system":controls[0],"host":sha(canonical([host[0],host[1],host[2],host[3],sha(runtime),units]))}
     h=ev["plan"]["host"];receipt=ev["receipt"]
-    req(sha(canonical(stable))==h["host_sha256"] and source_pin==h["source_manifest"]
-        and journal==h["journal_sha256"] and original[1]==h["original_manifest"]
-        and candidate==(receipt["candidate_entries"],receipt["candidate_manifest"]),"R75_RESTORE_BASELINE")
+    require_restore_baseline(stable,candidate,h,receipt)
     req(r59.maintenance(r8,inventory)==units,"R75_UNITS_DRIFT")
     r8.r3.pg_command("pg_checksums","--check","-D",r8.CANDIDATE,limit=180)
     guard.check()

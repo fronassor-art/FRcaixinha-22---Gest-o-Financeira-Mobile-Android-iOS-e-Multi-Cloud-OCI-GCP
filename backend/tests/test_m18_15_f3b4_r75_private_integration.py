@@ -67,6 +67,23 @@ class Guards(unittest.TestCase):
         for token,window in ((r.APPROVAL,r.WINDOW),(r.APPROVAL+":"+d,"")):
             with self.assertRaises(r.Blocked):r.pack(old,head,files,raw74,ev,code,token,window)
         with self.assertRaises(r.Blocked):r.load_r74(raw74+b"x")
+    def test_restore_baseline_reports_each_divergence_without_weakening_guard(self):
+        p,q,_=fixture()
+        stable={"source":p["host"]["source_manifest"],"journal":p["host"]["journal_sha256"],
+            "original":(3,p["host"]["original_manifest"]),"identity":[[1,2],[1,3]],"system":"test","host":"a"*64}
+        h={**p["host"],"host_sha256":r.sha(r.canonical(stable))}
+        candidate=(q["candidate_entries"],q["candidate_manifest"])
+        r.require_restore_baseline(stable,candidate,h,q)
+        for key,name in (("host_sha256","HOST"),("source_manifest","SOURCE"),
+            ("journal_sha256","JOURNAL"),("original_manifest","ORIGINAL")):
+            with self.assertRaisesRegex(r.Blocked,"^R75_BASELINE_"+name+"$"):
+                r.require_restore_baseline(stable,candidate,{**h,key:"9"*64},q)
+        for changed in ((candidate[0]+1,candidate[1]),(candidate[0],"9"*64)):
+            with self.assertRaisesRegex(r.Blocked,"^R75_BASELINE_CANDIDATE$"):
+                r.require_restore_baseline(stable,changed,h,q)
+        with self.assertRaisesRegex(r.Blocked,"^R75_BASELINE_HOST_SOURCE_JOURNAL_ORIGINAL_CANDIDATE$"):
+            r.require_restore_baseline(stable,(2,"9"*64),
+                {**h,**dict.fromkeys(("host_sha256","source_manifest","journal_sha256","original_manifest"),"9"*64)},q)
     def test_no_duplicate_or_trailing_metadata(self):
         for raw in (b'{"a":1,"a":1}',b'{"a": 1}',b'{"a":1}\n'):
             with self.assertRaises(r.Blocked):r.parse(raw)
