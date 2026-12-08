@@ -478,6 +478,9 @@ jobs:
             grep -Fx "$marker" "$RUNNER_TEMP/r70-physical.txt"
           done
 
+      - name: R71 authenticated persistent restore plan and freshness review (no apply)
+        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r71_restore_plan.py -v
+
       - name: R69 persistent candidate review and rollback capacity (no apply)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r69_persistent_review.py -v
 
