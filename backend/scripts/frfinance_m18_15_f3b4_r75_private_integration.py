@@ -289,6 +289,42 @@ def namespace(work,parent_net,parent_mount,candidate_pin,original_pin):
     f3.verify_files(r8.BASE,f3.expected())
     print(NAMESPACE_MARKER,flush=True)
 
+def historical_package_match(stable,host,runtime_pin,units,expected,previous):
+    """Prove a historical aggregate with exactly one substituted digest.
+    Diagnostic only: a match never authorizes the current host.
+    """
+    req(len(host)==4 and len(host[1])==11 and pin(expected),"R75_DPKG_SCOPE")
+    req(stable["host"]==sha(canonical([*host,runtime_pin,units])),"R75_DPKG_OBSERVATION")
+    current=sha(canonical(stable))
+    if current==expected:return None
+    for old in previous:
+        if not pin(old) or old==host[1][0]:continue
+        old_host=(host[0],(old,*host[1][1:]),host[2],host[3])
+        prior={**stable,"host":sha(canonical([*old_host,runtime_pin,units]))}
+        if sha(canonical(prior))==expected:return current
+    return None
+
+def historical_package_digests():
+    """Bounded reads of Ubuntu's existing package status backups only."""
+    import gzip
+    import io
+    limit=16*1024*1024
+    paths=[Path("/var/lib/dpkg/status-old"),Path("/var/backups/dpkg.status.0")]
+    paths.extend(Path("/var/backups/dpkg.status.%d.gz"%n) for n in range(1,8))
+    for p in paths:
+        try:
+            if p.resolve(strict=True)!=p:continue
+            fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            with os.fdopen(fd,"rb") as f:
+                st=os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1 or st.st_mode&0o022 or not 0<st.st_size<=limit:continue
+                raw=f.read(limit+1);end=os.fstat(f.fileno())
+            if len(raw)!=st.st_size or (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)!=(end.st_dev,end.st_ino,end.st_size,end.st_mtime_ns,end.st_ctime_ns):continue
+            if p.suffix==".gz":
+                with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f:raw=f.read(limit+1)
+            if 0<len(raw)<=limit:yield sha(raw)
+        except (OSError,EOFError,ValueError,RuntimeError):continue
+
 def require_restore_baseline(stable,candidate,h,receipt):
     # Preserve every original predicate. Report only names, never host data.
     checks=(("HOST",sha(canonical(stable))==h["host_sha256"]),
@@ -330,7 +366,18 @@ def host_state(guard,files,ev):
     stable={"identity":ids,"original":original,"source":source_pin,"journal":journal,
         "system":controls[0],"host":sha(canonical([host[0],host[1],host[2],host[3],sha(runtime),units]))}
     h=ev["plan"]["host"];receipt=ev["receipt"]
-    require_restore_baseline(stable,candidate,h,receipt)
+    try:
+        require_restore_baseline(stable,candidate,h,receipt)
+    except Blocked as exc:
+        if str(exc)!="R75_BASELINE_HOST":raise
+        # Other four predicates already match. Do not accept or change a pin.
+        completed_journal(INTENT,ev["approved"])
+        observed=historical_package_match(stable,host,sha(runtime),units,
+            h["host_sha256"],historical_package_digests())
+        req(r59.maintenance(r8,inventory)==units and r8.f1.host_snapshot()==host,"R75_DPKG_DRIFT")
+        guard.check()
+        if observed:raise Blocked("R75_DPKG_MATCH_"+observed.upper()) from None
+        raise Blocked("R75_BASELINE_HOST_DPKG_NOT_PROVEN") from None
     req(r59.maintenance(r8,inventory)==units,"R75_UNITS_DRIFT")
     r8.r3.pg_command("pg_checksums","--check","-D",r8.CANDIDATE,limit=180)
     guard.check()

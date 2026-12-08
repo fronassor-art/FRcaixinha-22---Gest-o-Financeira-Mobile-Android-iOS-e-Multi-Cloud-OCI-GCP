@@ -84,6 +84,24 @@ class Guards(unittest.TestCase):
         with self.assertRaisesRegex(r.Blocked,"^R75_BASELINE_HOST_SOURCE_JOURNAL_ORIGINAL_CANDIDATE$"):
             r.require_restore_baseline(stable,(2,"9"*64),
                 {**h,**dict.fromkeys(("host_sha256","source_manifest","journal_sha256","original_manifest"),"9"*64)},q)
+    def test_package_history_proves_only_exact_single_component(self):
+        host=("a"*64,tuple(["b"*64]+["c"*64]*10),"boot","net")
+        runtime="d"*64;units={"pg":"masked"}
+        stable={"identity":[1,2],"original":[3,"e"*64],
+            "source":"f"*64,"journal":"1"*64,"system":"synthetic",
+            "host":r.sha(r.canonical([*host,runtime,units]))}
+        old_host=(host[0],("2"*64,*host[1][1:]),host[2],host[3])
+        expected=r.sha(r.canonical({**stable,"host":r.sha(r.canonical([*old_host,runtime,units]))}))
+        self.assertEqual(r.historical_package_match(stable,host,runtime,units,expected,["3"*64,"2"*64]),r.sha(r.canonical(stable)))
+        self.assertIsNone(r.historical_package_match(stable,host,runtime,units,expected,["3"*64]))
+        self.assertIsNone(r.historical_package_match({**stable,"identity":[1,3]},host,runtime,units,expected,["2"*64]))
+        self.assertIsNone(r.historical_package_match(stable,host,runtime,units,r.sha(r.canonical(stable)),["2"*64]))
+        with self.assertRaises(r.Blocked):r.historical_package_match(stable,host,runtime,{"pg":"active"},expected,["2"*64])
+    def test_package_proof_does_not_accept_changed_host(self):
+        p,q,_=fixture()
+        stable={"source":p["host"]["source_manifest"],"journal":p["host"]["journal_sha256"],"original":(3,p["host"]["original_manifest"]),"host":"a"*64}
+        with self.assertRaisesRegex(r.Blocked,"^R75_BASELINE_HOST$"):
+            r.require_restore_baseline(stable,(q["candidate_entries"],q["candidate_manifest"]),p["host"],q)
     def test_no_duplicate_or_trailing_metadata(self):
         for raw in (b'{"a":1,"a":1}',b'{"a": 1}',b'{"a":1}\n'):
             with self.assertRaises(r.Blocked):r.parse(raw)
