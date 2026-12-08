@@ -7,6 +7,7 @@ No start, host APT writes, config mutation, DB connection, or promotion.
 import base64
 import contextlib
 import hashlib
+import grp
 import ipaddress
 import json
 import os
@@ -58,7 +59,7 @@ PREFIX=ROOT.parent.parent/"usr"
 LOCK=Path("/run/frfinance-f3b3b-f3b4-lock")
 DEBIAN="/root/.venvs/oci-cli/bin/python"
 WINDOW="AUTORIZO_JANELA_COOPERATIVA_E6_SEM_STARTS_EXTERNOS"
-APPROVAL="AUTORIZO_R78B1_R6_CORRECAO_E_REVISAO_SEM_INSTALAR"
+APPROVAL="AUTORIZO_R78B2_PRECHECK_ROLLBACK_SEM_INSTALAR"
 R3_RECORDED_REPORT=bytes("{\"authority\":\"TERMUX_UNCHANGED\",\"candidate_manifest\":\"a2aa67ea0287cc2942bb2a693a30d72b915ce4118c55134e79cbe7698a97eb5d\",\"database_connections\":\"NONE\",\"deployment\":\"NOT_AUTHORIZED\",\"dpkg_status_sha256\":\"1a3e8c586206f494bdeaf5e241fea3592212c586bf60f3fcde0a9bcc262ef71a\",\"executor_sha256\":\"f79d6e3b25b8fba9f76ab9416d848118e4244d6a57a552d84c52ee0403be8030\",\"host_preservation\":\"REOBSERVED_AFTER_TEMP_CLEANUP\",\"host_witness_sha256\":\"23e01830ca8f61d5db3ab0b132cce4cb64c599d7358d549dfae4b3f90621ff77\",\"install_plan\":\"BLOCKED_REQUIRES_EXACT_DEPENDENCY_AND_ROLLBACK_REVIEW\",\"oci_cloud_rules\":\"NOT_REATTESTED_BY_HOST_REVIEW\",\"package\":{\"architecture\":\"arm64\",\"binary_sha256\":\"6da742da7bb1a73f89c01a1e098aaa5df3ba0f4dab4cbf229b614ea5d4030a3c\",\"contents_sha256\":\"00a437cefcf4d2aed6b6f292385132940dd4982c06971e0214f074e22b2e8e66\",\"control_sha256\":{\"conffiles\":\"42103f9025c41e84fc67aa5dda744dc75fa243bdd3edc5ac3440aec89a7a0f11\",\"control\":\"8bee127038b6dff012829d53bdb0d7a028350c8770298d7e815c4786b88f318f\",\"md5sums\":\"e7a3497bd4f50bb52cef850d6ecfc8d6a0fa8187874e909a51e69fec323bb0f7\",\"postinst\":\"61e41b0b9aa3409abada3ec3f589592bebb83eb631d2168feca45e8c3614c926\",\"postrm\":\"168ed13b8ad21e72780561f14d15a7632680269948b4f61598a28f46acbabd62\",\"prerm\":\"7bc9264d9c99efd82ed9527b7a827f407abf970744a7f7925ed57081d79e8401\"},\"depends\":\"libc6 (>= 2.34), libzstd1 (>= 1.5.5), libnss3-tools, media-types\",\"name\":\"caddy\",\"sha256\":\"83c00e66c175a8f86c5085a0a67c802cc72f7b43bb4f55eae024041a3e6ac686\",\"size\":9457164,\"vendor_config_sha256\":\"66177d46fa761acb07208065db9b0274cb1b12c02ac43b9bfc9857b698b1ccfe\",\"vendor_unit_path\":\"/lib/systemd/system/caddy.service\",\"vendor_unit_sha256\":\"df2189b76e606ba16f620a348a4ecab446c6760234363566d473a2a51636ebe7\",\"version\":\"2.6.2-6ubuntu0.24.04.3\"},\"package_installations\":\"NONE\",\"package_scripts_review\":\"CADDY_HASHES_ONLY_DEPENDENCIES_NOT_DOWNLOADED\",\"persistent_db_writes\":\"NONE\",\"production\":\"BLOCKED\",\"public_listener\":\"NONE\",\"r78_plan_sha256\":\"c5e834ebb19ce540fee4cd0734c1f2a8fe46bfd7ea53db0fc4c2691d1fab15f9\",\"r78a_receipt_sha256\":\"995c7b9ec63570582699467a2cf6bc7f9f3a233a127a34dcb2b0fdad133d3c33\",\"restore_plan_sha256\":\"90ca823d395928b9cf4f9359698cb8e949207d1f5654f2048e192d862b583339\",\"result\":\"DEPENDENCY_ACTIONS_REVIEW_REQUIRED_NO_INSTALL\",\"service_starts\":\"NONE\",\"simulation\":{\"new\":2,\"order\":[{\"name\":\"libnss3-tools\",\"verb\":\"Inst\"},{\"name\":\"caddy\",\"verb\":\"Inst\"},{\"name\":\"libnss3-tools\",\"verb\":\"Conf\"},{\"name\":\"caddy\",\"verb\":\"Conf\"}],\"packages\":[{\"architecture\":\"arm64\",\"component\":\"main\",\"name\":\"libnss3-tools\",\"old_version\":null,\"sha256\":\"f6f1f244dcf90322f2c8733589c35ee0c66f647ea065b1ac9f5452afe110c4dd\",\"size\":597572,\"version\":\"2:3.98-1ubuntu0.3\"},{\"architecture\":\"arm64\",\"component\":\"universe\",\"name\":\"caddy\",\"old_version\":null,\"sha256\":\"83c00e66c175a8f86c5085a0a67c802cc72f7b43bb4f55eae024041a3e6ac686\",\"size\":9457164,\"version\":\"2.6.2-6ubuntu0.24.04.3\"}],\"removed\":0,\"upgraded\":0},\"source_head\":\"e9f41171ce854338eabfe0e93859710d9e8708a2\",\"target_states\":{\"/etc/caddy/Caddyfile\":\"ABSENT\",\"/etc/fr-finance/explicitly-reviewed-staging-deploy\":\"ABSENT\",\"/etc/systemd/system/caddy.service\":\"ABSENT\",\"/etc/systemd/system/fr-finance-staging-api.service\":\"ABSENT\",\"/usr/sbin/policy-rc.d\":\"ABSENT\"}}","ascii")
 # R3 and R5 operator returns agree on the same postrm digest; R4
 # transcribed one digit incorrectly. Preserve the erroneous record verbatim.
@@ -71,6 +72,45 @@ R3_CORRECTION="POSTRM_SINGLE_HEX_DIGIT_TRANSCRIPTION_R3_R5_MATCH"
 R4_RESULT="EXACT_TWO_PACKAGE_ARTIFACT_REVIEW_NO_INSTALL"
 R5_RESULT="R3_BASELINE_DRIFT_REVIEW_REQUIRED_NO_INSTALL"
 R5_KEYS=("host_witness_sha256","dpkg_status_sha256","package","simulation","target_states","artifact_reviews")
+# Typed manual review of the R6 operator report. This is a summary,
+# not a fabricated full R6 receipt or a new host baseline.
+B2_R6_HEAD="e5585f54c62a056892304586697b4ded8b047fb9"
+B2_R6_EXECUTOR="205f7dcd8c7e3aec5ff8abbbb9cac35d17c666debfe48d2959ac449035af7712"
+B2_DEP_CONTROL={"control":"9a68e0fb92e1b5fb5b350ac764b58122a180683dbbd1138f6c56da81d8321a6e",
+    "md5sums":"6041caa479ad04eca61c50ad197844f95d57b78dfe36eec6afc11822f91f87ad"}
+B2_DEP_CONTENTS="35196c2dbc67e915738391cffd1a2edfb4a6af7178c6dd0dc2511e8a9b8d46a1"
+B2_RESULT="PREINSTALL_ROLLBACK_SCOPE_REVIEW_NO_APPLY"
+B2_UNITS=("caddy.service","caddy-api.service","fr-finance-staging-api.service")
+B2_TIMERS=("apt-daily.timer","apt-daily-upgrade.timer","apt-daily.service","apt-daily-upgrade.service","unattended-upgrades.service")
+B2_PATHS=("/etc/caddy","/var/lib/caddy","/var/log/caddy",
+    "/etc/systemd/system/caddy.service","/etc/systemd/system/caddy-api.service",
+    "/etc/systemd/system/fr-finance-staging-api.service",
+    "/run/systemd/system/caddy.service","/run/systemd/system/caddy-api.service",
+    "/run/systemd/system/fr-finance-staging-api.service",
+    "/etc/systemd/system/multi-user.target.wants/caddy.service",
+    "/etc/systemd/system/multi-user.target.wants/caddy-api.service",
+    "/usr/lib/systemd/system/caddy.service","/usr/lib/systemd/system/caddy-api.service",
+    "/var/lib/systemd/deb-systemd-helper-enabled/caddy.service.dsh-also",
+    "/var/lib/systemd/deb-systemd-helper-enabled/caddy-api.service.dsh-also",
+    "/var/lib/systemd/deb-systemd-helper-masked/caddy.service",
+    "/var/lib/systemd/deb-systemd-helper-masked/caddy-api.service",
+    "/usr/sbin/policy-rc.d","/etc/fr-finance/explicitly-reviewed-staging-deploy")
+B2_HELPERS=("/usr/bin/systemctl","/usr/bin/deb-systemd-helper","/usr/bin/deb-systemd-invoke",
+    "/usr/sbin/invoke-rc.d","/usr/bin/dpkg","/usr/bin/apt-get","/usr/sbin/groupadd",
+    "/usr/sbin/useradd","/usr/sbin/usermod","/usr/bin/getent")
+B2_DB_FILES=("/etc/passwd","/etc/group","/etc/shadow","/etc/gshadow",
+    "/var/lib/dpkg/status","/var/lib/apt/extended_states")
+B2_EFFECTS=("CADDY_ACCOUNT_AND_GROUP_CREATION","CADDY_WWW_DATA_MEMBERSHIP",
+    "CADDY_HOME_AND_LOG_DIR_CREATION","DEB_SYSTEMD_HELPER_ENABLE_AND_UNMASK_BOTH_UNITS",
+    "DEB_SYSTEMD_INVOKE_START_OR_RESTART","SYSTEMCTL_DAEMON_RELOAD",
+    "PRERM_STOP_BOTH_UNITS","POSTRM_MASK_UNMASK_PURGE_AND_RECURSIVE_DELETE",
+    "LIBNSS3_TOOLS_NO_MAINTAINER_SCRIPTS_OR_REPORTED_ACTIVATION_PATHS")
+B2_GATES=("EXACT_SIGNED_PACKAGE_PAYLOAD_COLLISION_REVIEW",
+    "EXACT_HELPER_AND_TRIGGER_REVIEW","THREE_PERSISTENT_MASKS_AND_POLICY_RC_D_101",
+    "EXCLUSIVE_DPKG_APT_TRANSACTION_AND_MAINTENANCE_WINDOW",
+    "ENCRYPTED_RESTORABLE_BOOT_VOLUME_OR_EQUIVALENT_FULL_OS_RECOVERY",
+    "EXPLICIT_ACCOUNT_CREATION_AND_DAEMON_RELOAD_AUTHORIZATION",
+    "EXPLICIT_INSTALL_AUTHORIZATION_BOUND_TO_CURRENT_EVIDENCE")
 R4_OUTPUT_LIMIT=65536
 REVIEW_TEXT_NAMES=frozenset(("preinst","postinst","prerm","postrm","config","triggers","conffiles","control"))
 LIMIT=4*1024*1024
@@ -82,7 +122,7 @@ STAGES=frozenset("R78B1_DIAG_"+x for x in (
     "SIM_APT_UNMET","SIM_APT_NO_CANDIDATE","SIM_APT_TIMEOUT","SIM_APT_OUTPUT",
     "SIM_PLAN_FORMAT","SIM_PLAN_METADATA","SIM_PLAN_BINDING",
     "R4_PRIOR","R4_PLAN_DRIFT","R4_DOWNLOAD","R4_CONTROL","R4_REPORT",
-    "R5_DRIFT_REPORT","R6_TRANSCRIPTION",
+    "R5_DRIFT_REPORT","R6_TRANSCRIPTION","B2_PRECHECK","B2_REPORT",
     "REMOTE_BOOTSTRAP","REMOTE_IDENTITY","REMOTE_STAGE","REMOTE_CLEANUP","REMOTE_RECEIPT",
     "SSH_CUSTODY","SSH_LOCATOR","SSH_RECEIPT","RELAY_RECEIPT",
     *(hop+"_"+reason for hop in ("SSH","RELAY") for reason in (
@@ -187,7 +227,7 @@ def verify_r3_transcription():
 
 def approval_token(head,code_pin):
     req(pin(head,40) and pin(code_pin),"R78B1_APPROVAL_PIN")
-    return APPROVAL+":"+head+":"+R78A_RECEIPT_SHA+":"+R3_RECORDED_SHA+":"+sha(R3_REPORT)+":"+code_pin
+    return APPROVAL+":"+head+":"+R78A_RECEIPT_SHA+":"+R3_RECORDED_SHA+":"+sha(R3_REPORT)+":"+sha(canonical(b2_review_record()))+":"+code_pin
 
 def pack(r74,r75,head,files,raw74,extra,plan,restore,prior,deploy,https,code_pin,token,window):
     verify_r3_transcription()
@@ -860,7 +900,147 @@ def drift_report_result(r74,files,head,ev,code_pin,observed):
         req(len(canonical(result))<=R4_OUTPUT_LIMIT,"R5_REPORT_LIMIT")
         return result
 
+def b2_review_record():
+    prior=parse(R3_REPORT)
+    return {"r6_head":B2_R6_HEAD,"r6_executor_sha256":B2_R6_EXECUTOR,
+        "r6_result":R4_RESULT,"r3_corrected_sha256":sha(R3_REPORT),
+        "caddy_controls":prior["package"]["control_sha256"],
+        "libnss3_tools_controls":B2_DEP_CONTROL,"libnss3_tools_contents":B2_DEP_CONTENTS,
+        "libnss3_tools_activation_paths":[],"effects":list(B2_EFFECTS),
+        "scope":"MANUAL_REVIEW_SUMMARY_NOT_FULL_RECEIPT"}
+
+def b2_path_state(path):
+    try:st=path.lstat()
+    except FileNotFoundError:return {"kind":"ABSENT"}
+    # Do not dereference any symlink or expose link targets or file bytes.
+    if stat.S_ISLNK(st.st_mode):
+        kind="MASK_DEV_NULL" if os.readlink(path)=="/dev/null" else "SYMLINK"
+    elif stat.S_ISREG(st.st_mode):kind="REGULAR"
+    elif stat.S_ISDIR(st.st_mode):kind="DIRECTORY"
+    else:kind="OTHER"
+    return {"kind":kind,"uid":st.st_uid,"gid":st.st_gid,"mode":stat.S_IMODE(st.st_mode),
+        "device":st.st_dev,"inode":st.st_ino,"mtime_ns":st.st_mtime_ns,"size":st.st_size}
+
+def b2_unit_state(name):
+    req(name in B2_UNITS+B2_TIMERS,"B2_UNIT_SCOPE")
+    p=subprocess.run(["/usr/bin/systemctl","show","--no-pager","--property=LoadState",
+        "--property=ActiveState","--property=UnitFileState","--",name],
+        env={"PATH":"/usr/bin:/bin","LC_ALL":"C"},stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=15)
+    req(p.returncode in (0,1) and len(p.stdout)<=4096,"B2_UNIT_QUERY")
+    rows={}
+    for line in p.stdout.decode("ascii").splitlines():
+        k,sep,v=line.partition("=")
+        req(sep and k in ("LoadState","ActiveState","UnitFileState") and k not in rows
+            and re.fullmatch(r"[a-z0-9-]{0,40}",v),"B2_UNIT_FIELDS")
+        rows[k]=v
+    req(set(rows)=={"LoadState","ActiveState","UnitFileState"},"B2_UNIT_FIELDS")
+    return rows
+
+def b2_account_state():
+    try:pwd.getpwnam("caddy");user=True
+    except KeyError:user=False
+    try:grp.getgrnam("caddy");group=True
+    except KeyError:group=False
+    try:members=grp.getgrnam("www-data").gr_mem;www=True;member="caddy" in members
+    except KeyError:www=False;member=False
+    return {"caddy_user_exists":user,"caddy_group_exists":group,
+        "www_data_exists":www,"caddy_in_www_data":member}
+
+def b2_snapshot(r8):
+    # Read only. Hash public executable helpers; account database contents
+    # stay on the host, even their hashes are never exported separately.
+    status=r8.regular(Path("/var/lib/dpkg/status"),32*1024*1024)
+    status_pin=status_absent(status)
+    req(not re.search(rb"(?m)^Package: libnss3-tools$",status),"B2_DEP_ALREADY_PRESENT")
+    paths={p:b2_path_state(Path(p)) for p in B2_PATHS}
+    helpers={}
+    for name in B2_HELPERS:
+        p=Path(name).resolve(strict=True);st=p.lstat()
+        req(st.st_uid==0 and stat.S_ISREG(st.st_mode) and not st.st_mode&0o022
+            and st.st_mode&0o111,"B2_HELPER_CUSTODY")
+        helpers[name]=sha(r8.regular(p,32*1024*1024))
+    db={}
+    for name in B2_DB_FILES:
+        p=Path(name)
+        if name==B2_DB_FILES[-1] and not os.path.lexists(p):db[name]="ABSENT";continue
+        st=p.lstat()
+        req(st.st_uid==0 and stat.S_ISREG(st.st_mode) and not st.st_mode&0o022
+            and p.resolve(strict=True)==p,"B2_STATE_FILE_CUSTODY")
+        db[name]=sha(r8.regular(p,32*1024*1024))
+    return {"dpkg_status_sha256":status_pin,"paths":paths,"helpers":helpers,
+        "account_state":b2_account_state(),"units":{n:b2_unit_state(n) for n in B2_UNITS+B2_TIMERS},
+        "os_state_binding_sha256":sha(canonical(db))}
+
+def b2_review_host(guard,files,ev,extra):
+    import frfinance_m18_15_f2b_oracle_trial as r8
+    import frfinance_m18_15_f3b4_r75_private_integration as r75
+    a=checked_r78a(extra,ev);prior=verified_r3(None,files,ev)
+    with stage("B2_PRECHECK"):
+        before=r75.host_state(guard,files,ev)
+        req(sha(canonical(before))==a["host_witness_sha256"],"B2_HOST_BASELINE")
+        obs=b2_snapshot(r8)
+        req(obs["dpkg_status_sha256"]==prior["dpkg_status_sha256"]
+            and targets_snapshot(r8)==prior["target_states"],"B2_HISTORICAL_DRIFT")
+        guard.check()
+        after=r75.host_state(guard,files,ev)
+        req(after==before and b2_snapshot(r8)==obs
+            and targets_snapshot(r8)==prior["target_states"],"B2_OBSERVATION_DRIFT")
+        guard.check()
+    return {"b2_preinstall":obs,"host_witness_sha256":sha(canonical(before))}
+
+def b2_report_result(r74,files,head,ev,code_pin,observed):
+    prior=verified_r3(r74,files,ev)
+    with stage("B2_REPORT"):
+        req(pin(head,40) and pin(code_pin) and type(observed) is dict
+            and set(observed)=={"b2_preinstall","host_witness_sha256"}
+            and observed["host_witness_sha256"]==prior["host_witness_sha256"],"B2_WITNESS")
+        obs=observed["b2_preinstall"]
+        req(type(obs) is dict and set(obs)=={"dpkg_status_sha256","paths","helpers","account_state","units","os_state_binding_sha256"}
+            and obs["dpkg_status_sha256"]==prior["dpkg_status_sha256"]
+            and pin(obs["os_state_binding_sha256"]),"B2_SCOPE")
+        paths=obs["paths"]
+        req(type(paths) is dict and set(paths)==set(B2_PATHS),"B2_PATH_SCOPE")
+        for v in paths.values():
+            req(type(v) is dict and v.get("kind") in ("ABSENT","MASK_DEV_NULL","SYMLINK","REGULAR","DIRECTORY","OTHER"),"B2_PATH_STATE")
+            if v["kind"]=="ABSENT":req(set(v)=={"kind"},"B2_ABSENT")
+            else:req(set(v)=={"kind","uid","gid","mode","device","inode","mtime_ns","size"}
+                and all(type(v[k]) is int and v[k]>=0 for k in v if k!="kind")
+                and v["mode"]<=0o7777,"B2_PATH_METADATA")
+        for p in prior["target_states"]:
+            if p in paths:req(paths[p]=={"kind":"ABSENT"},"B2_TARGET_BINDING")
+        helpers=obs["helpers"]
+        req(type(helpers) is dict and set(helpers)==set(B2_HELPERS) and all(pin(v) for v in helpers.values()),"B2_HELPER_BINDING")
+        accounts=obs["account_state"]
+        req(type(accounts) is dict and set(accounts)=={"caddy_user_exists","caddy_group_exists","www_data_exists","caddy_in_www_data"}
+            and all(type(v) is bool for v in accounts.values()),"B2_ACCOUNT_BINDING")
+        units=obs["units"]
+        req(type(units) is dict and set(units)==set(B2_UNITS+B2_TIMERS),"B2_UNIT_SCOPE")
+        for row in units.values():
+            req(type(row) is dict and set(row)=={"LoadState","ActiveState","UnitFileState"}
+                and all(type(v) is str and re.fullmatch(r"[a-z0-9-]{0,40}",v) for v in row.values()),"B2_UNIT_BINDING")
+        conflicts={"preexisting_paths":[p for p in B2_PATHS if paths[p]["kind"]!="ABSENT"],
+            "existing_caddy_account":accounts["caddy_user_exists"] or accounts["caddy_group_exists"] or accounts["caddy_in_www_data"],
+            "application_units_not_inactive":[n for n in B2_UNITS if units[n]["ActiveState"]!="inactive"
+                or units[n]["LoadState"]!="not-found"],
+            "package_maintenance_observed_active":[n for n in B2_TIMERS if units[n]["ActiveState"] in ("active","activating","reloading")]}
+        result={"result":B2_RESULT,"source_head":head,"executor_sha256":code_pin,
+            "r6_manual_review":b2_review_record(),"r6_manual_review_sha256":sha(canonical(b2_review_record())),
+            "r78a_receipt_sha256":R78A_RECEIPT_SHA,"r78_plan_sha256":PLAN_SHA,
+            "restore_plan_sha256":ev["approved"],"candidate_manifest":ev["receipt"]["candidate_manifest"],
+            **observed,"conflicts":conflicts,"required_gates":list(B2_GATES),
+            "package_plan":prior["simulation"],"authority":"TERMUX_UNCHANGED","production":"BLOCKED",
+            "deployment":"NOT_AUTHORIZED","database_connections":"NONE","persistent_db_writes":"NONE",
+            "package_installations":"NONE","service_starts":"NONE","service_reloads":"NONE","public_listener":"NONE",
+            "host_preservation":"REOBSERVED_NO_APPLY","rollback_proof":"PENDING_NOT_CREATED_OR_RESTORED",
+            "oci_cloud_rules":"NOT_REATTESTED_BY_HOST_REVIEW","package_downloads":"NONE",
+            "install_plan":"BLOCKED_SEPARATE_INSTALL_AND_ROLLBACK_APPROVAL_REQUIRED"}
+        req(len(canonical(result))<=R4_OUTPUT_LIMIT,"B2_REPORT_LIMIT")
+        return result
+
 def exchange_result(r74,files,head,ev,code_pin,observed):
+    if "b2_preinstall" in observed:
+        return b2_report_result(r74,files,head,ev,code_pin,observed)
     if "artifact_reviews" in observed:
         prior=verified_r3(r74,files,ev)
         if any(observed.get(k)!=prior[k] for k in R5_KEYS if k!="artifact_reviews"):
@@ -872,6 +1052,10 @@ def exchange_result(r74,files,head,ev,code_pin,observed):
 
 def verify_exchange_result(r74,files,raw,head,ev,code_pin):
     obj=parse(raw,R4_OUTPUT_LIMIT)
+    if type(obj) is dict and obj.get("result")==B2_RESULT:
+        req(obj==b2_report_result(r74,files,head,ev,code_pin,
+            {k:obj.get(k) for k in ("b2_preinstall","host_witness_sha256")}),"B2_REPORT_BINDING")
+        return obj
     if type(obj) is dict and obj.get("result")==R5_RESULT:
         req(obj==drift_report_result(r74,files,head,ev,code_pin,{k:obj.get(k) for k in R5_KEYS}),
             "R5_REPORT_BINDING")
@@ -890,6 +1074,11 @@ def verify_exchange_result(r74,files,raw,head,ev,code_pin):
 def emit_native_result(result,verified):
     # A verified blocked report travels with protocol success but exits
     # the operator command nonzero. It can never print a PASS receipt.
+    if verified["result"]==B2_RESULT:
+        print("R78B2_PRECHECK_REPORT="+result.decode("ascii"),flush=True)
+        print("R78B2_REVIEW=ROLLBACK_AND_INSTALL_GATES_PENDING",flush=True)
+        print("R78B2_INSTALLATION=NOT_AUTHORIZED\nR78B2_PACKAGE_INSTALLATIONS=NONE\nR78B2_SERVICE_STARTS=NONE\nR78B2_PRODUCTION=BLOCKED",flush=True)
+        return 4
     if verified["result"]==R5_RESULT:
         print("R78B1R5_DRIFT_REPORT="+result.decode("ascii"),flush=True)
         print("R78B1R5_REVIEW=DRIFT_REVIEW_REQUIRED_NO_REBASE",flush=True)
@@ -1047,7 +1236,7 @@ def remote(head,digest,bootstrap_pin):
                         p.chmod(0o400);old["custody"](p,{0o400});req(p.read_bytes()==v,"R78B1_STAGE")
                     sys.path.insert(0,str(folder))
                 with contextlib.redirect_stdout(sys.stderr):
-                    observed=review_host(guard,files,ev,extra)
+                    observed=b2_review_host(guard,files,ev,extra)
             finally:
                 with stage("REMOTE_CLEANUP"):
                     old["prior_absent"](owned=LOCK);guard.check()
@@ -1090,7 +1279,7 @@ def debian(head,digest,bootstrap_pin):
                 result=exchange(r74,argv,initial(raw)+initial(bootstrap),1200,hop="SSH")
                 with stage("SSH_RECEIPT"):
                     verified=verify_exchange_result(r74,files,result,head,ev,bootstrap_pin)
-                    req(verified["result"] in (R4_RESULT,R5_RESULT),"R5_EXPECTED_REPORT")
+                    req(verified["result"]==B2_RESULT,"B2_EXPECTED_REPORT")
                 results.append(result);return 0
             except BaseException as exc:
                 failures.append(exc if isinstance(exc,Diagnostic) else Diagnostic("R78B1_DIAG_DEBIAN"));raise
@@ -1136,8 +1325,9 @@ def native(head,plan_json,restore_json,prior_json,deploy_json,https_json):
     print("R78B1R6_TRANSCRIPTION=VERIFIED_SINGLE_POSTRM_DIGIT",flush=True)
     print("R78B1R6_RECORDED_R3_SHA256="+R3_RECORDED_SHA,flush=True)
     print("R78B1R6_CORRECTED_R3_SHA256="+R3_REPORT_SHA,flush=True)
-    print("R78B1_EXTRA_ACTIONS=EXACT_TWO_SIGNED_ARTIFACTS_REVIEW_ONLY",flush=True)
-    print("R78B1R5_SCOPE=DRIFT_REPORT_NO_REBASE_NO_INSTALL",flush=True)
+    print("R78B2_SCOPE=PREINSTALL_ROLLBACK_INVENTORY_NO_APPLY",flush=True)
+    print("R78B2_R6_MANUAL_REVIEW_SHA256="+sha(canonical(b2_review_record())),flush=True)
+    print("R78B2_PACKAGE_DOWNLOADS=NONE",flush=True)
     token=input("Confirme a autorizacao: "+approval_token(head,code_pin)+"\n").strip()
     window=input("Confirme a janela de manutencao: "+WINDOW+"\n").strip()
     raw=pack(r74,r75,head,files,raw74,extra,plan,restore,prior,deploy,https,code_pin,token,window)
@@ -1148,7 +1338,7 @@ def native(head,plan_json,restore_json,prior_json,deploy_json,https_json):
             bootstrap.decode(),"--debian",head,sha(raw),code_pin],initial(envelope),1260,hop="RELAY")
         with stage("RELAY_RECEIPT"):
             verified=verify_exchange_result(r74,files,result,head,ev,code_pin)
-            req(verified["result"] in (R4_RESULT,R5_RESULT),"R5_EXPECTED_REPORT")
+            req(verified["result"]==B2_RESULT,"B2_EXPECTED_REPORT")
         cap.preflight(head)
         req(r74.native_sources(head)==(files,raw74) and read("backend/scripts/"+SELF)==bootstrap
             and checked_extra({n:read(rel) for n,(rel,_) in EXTRA.items()})==extra,"R78B1_LOCAL_DRIFT")

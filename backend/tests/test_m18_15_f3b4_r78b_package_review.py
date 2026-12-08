@@ -561,9 +561,83 @@ class Package(unittest.TestCase):
         with patch.object(b,"R3_RECORDED_REPORT",b.R3_REPORT),self.assertRaisesRegex(b.Diagnostic,"R6_TRANSCRIPTION"):
             b.verify_r3_transcription()
 
+    def b2_fixture(self):
+        prior=b.parse(b.R3_REPORT)
+        ev={"approved":prior["restore_plan_sha256"],"receipt":{"candidate_manifest":prior["candidate_manifest"]}}
+        obs={"dpkg_status_sha256":prior["dpkg_status_sha256"],
+             "paths":{p:{"kind":"ABSENT"} for p in b.B2_PATHS},
+             "helpers":{p:"7"*64 for p in b.B2_HELPERS},
+             "account_state":{"caddy_user_exists":False,"caddy_group_exists":False,
+                 "www_data_exists":True,"caddy_in_www_data":False},
+             "units":{n:{"LoadState":"not-found","ActiveState":"inactive","UnitFileState":""}
+                 for n in b.B2_UNITS+b.B2_TIMERS},"os_state_binding_sha256":"8"*64}
+        return ev,{"b2_preinstall":obs,"host_witness_sha256":prior["host_witness_sha256"]}
+
+    def test_b2_manual_review_includes_both_units_account_purge_reload(self):
+        review=b.b2_review_record()
+        self.assertEqual(review["r6_head"],"e5585f54c62a056892304586697b4ded8b047fb9")
+        self.assertEqual(review["r6_executor_sha256"],"205f7dcd8c7e3aec5ff8abbbb9cac35d17c666debfe48d2959ac449035af7712")
+        self.assertEqual(set(review["libnss3_tools_controls"]),{"control","md5sums"})
+        self.assertIn("caddy-api.service",b.B2_UNITS)
+        self.assertIn("SYSTEMCTL_DAEMON_RELOAD",review["effects"])
+        self.assertIn("POSTRM_MASK_UNMASK_PURGE_AND_RECURSIVE_DELETE",review["effects"])
+        self.assertEqual(review["scope"],"MANUAL_REVIEW_SUMMARY_NOT_FULL_RECEIPT")
+
+    def test_b2_report_never_authorizes_apply_and_binds_scope(self):
+        ev,obs=self.b2_fixture()
+        report=b.exchange_result(None,None,"9"*40,ev,"a"*64,obs)
+        self.assertEqual(report["result"],b.B2_RESULT)
+        self.assertEqual(report["rollback_proof"],"PENDING_NOT_CREATED_OR_RESTORED")
+        self.assertEqual(report["package_downloads"],"NONE")
+        self.assertEqual(b.verify_exchange_result(None,None,b.canonical(report),"9"*40,ev,"a"*64),report)
+        for k,v in (("production","READY"),("deployment","AUTHORIZED"),("package_installations","YES"),
+                    ("rollback_proof","PASS"),("required_gates",[]),("service_reloads","YES"),
+                    ("r6_manual_review_sha256","9"*64)):
+            with self.assertRaises(b.Blocked):
+                b.verify_exchange_result(None,None,b.canonical(dict(report,**{k:v})),"9"*40,ev,"a"*64)
+        buf=io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(b.emit_native_result(b.canonical(report),report),4)
+        self.assertIn("R78B2_PRECHECK_REPORT=",buf.getvalue())
+        self.assertNotIn("PASS_NO_INSTALL",buf.getvalue())
+
+    def test_b2_preexisting_account_paths_and_active_timer_are_reported(self):
+        ev,obs=self.b2_fixture();pre=obs["b2_preinstall"]
+        pre["account_state"]["caddy_user_exists"]=True
+        pre["paths"]["/var/lib/caddy"]={"kind":"DIRECTORY","uid":100,"gid":100,"mode":0o700,
+            "device":1,"inode":2,"mtime_ns":3,"size":4}
+        pre["units"]["apt-daily.timer"]["ActiveState"]="active"
+        result=b.b2_report_result(None,None,"9"*40,ev,"a"*64,obs)
+        self.assertTrue(result["conflicts"]["existing_caddy_account"])
+        self.assertEqual(result["conflicts"]["preexisting_paths"],["/var/lib/caddy"])
+        self.assertEqual(result["conflicts"]["package_maintenance_observed_active"],["apt-daily.timer"])
+        self.assertEqual(result["deployment"],"NOT_AUTHORIZED")
+
+    def test_b2_drift_or_unknown_scope_rejected(self):
+        ev,obs=self.b2_fixture()
+        for change in ({"dpkg_status_sha256":"9"*64},{"helpers":{}},{"units":{}},{"paths":{}},
+                       {"os_state_binding_sha256":"bad"}):
+            altered=copy.deepcopy(obs);altered["b2_preinstall"].update(change)
+            with self.assertRaises(b.Blocked):b.b2_report_result(None,None,"9"*40,ev,"a"*64,altered)
+        altered=copy.deepcopy(obs)
+        altered["b2_preinstall"]["paths"]["/usr/sbin/policy-rc.d"]={"kind":"MASK_DEV_NULL","uid":0,"gid":0,
+            "mode":0o777,"device":1,"inode":2,"mtime_ns":3,"size":9}
+        with self.assertRaises(b.Blocked):b.b2_report_result(None,None,"9"*40,ev,"a"*64,altered)
+
+    def test_b2_path_state_does_not_follow_or_export_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"missing"
+            self.assertEqual(b.b2_path_state(p),{"kind":"ABSENT"})
+            p.symlink_to("/dev/null")
+            self.assertEqual(b.b2_path_state(p)["kind"],"MASK_DEV_NULL")
+            p.unlink();p.symlink_to("/secret/private")
+            state=b.b2_path_state(p)
+            self.assertEqual(state["kind"],"SYMLINK")
+            self.assertNotIn("/secret/private",str(state))
+
     def test_approval_bound_to_r78a(self):
         self.assertEqual(b.approval_token("9"*40,"a"*64),
-            b.APPROVAL+":"+"9"*40+":"+b.R78A_RECEIPT_SHA+":"+b.R3_RECORDED_SHA+":"+b.sha(b.R3_REPORT)+":"+"a"*64)
+            b.APPROVAL+":"+"9"*40+":"+b.R78A_RECEIPT_SHA+":"+b.R3_RECORDED_SHA+":"+b.sha(b.R3_REPORT)+":"+b.sha(b.canonical(b.b2_review_record()))+":"+"a"*64)
         self.assertNotEqual(a.approval_token("9"*40,"a"*64),b.approval_token("9"*40,"a"*64))
 
 if __name__=="__main__":unittest.main()
