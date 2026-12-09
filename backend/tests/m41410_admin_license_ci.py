@@ -240,6 +240,34 @@ def accept_b_and_member(phase, tenant, admin_raw, doc, b_hash, cycle=None, diges
             assert conn.execute("SELECT accepted_at IS NULL FROM public.invitations WHERE id=%s",(inv,)).fetchone()[0]
         finally:
             conn.execute("UPDATE public.saas_license_entitlements SET status='ACTIVE' WHERE id=%s",(ent,))
+        # R94: intentionally corrupt only the returned receipt after real
+        # writes in the existing CI executor; the outer transaction must
+        # undo the registration before HTTP 503, then permit a valid attempt.
+        from unittest.mock import patch
+        from uuid import UUID as NativeUUID
+        before_capacity=conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()
+        before_audit=conn.execute("SELECT count(*) FROM public.audit_events WHERE tenant_id=%s",(tenant,)).fetchone()[0]
+        before_consent=conn.execute("SELECT count(*) FROM public.fr_v23_member_consent WHERE cycle_id=%s",(cycle,)).fetchone()[0]
+        written=[]
+        def corrupt_receipt(db,**registration):
+            person,member,consent=register_cycle_identity_ci(db,**registration)
+            written.append((person,member,consent))
+            return person,member,NativeUUID(int=0)
+        with patch("m41420_onboarding_http_ci.register_cycle_identity_ci",side_effect=corrupt_receipt):
+            post(client,prepared["path"],prepared["body"],status=503)
+        assert len(written)==1
+        person0,member0,consent0=written[0]
+        assert conn.execute("SELECT count(*) FROM public.users WHERE id=%s",(person0,)).fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM public.credentials WHERE user_id=%s",(person0,)).fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM public.memberships WHERE id=%s",(member0,)).fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM public.contract_acceptances WHERE user_id=%s",(person0,)).fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM public.fr_v23_member_consent WHERE id=%s",(consent0,)).fetchone()[0]==0
+        assert conn.execute("SELECT consumed_at IS NULL FROM public.invite_email_verification WHERE invitation_id=%s",(inv,)).fetchone()[0]
+        assert conn.execute("SELECT accepted_at IS NULL FROM public.invitations WHERE id=%s",(inv,)).fetchone()[0]
+        assert conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()==before_capacity
+        assert conn.execute("SELECT count(*) FROM public.audit_events WHERE tenant_id=%s",(tenant,)).fetchone()[0]==before_audit
+        assert conn.execute("SELECT count(*) FROM public.fr_v23_member_consent WHERE cycle_id=%s",(cycle,)).fetchone()[0]==before_consent
+        print("R94_HTTP_RECEIPT_PRECOMMIT_ROLLBACK=PASS")
         registered=post(client,prepared["path"],prepared["body"])
         print("M41470_MEMBER_REGISTRATION_REVALIDATED_NO_PROOF_LOSS=PASS")
         person,member,consent=map(UUID,(registered['user_id'],registered['membership_id'],registered['consent_id']))

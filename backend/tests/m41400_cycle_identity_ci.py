@@ -72,6 +72,27 @@ def exercise(tenant,cycle,other_cycle,admin_token,member_token,doc,digest):
                phone=args["phone"],password=args["password"],document_id=doc,consent=True,accepted_document_sha256="a"*64)
         assert conn.execute("SELECT count(*) FROM public.users WHERE email=%s",(email,)).fetchone()[0]==0
         assert conn.execute("SELECT consumed_at IS NULL FROM public.invite_email_verification WHERE invitation_id=%s",(final,)).fetchone()[0]
+        # R94: late invalidation after consent insertion in registration-only
+        # path, before commit. Use the same real PG18 fixture, no extra tenant.
+        before_audit=conn.execute("SELECT count(*) FROM public.audit_events WHERE tenant_id=%s",(tenant,)).fetchone()[0]
+        before_capacity=conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()
+        before_consent=conn.execute("SELECT count(*) FROM public.fr_v23_member_consent WHERE cycle_id=%s",(cycle,)).fetchone()[0]
+        late=(
+            ("UPDATE public.invitations SET expires_at=clock_timestamp() WHERE id=%s",(final,)),
+            ("UPDATE public.invite_email_verification SET expires_at=clock_timestamp() WHERE token_hash=%s",(hash_token(proof),)),
+            ("UPDATE public.saas_license_entitlements SET valid_until=clock_timestamp() WHERE tenant_id=%s AND status='ACTIVE' AND valid_from<clock_timestamp() AND valid_until>clock_timestamp()",(tenant,)),
+        )
+        for sql,params in late:
+            proxy=_LateEvidenceChange(conn,sql,params,after="SET CONSTRAINTS fr_v23_identity_binding_acceptance DEFERRED")
+            reject(register_cycle_identity_ci,proxy,**args)
+            assert proxy.fired
+            assert conn.execute("SELECT count(*) FROM public.users WHERE email=%s",(email,)).fetchone()[0]==0
+            assert conn.execute("SELECT accepted_at IS NULL AND expires_at>clock_timestamp() FROM public.invitations WHERE id=%s",(final,)).fetchone()[0]
+            assert conn.execute("SELECT consumed_at IS NULL AND expires_at>clock_timestamp() FROM public.invite_email_verification WHERE invitation_id=%s",(final,)).fetchone()[0]
+            assert conn.execute("SELECT count(*) FROM public.audit_events WHERE tenant_id=%s",(tenant,)).fetchone()[0]==before_audit
+            assert conn.execute("SELECT count(*) FROM public.fr_v23_member_consent WHERE cycle_id=%s",(cycle,)).fetchone()[0]==before_consent
+            assert conn.execute("SELECT * FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()==before_capacity
+        print("R94_REGISTRATION_LATE_EVIDENCE_ROLLBACK=PASS")
         def attempt():
             with connection() as db:
                 try: return register_cycle_identity_ci(db,**args)
@@ -90,8 +111,9 @@ def exercise(tenant,cycle,other_cycle,admin_token,member_token,doc,digest):
 
 class _LateEvidenceChange:
     """Test-only proxy: real SQL mutation after the atomic admission audit insert."""
-    def __init__(self, conn, sql, params):
+    def __init__(self, conn, sql, params, *, after=None):
         self.conn,self.sql,self.params=conn,sql,params
+        self.after=after
         self.fired=False
 
     def __getattr__(self, name):
@@ -99,7 +121,8 @@ class _LateEvidenceChange:
 
     def execute(self, query, params=None, **kwargs):
         result=self.conn.execute(query,params,**kwargs)
-        if isinstance(query,str) and "'CI_ATOMIC_MEMBER_ADMITTED'" in query and query.startswith("INSERT"):
+        if isinstance(query,str) and (query==self.after if self.after is not None else
+                                      "'CI_ATOMIC_MEMBER_ADMITTED'" in query and query.startswith("INSERT")):
             assert not self.fired
             assert self.conn.execute(self.sql,self.params).rowcount==1
             self.fired=True

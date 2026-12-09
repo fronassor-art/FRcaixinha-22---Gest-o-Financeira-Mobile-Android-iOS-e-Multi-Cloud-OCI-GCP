@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 import psycopg
 from app.account_lifecycle import LifecycleDenied
 from app.routers import onboarding_v23 as api
-from app.v23_onboarding_execution import require_onboarding_executor
+from app.v23_onboarding_execution import require_onboarding_executor, validate_onboarding_result
 from app.config import settings
 import os
 from app.admin_license_onboarding_ci import (stage_admin_invite_ci,register_admin_ci,
@@ -50,29 +50,38 @@ def client_for(reviewer_token=None, reviewer_tenant=None):
                 if op=="PRELIMINARY_LOGOUT": return logout_preliminary_ci(conn,token,**p)
                 if op=="MASTER_DOCUMENT": return master_document_ci(conn,token,**p)
                 if op=="ADMIN_DOCUMENT": return admin_document_ci(conn,token,**p)
-                if op=="INVITATION_TERMS": return invitation_terms_ci(conn,**p)
+                if op=="INVITATION_TERMS":
+                    with conn.transaction():
+                        return validate_onboarding_result(op,invitation_terms_ci(conn,**p))
                 if op=="OFFERS": return offers_ci(conn,token,**p)
                 if op=="CHECKOUT_STATUS": return checkout_status_ci(conn,token,**p)
                 if op=="INVITE_ADMIN":
-                    inv,raw=stage_admin_invite_ci(conn,master_token=token,
-                        reviewer_token=reviewer_token,reviewer_tenant=reviewer_tenant,**p)
+                    with conn.transaction():
+                        inv,raw=stage_admin_invite_ci(conn,master_token=token,
+                            reviewer_token=reviewer_token,reviewer_tenant=reviewer_tenant,**p)
+                        receipt=validate_onboarding_result(op,{"invitation_id":inv})
+                    # Do not expose even the synthetic delivery token before commit.
                     delivery[str(inv)]=raw
-                    return {"invitation_id":inv}
+                    return receipt
                 if op=="REGISTER_ADMIN":
-                    actor,tenant,acc=register_admin_ci(conn,**p)
-                    return {"user_id":actor,"tenant_id":tenant,"acceptance_id":acc}
+                    with conn.transaction():
+                        actor,tenant,acc=register_admin_ci(conn,**p)
+                        return validate_onboarding_result(op,{"user_id":actor,"tenant_id":tenant,"acceptance_id":acc})
                 if op=="CHECKOUT":
                     prep,intent=prepare_admin_checkout_ci(conn,admin_token=token,**p)
                     return {"preparation_id":prep,"intent_id":intent}
                 if op=="ACCEPT_B":
                     return {"acceptance_id":accept_admin_b_ci(conn,admin_token=token,**p)}
                 if op=="INVITE_MEMBER":
-                    inv,raw=stage_cycle_identity_invite_ci(conn,admin_token=token,**p)
+                    with conn.transaction():
+                        inv,raw=stage_cycle_identity_invite_ci(conn,admin_token=token,**p)
+                        receipt=validate_onboarding_result(op,{"invitation_id":inv})
                     delivery[str(inv)]=raw
-                    return {"invitation_id":inv}
+                    return receipt
                 if op=="REGISTER_MEMBER":
-                    actor,member,consent=register_cycle_identity_ci(conn,**p)
-                    return {"user_id":actor,"membership_id":member,"consent_id":consent}
+                    with conn.transaction():
+                        actor,member,consent=register_cycle_identity_ci(conn,**p)
+                        return validate_onboarding_result(op,{"user_id":actor,"membership_id":member,"consent_id":consent})
                 raise AssertionError("unexpected operation")
         except (LifecycleDenied,psycopg.errors.InsufficientPrivilege) as exc:
             raise HTTPException(403,"Contratação fora do escopo.",headers={"Cache-Control":"no-store"}) from None

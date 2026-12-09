@@ -110,6 +110,24 @@ def _invitation_readback(result):
             "terms": None if terms is None else dict(terms)}
 
 
+def validate_onboarding_result(operation, result):
+    """Shared receipt validation; call inside the transaction before commit.
+
+    The HTTP boundary repeats it after execution as defense in depth. This
+    validator does not authorize SQL or establish that commit succeeded.
+    """
+    if type(operation) is not str or operation not in OPERATIONS or type(result) is not dict:
+        raise _unconfirmed()
+    if operation in _RECEIPTS:
+        fields = _RECEIPTS[operation]
+        if not _exact(result, fields) or not all(_uuid(result[k]) for k in fields):
+            raise _unconfirmed()
+        return dict(result)
+    if operation == "INVITATION_TERMS":
+        return _invitation_readback(result)
+    return result
+
+
 def require_onboarding_executor(request: Request):
     """No runtime authority until a reviewed least-privilege executor exists.
 
@@ -150,15 +168,6 @@ class OnboardingExecution:
             raise
         except (OSError, TimeoutError):
             raise HTTPException(503, "Resultado de contratação não confirmado.") from None
-        if type(result) is not dict:
-            raise _unconfirmed()
-        if operation in _RECEIPTS:
-            fields = _RECEIPTS[operation]
-            if not _exact(result, fields) or not all(_uuid(result[k]) for k in fields):
-                # The executor may already have committed. Do not retry or
-                # claim rollback on an unconfirmed response.
-                raise _unconfirmed()
-            return dict(result)
-        if operation == "INVITATION_TERMS":
-            return _invitation_readback(result)
-        return result
+        # An executor may already have committed. Do not retry or claim
+        # rollback solely on the basis of a malformed response.
+        return validate_onboarding_result(operation, result)

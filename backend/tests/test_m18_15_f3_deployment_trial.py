@@ -15,12 +15,18 @@ D=f.d
 R93_PATH = "backend/app/v23_onboarding_execution.py"
 R92_BLOB = "d383feb2cd84d86c20c73eaec46a7195f6d8de85"
 R93_BLOB = "52922c2ecb6e2a955817bbd5a9c38c802607eb20"
+R94_RECEIPT_BLOB = "a61cc03fbb6c5f6288ff104777536bc22f4b631c"
+R94_MEMBER_PATH = "backend/app/cycle_identity_registration_ci.py"
+R92_MEMBER_BLOB = "e280a746a40c1ce04408c52b9809e2d3623ecc37"
+R94_MEMBER_BLOB = "d3a67ec82b5c17410bb8735a10e96a7cb69e9216"
 
 def current_expected():
     pins = f.expected()
     if pins.get(R93_PATH) != R92_BLOB:
         raise AssertionError("historical source contract changed")
-    return dict(pins, **{R93_PATH: R93_BLOB})
+    if pins.get(R94_MEMBER_PATH) != R92_MEMBER_BLOB:
+        raise AssertionError("historical member source contract changed")
+    return dict(pins, **{R93_PATH: R94_RECEIPT_BLOB, R94_MEMBER_PATH: R94_MEMBER_BLOB})
 
 class Trial(unittest.TestCase):
     def test_exact_delta(self):
@@ -33,7 +39,10 @@ class Trial(unittest.TestCase):
         head=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip()
         old,new=f.expected(),current_expected()
         self.assertEqual(set(old),set(new))
-        self.assertEqual({n for n in old if old[n]!=new[n]},{R93_PATH})
+        self.assertEqual({n for n in old if old[n]!=new[n]},{R93_PATH,R94_MEMBER_PATH})
+        previous=dict(old, **{R93_PATH:R93_BLOB})
+        with self.assertRaisesRegex(f.r8.Blocked,"F3C_LOCAL_TRACKED_SCOPE"):
+            f.verify_checkout(root,head,shutil.which("git"),previous)
         self.assertEqual(old[R93_PATH],R92_BLOB)
         with self.assertRaisesRegex(f.r8.Blocked,"F3C_SOURCE_BLOB"):
             f.verify_files(root,old)

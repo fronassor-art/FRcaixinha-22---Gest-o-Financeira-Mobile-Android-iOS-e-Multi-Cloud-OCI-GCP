@@ -109,7 +109,7 @@ def register_cycle_identity_ci(conn, *, invitation_token: str, verification_toke
             "AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>clock_timestamp() "
             "AND i.delivery_status='DELIVERED' AND v.consumed_at IS NULL AND v.revoked_at IS NULL "
             "AND v.expires_at>clock_timestamp() AND lower(v.recipient_email)=lower(i.target_email) "
-            "FOR UPDATE OF i,v",
+            "FOR UPDATE OF i,v FOR SHARE OF b",
             (hash_token(invitation_token),hash_token(verification_token),tenant)).fetchone()
         if not row or tuple(row[3:])!=(cycle,document_id,policy_hash,joined,quotas):
             raise LifecycleDenied("Convite ou termos incompatíveis.")
@@ -144,6 +144,41 @@ def register_cycle_identity_ci(conn, *, invitation_token: str, verification_toke
         # Force the deferred fence while still inside the outer atomic operation.
         conn.execute("SET CONSTRAINTS fr_v23_identity_binding_acceptance IMMEDIATE")
         conn.execute("SET CONSTRAINTS fr_v23_identity_binding_acceptance DEFERRED")
+        # R94: the registration-only path must also revalidate time-sensitive
+        # evidence after the identity, consent and audit writes. Locks do not
+        # freeze clock_timestamp(), and admission is a separate operation.
+        final_policy=_policy(conn,tenant,cycle,row[1],joined,quotas)
+        if (final_policy[0],final_policy[1],final_policy[3])!=(document_id,policy_hash,document_hash):
+            raise LifecycleDenied("Autorização final indisponível.")
+        final_limit=conn.execute("SELECT members_limit FROM public.fr_v23_license(%s,%s)",(tenant,row[1])).fetchone()[0]
+        final_used=conn.execute("SELECT members_used FROM public.fr_v23_capacity_usage(%s)",(tenant,)).fetchone()[0]
+        if final_used>final_limit:
+            raise LifecycleDenied("Capacidade de identidade indisponível.")
+        evidence=conn.execute(
+            "SELECT 1 FROM public.invitations i "
+            "JOIN public.invite_email_verification v ON v.invitation_id=i.id "
+            "JOIN public.fr_v23_identity_invite_bindings b ON b.invitation_id=i.id "
+            "JOIN public.memberships m ON m.id=i.accepted_membership_id AND m.tenant_id=i.tenant_id "
+            "JOIN public.users u ON u.id=m.user_id AND u.id=i.accepted_user_id "
+            "JOIN public.fr_v23_member_consent c ON c.membership_id=m.id AND c.id=%s "
+            "JOIN public.contract_acceptances a ON a.id=c.acceptance_id AND a.user_id=u.id AND a.tenant_id=m.tenant_id "
+            "WHERE i.id=%s AND i.token_hash=%s AND v.token_hash=%s AND i.tenant_id=%s "
+            "AND i.inviter_user_id=%s AND u.id=%s AND m.id=%s AND m.role='TENANT_MEMBER' AND m.status='ATIVA' "
+            "AND u.status='ACTIVE' AND NOT u.is_master AND u.email_verified_at IS NOT NULL "
+            "AND lower(u.email)=lower(i.target_email) AND lower(v.recipient_email)=lower(i.target_email) "
+            "AND i.target_role='TENANT_MEMBER' AND i.delivery_status='DELIVERED' "
+            "AND i.accepted_at IS NOT NULL AND v.consumed_at IS NOT NULL "
+            "AND i.revoked_at IS NULL AND v.revoked_at IS NULL "
+            "AND i.expires_at>clock_timestamp() AND v.expires_at>clock_timestamp() "
+            "AND b.tenant_id=i.tenant_id AND b.cycle_id=%s AND b.document_id=%s "
+            "AND i.required_document_id=b.document_id AND b.policy_hash=%s AND b.joined=%s AND b.quotas=%s "
+            "AND c.actor=u.id AND c.cycle_id=b.cycle_id AND c.policy_hash=b.policy_hash "
+            "AND c.joined=b.joined AND c.quotas=b.quotas AND a.id=%s AND a.document_id=b.document_id "
+            "AND a.document_kind='TENANT_MEMBERSHIP' FOR SHARE OF i,v,b,m,u,c,a",
+            (consent,row[0],hash_token(invitation_token),hash_token(verification_token),
+             tenant,row[1],person,member,cycle,document_id,policy_hash,joined,quotas,acc)).fetchall()
+        if len(evidence)!=1:
+            raise LifecycleDenied("Autorização final indisponível.")
         return person,member,consent
 
 def _final_admission_authority(conn, admin_token, tenant, actor, person, member, consent, registration, *, approval=None):
