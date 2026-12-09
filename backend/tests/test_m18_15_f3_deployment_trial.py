@@ -9,11 +9,38 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 import frfinance_m18_15_f3_deployment_trial as f
 D=f.d
+
+# CI-only reviewed source delta. Never pass this map to an Oracle supervisor,
+# transport, install or recovery receipt. Historical f.expected() stays exact.
+R93_PATH = "backend/app/v23_onboarding_execution.py"
+R92_BLOB = "d383feb2cd84d86c20c73eaec46a7195f6d8de85"
+R93_BLOB = "52922c2ecb6e2a955817bbd5a9c38c802607eb20"
+
+def current_expected():
+    pins = f.expected()
+    if pins.get(R93_PATH) != R92_BLOB:
+        raise AssertionError("historical source contract changed")
+    return dict(pins, **{R93_PATH: R93_BLOB})
+
 class Trial(unittest.TestCase):
     def test_exact_delta(self):
         self.assertEqual(set(f.delta()),{"backend/app/database.py","backend/app/dependencies.py","backend/app/routers/auth.py","backend/app/runtime_role_boundary.py"})
         self.assertEqual(len(f.expected()),259)
-        f.verify_files(Path(__file__).resolve().parents[2],f.expected())
+        self.assertEqual(len(current_expected()),259)
+        f.verify_files(Path(__file__).resolve().parents[2],current_expected())
+    def test_r93_historical_scope_stays_blocked_on_current_source(self):
+        root=Path(__file__).resolve().parents[2]
+        head=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip()
+        old,new=f.expected(),current_expected()
+        self.assertEqual(set(old),set(new))
+        self.assertEqual({n for n in old if old[n]!=new[n]},{R93_PATH})
+        self.assertEqual(old[R93_PATH],R92_BLOB)
+        with self.assertRaisesRegex(f.r8.Blocked,"F3C_SOURCE_BLOB"):
+            f.verify_files(root,old)
+        with self.assertRaisesRegex(f.r8.Blocked,"F3C_LOCAL_TRACKED_SCOPE"):
+            f.verify_checkout(root,head,shutil.which("git"),old)
+        f.verify_files(root,new)
+        print("R93_CURRENT_SCOPE_VERIFIED_HISTORICAL_DEPLOY_BLOCKED=PASS")
     def test_wire(self):
         raw=D.canonical(f.RESULT)
         self.assertEqual(D.report(D.wire(raw,definitions="deploy"),0,definitions="deploy"),raw)
@@ -27,12 +54,12 @@ class Trial(unittest.TestCase):
     def test_no_install(self):
         with self.assertRaises(f.r8.Blocked):f.main(["--install"])
     def test_manifest_drift(self):
-        pins=f.expected();pins["backend/app/database.py"]="0"*40
+        pins=current_expected();pins["backend/app/database.py"]="0"*40
         with self.assertRaises(f.r8.Blocked):f.verify_files(Path(__file__).resolve().parents[2],pins)
     def test_native_actual_checkout(self):
         root=Path(__file__).resolve().parents[2]
         head=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip()
-        f.verify_checkout(root,head,shutil.which("git"),f.expected())
+        f.verify_checkout(root,head,shutil.which("git"),current_expected())
 
 class LocalScope(unittest.TestCase):
     # Synthetic files only: no production checkout changes, no deletion
