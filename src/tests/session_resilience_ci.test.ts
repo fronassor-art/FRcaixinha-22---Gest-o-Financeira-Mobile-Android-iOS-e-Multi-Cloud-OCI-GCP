@@ -135,6 +135,56 @@ async function main(){
 
     // /me malformado: fail closed sem continuar com token armazenado.
     const currentFetch=globalThis.fetch;
+    // Bad login envelopes must never create a local session. Revoke a usable
+    // returned token with invalid TTL, but never interpolate an invalid header.
+    await authService.logout();
+    const malformed: unknown[] = [
+      null,
+      {token:123,user,expiresAt:Date.now()+900000},
+      {token:'bad\r\nheader',user,expiresAt:Date.now()+900000},
+      {token:'bad-trailing-newline\n',user,expiresAt:Date.now()+900000},
+      {token:'expired-ci',user,expiresAt:Date.now()-1},
+      {token:'oversized-ttl-ci',user,expiresAt:Date.now()+3000000000},
+      {token:'missing-ttl-ci',user},
+    ];
+    const revokedTokens:string[]=[];
+    for (const bad of malformed) {
+      globalThis.fetch=(async(url:any,opts?:RequestInit)=>{
+        if(String(url).endsWith('/login'))return reply(bad);
+        if(String(url).endsWith('/logout')){
+          revokedTokens.push(String((opts?.headers as Record<string,string>)?.Authorization));
+          return reply({success:true});
+        }
+        throw Error('Unexpected route');
+      }) as typeof fetch;
+      await assert.rejects(login(),/Sessão inválida/);
+      assert.equal(authService.getToken(),null);
+    }
+    assert.deepEqual(revokedTokens,['Bearer expired-ci','Bearer oversized-ttl-ci','Bearer missing-ttl-ci']);
+    globalThis.fetch=currentFetch;
+    // Narrow unit exercise of the exact private completion handler used
+    // by completePasswordReset after the HTTP contract is verified.
+    const reconcile=(generation:number)=>
+      (authService as unknown as {reconcilePasswordReset(g:number):Promise<void>})
+        .reconcilePasswordReset(generation);
+    const oldGeneration=authService.captureSession().generation;
+    await login();
+    const newSession=authService.captureSession();
+    await reconcile(oldGeneration);
+    assert(authService.isSessionSnapshotCurrent(newSession),
+      'late reset cannot erase a newer server-confirmed session');
+    globalThis.fetch=(async(url:any,opts?:RequestInit)=>{
+      if(String(url).endsWith('/me'))return reply({detail:'revoked'},401);
+      return currentFetch(url,opts);
+    }) as typeof fetch;
+    await reconcile(oldGeneration);
+    assert.equal(authService.getToken(),null,
+      'late reset with revoked newer session must fail closed');
+    globalThis.fetch=currentFetch;
+    await login();
+    await reconcile(authService.captureSession().generation);
+    assert.equal(authService.getToken(),null,'current reset must clear session');
+    await login();
     globalThis.fetch=(async(url:any,opts?:RequestInit)=>{
       if(String(url).endsWith('/me'))return reply({unexpected:'malformed'});
       return currentFetch(url,opts);

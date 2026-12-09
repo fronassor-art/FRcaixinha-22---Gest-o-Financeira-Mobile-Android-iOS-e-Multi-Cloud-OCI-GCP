@@ -15,7 +15,8 @@ const owner={id:'ci-owner',name:'Owner CI',email:'ci@example.invalid',
   role:'MASTER',tenant_id:null};
 let count=0;
 let role:'MASTER'|'TENANT_ADMIN'='MASTER';
-let allowed=true, held=false;
+let allowed=true, held=false, proofHeld=false;
+let resolveProof:(response:Response)=>void=()=>undefined;
 let resolveLogin:(response:Response)=>void=()=>undefined;
 const revoked:string[]=[];
 globalThis.fetch=(async(path:any,options?:RequestInit)=>{
@@ -26,9 +27,12 @@ globalThis.fetch=(async(path:any,options?:RequestInit)=>{
     return reply({token:'ci-token-'+count,user:{...owner,role},
       expires_at:new Date(Date.now()+900000).toISOString()});
   }
-  if(url.endsWith('/owner-access'))return allowed
-    ?reply({verified:true,role:'MASTER',scope:'PLATFORM_GOVERNANCE_ONLY'})
-    :reply({detail:'denied'},403);
+  if(url.endsWith('/owner-access')){
+    if(proofHeld)return new Promise<Response>(done=>{resolveProof=done;});
+    return allowed
+      ?reply({verified:true,role:'MASTER',scope:'PLATFORM_GOVERNANCE_ONLY'})
+      :reply({detail:'denied'},403);
+  }
   if(url.endsWith('/logout')){
     revoked.push(String((options?.headers as Record<string,string>)?.Authorization));
     return reply({success:true});
@@ -64,6 +68,21 @@ async function main(){
     assert.equal((await login()).role,'MASTER');
     await authService.logout();
     assert.equal(authService.getToken(),null);
+    const clock=Date.now;
+    try {
+      let time=clock();
+      Date.now=()=>time;
+      proofHeld=true;
+      const expired=login();
+      // Response.json and owner proof are asynchronous; allow the mock to
+      // reach its pending promise before advancing the deterministic clock.
+      await new Promise<void>(done=>setTimeout(done,0));
+      time+=900001;
+      resolveProof(reply({verified:true,role:'MASTER',scope:'PLATFORM_GOVERNANCE_ONLY'}));
+      await assert.rejects(expired,/Sessão expirada durante autenticação/);
+      assert.equal(authService.getToken(),null);
+      assert(revoked.includes('Bearer ci-token-'+count));
+    } finally { Date.now=clock; proofHeld=false; }
     console.log('MASTER_LOGIN_HARDENING_CI=PASS');
   }finally{
     await authService.logout();

@@ -96,6 +96,19 @@ export interface AuthStatusResponse {
   serverTime: string;
 }
 
+// Bearer tokens returned by the server must be safe for a single HTTP header.
+function validBearerToken(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 4096 && !/\s/.test(value) &&
+    /^[A-Za-z0-9._~+\/-]+={0,2}$/.test(value);
+}
+
+// Keep the browser's signed 32-bit timer bound; never adopt an expired session.
+function validLoginExpiry(value: unknown): value is number {
+  const now = Date.now();
+  return typeof value === 'number' && Number.isSafeInteger(value) &&
+    value > now && value - now <= 2147483647;
+}
+
 function serverUser(user: any): AuthenticatedUser {
   if (!user || !['MASTER', 'TENANT_ADMIN', 'TENANT_MEMBER'].includes(user.role)) throw new Error('Resposta de identidade inválida.');
   return { id: user.id, name: user.name, email: user.email, role: user.role, tenantId: user.tenant_id ?? user.tenantId };
@@ -303,7 +316,7 @@ class AuthService {
 
   /** Revogação best-effort de token que não chegou a ser aceito no cliente. */
   private async revokeUnusedLoginToken(token: unknown): Promise<void> {
-    if (typeof token !== 'string' || !token) return;
+    if (!validBearerToken(token)) return;
     try {
       await fetch(getApiBaseUrl() + '/api/v1/auth/logout', {
         redirect: 'error',
@@ -342,6 +355,7 @@ class AuthService {
         'X-Requested-With': 'XMLHttpRequest',
       },
       credentials: isNativeMobilePlatform() ? 'omit' : 'include',
+      cache: 'no-store',
       body: JSON.stringify({ usernameOrEmail, password, requestedRole, requestedTenantId }),
     });
 
@@ -355,8 +369,11 @@ class AuthService {
     }
 
     // Armazenamento EXCLUSIVO em memória (RAM transitória)
-    const expiresAt = data.expiresAt ?? Date.parse(data.expires_at);
-    if (!data.token || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) throw new Error('Sessão inválida recebida do servidor.');
+    const expiresAt = data?.expiresAt ?? (typeof data?.expires_at === 'string' ? Date.parse(data.expires_at) : NaN);
+    if (!validBearerToken(data?.token) || !validLoginExpiry(expiresAt)) {
+      await this.revokeUnusedLoginToken(data?.token);
+      throw new Error('Sessão inválida recebida do servidor.');
+    }
     let authenticated: AuthenticatedUser;
     try {
       authenticated = serverUser(data.user);
@@ -404,6 +421,11 @@ class AuthService {
     if (generation !== this.sessionGeneration) {
       await this.revokeUnusedLoginToken(data.token);
       throw new Error('Operação de login cancelada: a sessão foi alterada.');
+    }
+    // A slow owner-access proof must not promote a token that expired meanwhile.
+    if (!validLoginExpiry(expiresAt)) {
+      await this.revokeUnusedLoginToken(data.token);
+      throw new Error('Sessão expirada durante autenticação. Entre novamente.');
     }
     this.token = data.token;
     this.user = authenticated;
@@ -586,6 +608,7 @@ class AuthService {
     }
     const base = getApiBaseUrl();
     if (!base) throw new Error('Servidor FR Finance indisponível.');
+    const generation = this.sessionGeneration;
     const response = await fetch(`${base}/api/v1/auth/reset-password`, {
       redirect: 'error',
       method: 'POST', cache: 'no-store',
@@ -601,9 +624,19 @@ class AuthService {
         data.next_step !== 'LOGIN_AGAIN' || data.real_user_activation !== false) {
       throw new Error('Troca de senha não comprovada.');
     }
-    // A password reset invalidates prior server sessions; forget local state.
-    this.clearSession();
-    this.notify();
+    await this.reconcilePasswordReset(generation);
+  }
+
+  private async reconcilePasswordReset(generation: number): Promise<void> {
+    // A reset revokes the affected account's server sessions. A late response
+    // cannot blindly clear an unrelated newer login; ask the server about that
+    // session, with the existing generation fence. No offline fallback.
+    if (generation === this.sessionGeneration) {
+      this.clearSession();
+      this.notify();
+    } else if (this.isAuthenticated()) {
+      await this.checkCurrentUser();
+    }
   }
 
   private armExpirationTimer(expiresAt: number) {
