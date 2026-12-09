@@ -13,11 +13,11 @@ function hash(v:unknown){const x=str(v,64,64);if(!/^[0-9a-f]{64}$/.test(x))deny(
 function scope(x:Record<string,unknown>,s:OnboardingScope){if(uuid(x.user_id)!==uuid(s.userId)||x.role!==s.role||(s.tenantId===null?x.tenant_id!==null:uuid(x.tenant_id)!==uuid(s.tenantId)))deny();}
 function period(v:unknown):'MONTHLY'|'ANNUAL'{if(v!=='MONTHLY'&&v!=='ANNUAL')return deny();return v;}
 export async function parseDocument(v:unknown,kind:'PLATFORM_LICENSE'|'TENANT_MEMBERSHIP',expectedId?:string){
- const x=exact(v,'document_id kind version document_hash text ci_only'),id=uuid(x.document_id),text=str(x.text,1,100000),digest=hash(x.document_hash);
+ const x=exact(v,'document_id kind version document_hash text ci_only'),id=uuid(x.document_id),text=str(x.text,1,100000),digest=hash(x.document_hash),version=str(x.version,1,60);
  if(x.kind!==kind||x.ci_only!==true||(expectedId&&id!==uuid(expectedId)))deny();
  const actual=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))),b=>b.toString(16).padStart(2,'0')).join('');
  if(actual!==digest)deny();
- return Object.freeze({document_id:id,kind,version:str(x.version,1,60),document_hash:digest,text,ci_only:true as const});
+ return Object.freeze({document_id:id,kind,version,document_hash:digest,text,ci_only:true as const});
 }
 export async function parseScopedDocument(v:unknown,s:OnboardingScope,id:string){
  const x=exact(v,'user_id tenant_id role document');scope(x,s);
@@ -25,10 +25,12 @@ export async function parseScopedDocument(v:unknown,s:OnboardingScope,id:string)
 }
 export async function parseInvitationTerms(v:unknown){
  const x=exact(v,'invitation_id role document terms'),id=uuid(x.invitation_id);
- if(x.role==='TENANT_ADMIN'){if(x.terms!==null)deny();return {invitation_id:id,role:'TENANT_ADMIN' as const,document:await parseDocument(x.document,'PLATFORM_LICENSE'),terms:null};}
+ if(x.role==='TENANT_ADMIN'){if(x.terms!==null)deny();return Object.freeze({invitation_id:id,role:'TENANT_ADMIN' as const,document:await parseDocument(x.document,'PLATFORM_LICENSE'),terms:null});}
  if(x.role!=='TENANT_MEMBER')return deny();
  const q=exact(x.terms,'cycle policy_hash joined quotas');civilDateDayNumberV22(q.joined);
- return {invitation_id:id,role:'TENANT_MEMBER' as const,document:await parseDocument(x.document,'TENANT_MEMBERSHIP'),terms:{cycle:uuid(q.cycle),policy_hash:hash(q.policy_hash),joined:q.joined as string,quotas:num(q.quotas,1,400)}};
+ // Snapshot the same terms that were inspected before the asynchronous digest.
+ const terms=Object.freeze({cycle:uuid(q.cycle),policy_hash:hash(q.policy_hash),joined:q.joined as string,quotas:num(q.quotas,1,400)});
+ return Object.freeze({invitation_id:id,role:'TENANT_MEMBER' as const,document:await parseDocument(x.document,'TENANT_MEMBERSHIP'),terms});
 }
 export function parseOffers(v:unknown,s:AdminScope){
  const x=exact(v,'user_id tenant_id role ci_only offers');scope(x,s);

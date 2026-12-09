@@ -1,6 +1,9 @@
 """Original onboarding API execution boundary; no CI credentials or provider."""
 from fastapi import HTTPException, Request
-from collections.abc import Callable
+from datetime import date
+from hashlib import sha256
+import re
+from uuid import UUID
 from threading import Lock
 
 OPERATIONS = frozenset((
@@ -36,6 +39,77 @@ PUBLIC_PROOF_OPERATIONS = frozenset((
 ))
 
 
+# R93: validate the existing invite/registration response contract. This is
+# a response fence, not a transaction commit or a proof of real admission.
+_RECEIPTS = {
+    "INVITE_ADMIN": ("invitation_id",),
+    "INVITE_MEMBER": ("invitation_id",),
+    "REGISTER_ADMIN": ("user_id", "tenant_id", "acceptance_id"),
+    "REGISTER_MEMBER": ("user_id", "membership_id", "consent_id"),
+}
+_PROOF_OPERATIONS = frozenset(("REGISTER_ADMIN", "REGISTER_MEMBER", "INVITATION_TERMS"))
+_PROOF = re.compile(r"[A-Za-z0-9_-]{32,512}", re.ASCII)
+_HASH = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+def _unconfirmed():
+    return HTTPException(503, "Resultado de contratação não confirmado.")
+
+
+def _uuid(value):
+    return type(value) is UUID and value.int != 0
+
+
+def _exact(value, fields):
+    return type(value) is dict and value.keys() == set(fields)
+
+
+def _valid_proofs(payload):
+    first = payload.get("invitation_token")
+    second = payload.get("verification_token")
+    return (type(first) is str and type(second) is str
+            and first != second and _PROOF.fullmatch(first) is not None
+            and _PROOF.fullmatch(second) is not None)
+
+
+def _invitation_readback(result):
+    if not _exact(result, ("invitation_id", "role", "document", "terms")):
+        raise _unconfirmed()
+    role, document, terms = result["role"], result["document"], result["terms"]
+    if (not _uuid(result["invitation_id"]) or type(role) is not str
+            or role not in ("TENANT_ADMIN", "TENANT_MEMBER")
+            or not _exact(document, ("document_id", "kind", "version",
+                                     "document_hash", "text", "ci_only"))):
+        raise _unconfirmed()
+    kind = "PLATFORM_LICENSE" if role == "TENANT_ADMIN" else "TENANT_MEMBERSHIP"
+    version, digest, text = document["version"], document["document_hash"], document["text"]
+    if (not _uuid(document["document_id"]) or document["kind"] != kind
+            or document["ci_only"] is not True
+            or type(version) is not str or not 1 <= len(version) <= 60
+            or type(digest) is not str or not _HASH.fullmatch(digest)
+            or type(text) is not str or not 1 <= len(text) <= 100000):
+        raise _unconfirmed()
+    try:
+        actual = sha256(text.encode("utf-8")).hexdigest()
+    except UnicodeError:
+        raise _unconfirmed() from None
+    if actual != digest:
+        raise _unconfirmed()
+    if role == "TENANT_ADMIN":
+        if terms is not None:
+            raise _unconfirmed()
+    else:
+        if (not _exact(terms, ("cycle", "policy_hash", "joined", "quotas"))
+                or not _uuid(terms["cycle"])
+                or type(terms["policy_hash"]) is not str
+                or not _HASH.fullmatch(terms["policy_hash"])
+                or type(terms["joined"]) is not date
+                or type(terms["quotas"]) is not int or not 1 <= terms["quotas"] <= 400):
+            raise _unconfirmed()
+    return {**result, "document": dict(document),
+            "terms": None if terms is None else dict(terms)}
+
+
 def require_onboarding_executor(request: Request):
     """No runtime authority until a reviewed least-privilege executor exists.
 
@@ -66,6 +140,8 @@ class OnboardingExecution:
                 or (operation not in PUBLIC_PROOF_OPERATIONS and
                     (type(token) is not str or not 32 <= len(token) <= 512))):
             raise HTTPException(403, "Contratação fora do escopo.")
+        if operation in _PROOF_OPERATIONS and not _valid_proofs(payload):
+            raise HTTPException(403, "Contratação fora do escopo.")
         # Transaction/commit, evidence verification, session custody and
         # authorization belong to the reviewed executor, not this wrapper.
         try:
@@ -75,5 +151,14 @@ class OnboardingExecution:
         except (OSError, TimeoutError):
             raise HTTPException(503, "Resultado de contratação não confirmado.") from None
         if type(result) is not dict:
-            raise HTTPException(503, "Resultado de contratação não confirmado.")
+            raise _unconfirmed()
+        if operation in _RECEIPTS:
+            fields = _RECEIPTS[operation]
+            if not _exact(result, fields) or not all(_uuid(result[k]) for k in fields):
+                # The executor may already have committed. Do not retry or
+                # claim rollback on an unconfirmed response.
+                raise _unconfirmed()
+            return dict(result)
+        if operation == "INVITATION_TERMS":
+            return _invitation_readback(result)
         return result

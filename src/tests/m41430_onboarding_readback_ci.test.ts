@@ -40,3 +40,22 @@ await assert.rejects(readOnboarding(transport,s,{kind:'offers'}));
 current=true;transport.send=async()=>new Response('',{status:503});
 await assert.rejects(readOnboarding(transport,s,{kind:'offers'}),/503/);
 console.log('M41430_MOBILE_DOCUMENT_HASH_SCOPED_OFFERS_PERIOD_STATUS=PASS');
+
+
+// R93: mutations while WebCrypto is pending must not alter the accepted snapshot.
+const mutable={...terms,document:{...doc},terms:{...terms.terms}};
+const pending=parseInvitationTerms(mutable);
+mutable.document.version='CHANGED';
+mutable.document.text='changed text';
+mutable.terms.cycle=id(9);
+mutable.terms.policy_hash='f'.repeat(64);
+mutable.terms.joined='2027-02-30';
+mutable.terms.quotas=399;
+const snapshot=await pending;
+assert.equal(snapshot.document.version,doc.version);
+assert.equal(snapshot.document.text,doc.text);
+assert.deepEqual(snapshot.terms,terms.terms);
+assert.ok(Object.isFrozen(snapshot));
+assert.ok(Object.isFrozen(snapshot.terms));
+assert.ok(Object.isFrozen(snapshot.document));
+console.log('R93_INVITATION_ASYNC_SNAPSHOT=PASS');

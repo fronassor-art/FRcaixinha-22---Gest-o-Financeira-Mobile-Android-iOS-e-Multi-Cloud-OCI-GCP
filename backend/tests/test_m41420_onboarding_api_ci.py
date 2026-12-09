@@ -79,3 +79,107 @@ def test_m41700_member_login_rejects_client_role_and_redacts_password():
         assert "private-CI" not in response.text
     response=client.post(f"/v23/onboarding/tenants/{body['tenant']}/member-logout")
     assert response.status_code==401 and response.headers["cache-control"]=="no-store"
+
+
+# R93: the original HTTP boundary must not forward malformed proofs, or
+# report admission based on an incomplete/contaminated executor receipt.
+def test_r93_invitation_and_registration_receipts():
+    from app.v23_onboarding_execution import OnboardingExecution
+    from fastapi import HTTPException
+    from uuid import UUID
+    import pytest
+
+    proofs = dict(invitation_token="x"*43, verification_token="y"*48)
+    cases = [
+        ("INVITE_ADMIN", "z"*43, {}, ("invitation_id",)),
+        ("INVITE_MEMBER", "z"*43, {}, ("invitation_id",)),
+        ("REGISTER_ADMIN", None, proofs, ("user_id", "tenant_id", "acceptance_id")),
+        ("REGISTER_MEMBER", None, proofs, ("user_id", "membership_id", "consent_id")),
+    ]
+    for operation, token, payload, fields in cases:
+        good = {key: uuid4() for key in fields}
+        first = fields[0]
+        for result in (good, {}, {**good, first: str(good[first])},
+                       {**good, first: UUID(int=0)}, {**good, first: True},
+                       {**good, "active": True}, {**good, "token": "private-proof"}):
+            calls = []
+            def execute(*args):
+                calls.append(args)
+                return result
+            boundary = OnboardingExecution(execute)
+            if result is good:
+                assert boundary(operation, token, payload) == good
+            else:
+                with pytest.raises(HTTPException) as exc:
+                    boundary(operation, token, payload)
+                assert exc.value.status_code == 503
+                assert "private-proof" not in str(exc.value.detail)
+            with pytest.raises(HTTPException):
+                boundary(operation, token, payload)
+            assert len(calls) == 1
+
+    for operation in ("REGISTER_ADMIN", "REGISTER_MEMBER", "INVITATION_TERMS"):
+        for bad in ({}, {**proofs, "verification_token": proofs["invitation_token"]},
+                    {**proofs, "verification_token": "a"*31},
+                    {**proofs, "verification_token": "a"*43+chr(10)},
+                    {**proofs, "invitation_token": "!"*43}):
+            def never(*args):
+                raise AssertionError("malformed proof reached executor")
+            with pytest.raises(HTTPException) as exc:
+                OnboardingExecution(never)(operation, None, bad)
+            assert exc.value.status_code == 403
+
+
+def test_r93_invitation_readback_integrity_and_no_extra_fields():
+    from app.v23_onboarding_execution import OnboardingExecution
+    from fastapi import HTTPException
+    from hashlib import sha256
+    from datetime import date
+    import pytest
+
+    proofs = dict(invitation_token="x"*43, verification_token="y"*48)
+    text = "Contrato sintético B"
+    document = dict(document_id=uuid4(), kind="TENANT_MEMBERSHIP", version="CI",
+                    document_hash=sha256(text.encode()).hexdigest(), text=text, ci_only=True)
+    terms = dict(cycle=uuid4(), policy_hash="a"*64, joined=date(2027, 1, 10), quotas=2)
+    good = dict(invitation_id=uuid4(), role="TENANT_MEMBER", document=document, terms=terms)
+    admin = dict(good, role="TENANT_ADMIN", terms=None,
+                 document=dict(document, kind="PLATFORM_LICENSE"))
+    for valid in (good, admin):
+        assert OnboardingExecution(lambda *a: valid)("INVITATION_TERMS", None, proofs) == valid
+    for bad in (dict(good, role="MASTER"), dict(good, terms=None),
+                dict(admin, terms=terms), dict(good, token="private"),
+                dict(good, document=dict(document, text="alterado")),
+                dict(good, document=dict(document, ci_only=False)),
+                dict(good, document=dict(document, password="private")),
+                dict(good, terms=dict(terms, quotas=True)),
+                dict(good, terms=dict(terms, joined="2027-01-10")),
+                dict(good, terms=dict(terms, tenant="private"))):
+        with pytest.raises(HTTPException) as exc:
+            OnboardingExecution(lambda *a: bad)("INVITATION_TERMS", None, proofs)
+        assert exc.value.status_code == 503 and "private" not in str(exc.value.detail)
+
+
+def test_r93_concurrent_single_request_and_ambiguous_result():
+    from app.v23_onboarding_execution import OnboardingExecution
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from fastapi import HTTPException
+
+    calls = []
+    start = Barrier(2)
+    def execute(*args):
+        calls.append(args)
+        raise TimeoutError("private commit outcome")
+    boundary = OnboardingExecution(execute)
+    def attempt():
+        start.wait(timeout=5)
+        try:
+            boundary("INVITE_MEMBER", "z"*43, {})
+        except HTTPException as exc:
+            return exc.status_code, exc.detail
+        raise AssertionError("unconfirmed result accepted")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: attempt(), range(2)))
+    assert results == [(503, "Resultado de contratação não confirmado.")]*2
+    assert len(calls) == 1
