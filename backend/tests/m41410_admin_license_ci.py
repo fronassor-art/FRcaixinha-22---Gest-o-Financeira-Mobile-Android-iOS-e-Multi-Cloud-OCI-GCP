@@ -64,6 +64,12 @@ def exercise(reviewer,reviewer_tenant,reviewer_token,doc,price,contract_b,a_hash
             terms=post(client,prepared["path"],prepared["body"])
             assert terms['document']==full['document'] and terms['terms'] is None and terms['role']=='TENANT_ADMIN'
             post(client,'/invitation-terms',{**proof_body,'verification_token':raw},status=403)
+            post(client,'/invitation-terms',{**proof_body,'verification_token':hash_token(proof)},status=403)
+            post(client,'/invitation-terms',{**proof_body,'invitation_token':hash_token(raw)},status=403)
+            post(client,'/invitation-terms',{**proof_body,'verification_token':uuid4().hex+uuid4().hex},status=403)
+            assert conn.execute("SELECT accepted_at IS NULL FROM public.invitations WHERE id=%s",(inv,)).fetchone()[0]
+            assert conn.execute("SELECT consumed_at IS NULL FROM public.invite_email_verification WHERE invitation_id=%s",(inv,)).fetchone()[0]
+            print("R95_RESTRICTED_ADMIN_TERMS_RAW_PROOFS_ONLY=PASS")
             args=dict(invitation_token=raw,verification_token=proof,document_id=doc,document_hash=a_hash,
                       accepted=True,name="Admin sintético",cpf=_cpf(),phone="11999990000",
                       password="M41410-CI-Only-Admin-Password!",tenant_name="Caixinha sintética")
@@ -223,6 +229,12 @@ def accept_b_and_member(phase, tenant, admin_raw, doc, b_hash, cycle=None, diges
         terms=post(client,'/invitation-terms',dict(invitation_token=raw,verification_token=proof))
         assert terms['role']=='TENANT_MEMBER' and terms['document']['document_hash']==b_hash
         assert terms['terms']==dict(cycle=str(cycle),policy_hash=digest,joined=joined.isoformat(),quotas=2)
+        proof_body=dict(invitation_token=raw,verification_token=proof)
+        post(client,'/invitation-terms',{**proof_body,'verification_token':hash_token(proof)},status=403)
+        post(client,'/invitation-terms',{**proof_body,'invitation_token':hash_token(raw)},status=403)
+        post(client,'/invitation-terms',{**proof_body,'invitation_token':uuid4().hex+uuid4().hex},status=403)
+        assert conn.execute("SELECT accepted_at IS NULL FROM public.invitations WHERE id=%s",(inv,)).fetchone()[0]
+        assert conn.execute("SELECT consumed_at IS NULL FROM public.invite_email_verification WHERE invitation_id=%s",(inv,)).fetchone()[0]
         body=dict(invitation_token=raw,verification_token=proof,cycle=cycle,policy_hash=digest,document_id=doc,
                   document_hash=b_hash,joined=joined,quotas=2,accepted=True,name='Membro sintético',cpf=_cpf(),
                   phone='11999990000',password='M41410-CI-Only-Member!')
@@ -235,6 +247,7 @@ def accept_b_and_member(phase, tenant, admin_raw, doc, b_hash, cycle=None, diges
         ent=conn.execute("SELECT id FROM public.saas_license_entitlements WHERE tenant_id=%s",(tenant,)).fetchone()[0]
         conn.execute("UPDATE public.saas_license_entitlements SET status='SUSPENDED' WHERE id=%s",(ent,))
         try:
+            post(client,'/invitation-terms',proof_body,status=403)
             post(client,prepared["path"],prepared["body"],status=403)
             assert conn.execute("SELECT consumed_at IS NULL FROM public.invite_email_verification WHERE invitation_id=%s",(inv,)).fetchone()[0]
             assert conn.execute("SELECT accepted_at IS NULL FROM public.invitations WHERE id=%s",(inv,)).fetchone()[0]
@@ -272,6 +285,8 @@ def accept_b_and_member(phase, tenant, admin_raw, doc, b_hash, cycle=None, diges
         print("M41470_MEMBER_REGISTRATION_REVALIDATED_NO_PROOF_LOSS=PASS")
         person,member,consent=map(UUID,(registered['user_id'],registered['membership_id'],registered['consent_id']))
         post(client,'/member/registration',body,status=403)
+        post(client,'/invitation-terms',proof_body,status=403)
+        print("R95_RESTRICTED_MEMBER_TERMS_LICENSE_REPLAY_NO_CONSUMPTION=PASS")
         print('M41420_ONBOARDING_HTTP_MEMBER_B_AND_REPLAY=PASS')
         print('M41430_SCOPED_DOCUMENT_TERMS_OFFERS_STATUS=PASS')
         print('M41440_MOBILE_FORMS_CANONICAL_HTTP_PG18=PASS')

@@ -110,6 +110,40 @@ def _invitation_readback(result):
             "terms": None if terms is None else dict(terms)}
 
 
+def assemble_invitation_readback(metadata, load_text):
+    """Build the existing CI wire contract from scoped SQL metadata.
+
+    Resolve text only after checking the exact shape and canonical references.
+    The resolver is server-owned; this is not an authorization or SQL executor.
+    """
+    fields=("invitation_id","role","document_id","kind","version","document_hash",
+            "source_reference","cycle","policy_hash","joined","quotas")
+    if not _exact(metadata, fields):
+        raise _unconfirmed()
+    m=dict(metadata)
+    role=m["role"]
+    if (not _uuid(m["invitation_id"]) or not _uuid(m["document_id"])
+            or type(role) is not str or role not in ("TENANT_ADMIN","TENANT_MEMBER")
+            or m["kind"] != ("PLATFORM_LICENSE" if role=="TENANT_ADMIN" else "TENANT_MEMBERSHIP")
+            or type(m["version"]) is not str or not 1<=len(m["version"])<=60
+            or type(m["document_hash"]) is not str or not _HASH.fullmatch(m["document_hash"])
+            or type(m["source_reference"]) is not str or not 1<=len(m["source_reference"])<=255):
+        raise _unconfirmed()
+    terms={k:m[k] for k in ("cycle","policy_hash","joined","quotas")}
+    if role=="TENANT_ADMIN":
+        if any(v is not None for v in terms.values()):
+            raise _unconfirmed()
+        terms=None
+    elif (not _uuid(terms["cycle"]) or type(terms["policy_hash"]) is not str
+          or not _HASH.fullmatch(terms["policy_hash"]) or type(terms["joined"]) is not date
+          or type(terms["quotas"]) is not int or not 1<=terms["quotas"]<=400):
+        raise _unconfirmed()
+    text=load_text(m["document_id"],m["document_hash"],m["source_reference"])
+    return _invitation_readback(dict(invitation_id=m["invitation_id"],role=role,
+        document=dict(document_id=m["document_id"],kind=m["kind"],version=m["version"],
+                      document_hash=m["document_hash"],text=text,ci_only=True),terms=terms))
+
+
 def validate_onboarding_result(operation, result):
     """Shared receipt validation; call inside the transaction before commit.
 

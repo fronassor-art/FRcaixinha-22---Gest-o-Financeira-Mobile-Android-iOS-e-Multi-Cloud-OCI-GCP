@@ -11,7 +11,8 @@ from app.admin_license_onboarding_ci import (stage_admin_invite_ci,register_admi
     prepare_admin_checkout_ci,accept_admin_b_ci)
 from app.cycle_identity_registration_ci import stage_cycle_identity_invite_ci,register_cycle_identity_ci
 from m41400_cycle_identity_ci import connection
-from app.onboarding_readback_ci import master_document_ci,admin_document_ci,invitation_terms_ci,offers_ci,checkout_status_ci
+from app.onboarding_readback_ci import master_document_ci,admin_document_ci,offers_ci,checkout_status_ci
+from r95_invitation_readback_ci import restricted_terms
 
 from app.preliminary_onboarding_ci import login_preliminary_ci,journey_ci,logout_preliminary_ci
 
@@ -33,6 +34,8 @@ def client_for(reviewer_token=None, reviewer_tenant=None):
     delivery={}
     def execute(op,token,p):
         try:
+            # R95: no owner connection is opened for invitation terms.
+            if op=="INVITATION_TERMS": return restricted_terms(**p)
             with connection() as conn:
                 if op=="PLAN_CHANGE_PREVIEW": return plan_change_preview_ci(conn,token=token,**p)
                 if op=="PLAN_CHANGE_QUOTE": return freeze_plan_change_ci(conn,token=token,**p)
@@ -50,9 +53,6 @@ def client_for(reviewer_token=None, reviewer_tenant=None):
                 if op=="PRELIMINARY_LOGOUT": return logout_preliminary_ci(conn,token,**p)
                 if op=="MASTER_DOCUMENT": return master_document_ci(conn,token,**p)
                 if op=="ADMIN_DOCUMENT": return admin_document_ci(conn,token,**p)
-                if op=="INVITATION_TERMS":
-                    with conn.transaction():
-                        return validate_onboarding_result(op,invitation_terms_ci(conn,**p))
                 if op=="OFFERS": return offers_ci(conn,token,**p)
                 if op=="CHECKOUT_STATUS": return checkout_status_ci(conn,token,**p)
                 if op=="INVITE_ADMIN":

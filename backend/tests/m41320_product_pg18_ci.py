@@ -876,6 +876,11 @@ async def main():
             b_hash=sha256(TEXTS["CI_M41430_B"].encode()).hexdigest()
             doc_a=await owner.fetchval("INSERT INTO public.contract_documents(document_kind,version_label,sha256,source_reference,published_at) VALUES('PLATFORM_LICENSE',$1,$2,'CI_M41430_A',now()) RETURNING id","CI-"+uuid4().hex,a_hash)
             doc_b=await owner.fetchval("INSERT INTO public.contract_documents(document_kind,version_label,sha256,source_reference,published_at) VALUES('TENANT_MEMBERSHIP',$1,$2,'CI_M41430_B',now()) RETURNING id","CI-"+uuid4().hex,b_hash)
+            # R95 uses the existing CI owner and the actual application login.
+            # The additional candidate function is installed only in this disposable service.
+            from r95_invitation_readback_ci import install, assert_restricted_login
+            await asyncio.to_thread(install)
+            await asyncio.to_thread(assert_restricted_login)
             admin_results=await asyncio.to_thread(exercise_admin,other_admin,other,ho["Authorization"].split()[1],doc_a,price,doc_b,a_hash,b_hash)
             for index,(new_admin,new_tenant,admin_raw) in enumerate(admin_results):
                 ap=f"{settings.API_V1_STR}/tenants/{new_tenant}/v23"

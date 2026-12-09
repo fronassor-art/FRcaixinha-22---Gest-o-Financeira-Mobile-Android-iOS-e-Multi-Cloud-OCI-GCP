@@ -183,3 +183,32 @@ def test_r93_concurrent_single_request_and_ambiguous_result():
         results = list(pool.map(lambda _: attempt(), range(2)))
     assert results == [(503, "Resultado de contratação não confirmado.")]*2
     assert len(calls) == 1
+
+def test_r95_metadata_precedes_text_and_integrity():
+    from app.v23_onboarding_execution import assemble_invitation_readback
+    from datetime import date
+    from hashlib import sha256
+    from fastapi import HTTPException
+    import pytest
+    text="Termos sintéticos B"
+    m=dict(invitation_id=uuid4(),role="TENANT_MEMBER",document_id=uuid4(),
+           kind="TENANT_MEMBERSHIP",version="CI",document_hash=sha256(text.encode()).hexdigest(),
+           source_reference="CI_M41430_B",cycle=uuid4(),policy_hash="a"*64,
+           joined=date(2027,1,10),quotas=2)
+    calls=[]
+    def resolver(*args):
+        calls.append(args)
+        return text
+    for bad in ({**m,"token_hash":"x"*64},{**m,"quotas":True},{**m,"cycle":None},
+                {**m,"kind":"PLATFORM_LICENSE"},{**m,"document_id":str(m["document_id"])},
+                {**m,"document_hash":"bad"},{**m,"role":"MASTER"}):
+        with pytest.raises(HTTPException) as exc:
+            assemble_invitation_readback(bad,resolver)
+        assert exc.value.status_code==503
+    assert calls==[]
+    result=assemble_invitation_readback(m,resolver)
+    assert calls==[(m["document_id"],m["document_hash"],m["source_reference"])]
+    assert result["document"]["text"]==text and result["terms"]["quotas"]==2
+    assert "source_reference" not in result["document"]
+    with pytest.raises(HTTPException):
+        assemble_invitation_readback(m,lambda *a:"adulterado")
