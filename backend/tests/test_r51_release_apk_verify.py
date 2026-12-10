@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import warnings
 import zipfile
 
@@ -45,6 +46,58 @@ class ReleaseArtifact(unittest.TestCase):
             with self.subTest(report=bad):
                 with self.assertRaisesRegex(ValueError, "CERT_MISMATCH"):
                     r.check_metadata(BADGING, bad, VERSION, CERT)
+
+    def termux_report(self):
+        return ("Verified using v2 scheme (APK Signature Scheme v2): true\n"
+                "Verified using v3 scheme (APK Signature Scheme v3): true\n"
+                "Verified using v3.1 scheme (APK Signature Scheme v3.1): false\n"
+                "Number of signers: 1\nV3.0 Signer: certificate SHA-256 digest: " + CERT + "\n")
+
+    def test_termux_v30_with_independent_v2(self):
+        for legacy in [SIGNING, SIGNING.replace("Signer #1", "V2 Signer:")]:
+            r.check_metadata(BADGING, self.termux_report(), VERSION, CERT, v2_signing=legacy)
+
+    def test_termux_v30_rejects_missing_wrong_or_ambiguous_v2(self):
+        for bad in [None, "", SIGNING.replace(CERT, "c" * 64),
+                    SIGNING.replace("Signer #1", "V3.0 Signer:"),
+                    SIGNING.replace("true", "false"), SIGNING.replace("signers: 1", "signers: 2"),
+                    SIGNING + SIGNING.splitlines()[-1] + "\n",
+                    SIGNING + "Verified using v3 scheme (APK Signature Scheme v3): true\n"]:
+            with self.subTest(v2=bad):
+                with self.assertRaises(ValueError):
+                    r.check_metadata(BADGING, self.termux_report(), VERSION, CERT, v2_signing=bad)
+
+    def test_termux_v30_rejects_wrong_full_report(self):
+        report = self.termux_report()
+        for bad in [report.replace(CERT, "c" * 64), report.replace("V3.0", "V3.9"),
+                    report.replace("v3): true", "v3): false"),
+                    report.replace("v3.1): false", "v3.1): true"),
+                    report.replace("signers: 1", "signers: 2"),
+                    report + report.splitlines()[-1] + "\n",
+                    report + SIGNING.splitlines()[-1] + "\n",
+                    report.replace("v2): true", "v2): false")]:
+            with self.subTest(report=bad):
+                with self.assertRaises(ValueError):
+                    r.check_metadata(BADGING, bad, VERSION, CERT, v2_signing=SIGNING)
+
+    def test_termux_verify_invokes_v2_platform_range(self):
+        apk = self.asset()
+        with patch.object(r.subprocess, "check_output", side_effect=[
+                BADGING, self.termux_report(), SIGNING]) as run:
+            result = r.verify(apk, HEAD, VERSION, CERT, "aapt", "apksigner")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_args_list[2].args[0],
+                         ["apksigner", "verify", "--verbose", "--print-certs",
+                          "--min-sdk-version", "24", "--max-sdk-version", "27", str(apk)])
+        self.assertEqual(result["distribution"], "NOT_AUTHORIZED")
+        self.assertEqual(result["certificate_sha256"], CERT)
+
+    def test_termux_verify_rejects_failed_second_probe(self):
+        apk = self.asset()
+        with patch.object(r.subprocess, "check_output", side_effect=[
+                BADGING, self.termux_report(), r.subprocess.CalledProcessError(1, "apksigner")]):
+            with self.assertRaises(r.subprocess.CalledProcessError):
+                r.verify(apk, HEAD, VERSION, CERT, "aapt", "apksigner")
 
     def test_debug_package(self):
         with self.assertRaisesRegex(ValueError, "PACKAGE_OR_VERSION"):

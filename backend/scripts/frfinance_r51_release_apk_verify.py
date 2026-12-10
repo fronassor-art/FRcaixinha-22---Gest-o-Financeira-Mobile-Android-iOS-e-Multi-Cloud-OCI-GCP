@@ -34,7 +34,7 @@ def marker(head, version):
             "api_origin": ORIGIN, "production": "BLOCKED"}
 
 
-def check_metadata(badging, signing, version, cert):
+def check_metadata(badging, signing, version, cert, *, v2_signing=None):
     rows = [line for line in badging.splitlines() if line.startswith("package: ")]
     require(len(rows) == 1, "PACKAGE_METADATA")
     m = re.match(r"package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'(?: |$)", rows[0])
@@ -51,6 +51,27 @@ def check_metadata(badging, signing, version, cert):
     # rows, malformed certificate lines and any differing certificate.
     rows = [line for line in signing.splitlines()
             if "certificate SHA-256 digest:" in line]
+    # Termux apksigner may expose only the V3.0 signer in the full report.
+    # Accept that exact shape only with a second, independently verified v2
+    # report for APIs 24-27 (before v3 existed). Never infer the v2 identity.
+    if len(rows) == 1 and rows[0].startswith("V3.0 Signer:"):
+        m = re.fullmatch(r"V3\.0 Signer: certificate SHA-256 digest:[ \t]*([0-9a-fA-F]{64})[ \t]*", rows[0])
+        require(m is not None and m.group(1).lower() == cert, "CERT_MISMATCH")
+        require(signing.splitlines().count("Verified using v3 scheme (APK Signature Scheme v3): true") == 1
+                and signing.splitlines().count("Verified using v3.1 scheme (APK Signature Scheme v3.1): false") == 1
+                and "Verified using v3 scheme (APK Signature Scheme v3): false" not in signing.splitlines()
+                and "Verified using v3.1 scheme (APK Signature Scheme v3.1): true" not in signing.splitlines(),
+                "CERT_MISMATCH")
+        require(isinstance(v2_signing, str), "CERT_MISMATCH")
+        v2_rows = [line for line in v2_signing.splitlines() if "certificate SHA-256 digest:" in line]
+        require(len(v2_rows) == 1 and re.fullmatch(
+            r"(?:V2 Signer(?: #1)?|Signer(?: #1)?):? certificate SHA-256 digest:[ \t]*[0-9a-fA-F]{64}[ \t]*",
+            v2_rows[0]) is not None, "CERT_MISMATCH")
+        require("Verified using v3 scheme (APK Signature Scheme v3): true" not in v2_signing.splitlines()
+                and "Verified using v3.1 scheme (APK Signature Scheme v3.1): true" not in v2_signing.splitlines(),
+                "CERT_MISMATCH")
+        check_metadata(badging, v2_signing, version, cert)
+        return
     parsed = [re.fullmatch(
         r"(?:(V(?:1|2|3(?:\.[12])?|4)) )?(Signer(?: #1)?):? certificate SHA-256 digest:[ \t]*([0-9a-fA-F]{64})[ \t]*",
         line) for line in rows]
@@ -113,7 +134,11 @@ def verify(apk, head, version, cert, aapt, signer):
         return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=120)
     badging = run([aapt, "dump", "badging", str(apk)])
     signing = run([signer, "verify", "--verbose", "--print-certs", str(apk)])
-    check_metadata(badging, signing, version, cert)
+    v2_signing = None
+    if any(line.startswith("V3.0 Signer: certificate SHA-256 digest:") for line in signing.splitlines()):
+        v2_signing = run([signer, "verify", "--verbose", "--print-certs",
+                          "--min-sdk-version", "24", "--max-sdk-version", "27", str(apk)])
+    check_metadata(badging, signing, version, cert, v2_signing=v2_signing)
     check_assets(apk, head, version)
     require(digest(apk) == before, "APK_CHANGED")
     return {**marker(head, version), "application_id": PACKAGE,
