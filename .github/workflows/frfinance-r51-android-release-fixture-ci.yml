@@ -106,3 +106,65 @@ jobs:
           echo "$DEBUG_HASH" | sha256sum -c
           echo "R51_DEBUG_FIXTURE_REJECTED"
           echo "R51_RELEASE_FIXTURE=VERIFIED_NOT_DISTRIBUTABLE"
+          # R96: export only an unsigned, non-installable signing input on the
+          # authorized branch. The disposable key and signed fixtures stay private.
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            OUT="$RUNNER_TEMP/frfinance-r51-signing-input"
+            mkdir -m 700 "$OUT"
+            ALIGNER="$(dirname "$SIGNER")/zipalign"
+            test -x "$ALIGNER"
+            python3 -B - "$APK" "$OUT" "$ALIGNER" <<'PY'
+          import hashlib, json, os, re, subprocess, sys, zipfile
+          from pathlib import Path
+          SIGNATURE = re.compile(r'META-INF/(?:MANIFEST\.MF|[^/]+\.(?:SF|RSA|DSA|EC)|SIG-[^/]+)', re.I)
+          src, out, aligner = map(Path, sys.argv[1:])
+          raw = out / 'raw.apk'
+          dst = out / 'app-release-unsigned.apk'
+          def payload(path):
+              with zipfile.ZipFile(path) as z:
+                  infos = z.infolist()
+                  assert len(infos) == len({i.filename for i in infos}), 'duplicate entries'
+                  assert 'stamp-cert-sha256' not in z.namelist(), 'source stamp not supported'
+                  return {i.filename: (i.compress_type, hashlib.sha256(z.read(i)).hexdigest())
+                          for i in infos if not SIGNATURE.fullmatch(i.filename)}
+          expected = payload(src)
+          assert {'AndroidManifest.xml', 'classes.dex', 'resources.arsc'} <= expected.keys(), 'not an APK'
+          assert not raw.exists() and not dst.exists(), 'output exists'
+          with zipfile.ZipFile(src) as old, zipfile.ZipFile(raw, 'x', allowZip64=False) as new:
+              for i in old.infolist():
+                  if i.filename in expected:
+                      new.writestr(i, old.read(i))
+          assert payload(raw) == expected, 'payload drift'
+          subprocess.run([str(aligner), '-P', '16', '-f', '4', str(raw), str(dst)], check=True)
+          assert payload(dst) == expected, 'aligned payload drift'
+          with zipfile.ZipFile(dst) as z:
+              assert not any(SIGNATURE.fullmatch(n) for n in z.namelist()), 'v1 residue'
+              receipt = json.loads(z.read('assets/public/fr-finance-release-build.json'))
+          assert receipt == {'source_sha': os.environ['VITE_APP_BUILD_REF'],
+                             'version_code': int(os.environ['FRCAIXINHA_ANDROID_VERSION_CODE']),
+                             'api_origin': os.environ['VITE_API_URL'], 'production': 'BLOCKED'}
+          raw.unlink()
+          (out / 'receipt.json').write_text(json.dumps({**receipt, 'signature': 'NONE',
+              'distribution': 'NOT_AUTHORIZED', 'apk_sha256': hashlib.sha256(dst.read_bytes()).hexdigest()},
+              sort_keys=True) + '\n')
+          PY
+            "$ALIGNER" -c -P 16 4 "$OUT/app-release-unsigned.apk"
+            test "$("$AAPT" dump badging "$APK")" = "$("$AAPT" dump badging "$OUT/app-release-unsigned.apk")"
+            if "$SIGNER" verify "$OUT/app-release-unsigned.apk" >/dev/null 2>&1; then
+              echo R96_UNEXPECTED_SIGNATURE
+              exit 1
+            fi
+            (cd "$OUT" && sha256sum app-release-unsigned.apk receipt.json > SHA256SUMS)
+            echo R96_UNSIGNED_SIGNING_INPUT=VERIFIED_NOT_DISTRIBUTABLE
+          fi
+      - name: R96 — artefato interno sem assinatura e sem segredos
+        if: github.event_name == 'push' && github.ref == 'refs/heads/atualizacao-ai-studio-9b46a63187'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fr-finance-release-signing-input-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/frfinance-r51-signing-input/app-release-unsigned.apk
+            ${{ runner.temp }}/frfinance-r51-signing-input/receipt.json
+            ${{ runner.temp }}/frfinance-r51-signing-input/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
