@@ -26,7 +26,7 @@
 | 4 | `04_SECURITY` | Segurança | Isolamento Master/Admin/Membro, RLS, concorrência, privacidade e idempotência |
 | 5 | `05_E2E` | QA de staging | Fluxo funcional no ambiente correto, evidência reproduzível e dados de teste autorizados |
 | 6 | `06_EXTERNAL` | Operação/Provedor/Jurídico | Autorizações e comprovações independentes quando necessárias; não aceitar autorização simulada |
-| 7 | `07_SIGNOFF` | Revisor independente | Aceite fundamentado, assinatura e revisão de risco antes de alterar o status da obrigação |
+| 7 | `07_SIGNOFF` | Proprietário (aceite técnico interno); autoridade externa se exigível | Aceite fundamentado, evidências, decisão registrada e revisão de risco antes de alterar o status da obrigação; não simular auditoria ou autorização externa |
 
 `depends_on` relaciona cada etapa à anterior dentro do mesmo requisito. O requisito não é homologado por execução parcial da sequência. A revisão jurídica poderá concluir explicitamente que uma das 147 cláusulas históricas foi substituída ou não se aplica; isso **não equivale a ignorá-la**.
 
@@ -83,3 +83,7 @@ python3 -B backend/scripts/frfinance_m39100_super_macropacote_readonly.py json
 **Atenção:** não reenviar comandos M39091 já executados. O teste no celular das campanhas segue como evidência operacional pendente, não como justificativa para mexer no banco.
 
 **Segurança:** `PIX_REAL=OFF`; `PAGAMENTOS_REAIS=OFF`; `ATIVACAO_REAL=OFF`; sem SQL local, sem migração, sem mutação OCI, sem chamadas a provedores. PR #2 permanece rascunho.
+
+## Retificação R105B40 — 11/12/2026
+
+Por decisão expressa do proprietário, conforme adendo R105B40 dos dois mestres V2.3, a exigência genérica de segunda pessoa para aceite técnico interno é substituída por aceite documentado do proprietário. Preservar as sete etapas, IDs, dependências, critérios de segurança, provas externas efetivamente aplicáveis e estados históricos. O texto e as saídas congeladas do auditor M39100 permanecem históricos até revisão compatível de sua implementação; não equivalem a autorização operacional. Não promover qualquer status a PASS por esta alteração. Issue #5 e bloqueios reais permanecem.
