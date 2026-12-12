@@ -1,0 +1,51 @@
+name: FR Finance M40820 SMTP real network NO-GO offline CI
+on:
+  push:
+    branches: [atualizacao-ai-studio-9b46a63187]
+    paths:
+      - 'backend/app/onboarding_mail_transport.py'
+      - 'backend/app/access_delivery_pg18.py'
+      - 'backend/app/access_delivery_binding.py'
+      - 'backend/app/m42220_invitation_proof_candidate.py'
+      - 'backend/tests/test_m42220_invitation_proof_candidate_ci.py'
+      - 'docs/FR_FINANCE_M42220_INVITATION_PROOF_CANDIDATE.md'
+      - 'backend/tests/test_m38960_access_delivery_api_integration_ci.py'
+      - 'backend/tests/test_m38993_token_redemption_ci.py'
+      - 'backend/tests/test_m38999_access_without_financial_db_ci.py'
+      - 'backend/tests/test_m38990_pg18_access_delivery_ci.py'
+      - 'backend/tests/test_m40820_smtp_real_no_go_ci.py'
+      - '.github/workflows/frfinance-m40820-smtp-egress-no-go-ci.yml'
+      - 'docs/FR_FINANCE_M40820_SMTP_REAL_EGRESS_NO_GO.md'
+  pull_request:
+    paths:
+      - 'backend/app/onboarding_mail_transport.py'
+      - 'backend/app/access_delivery_pg18.py'
+      - 'backend/app/access_delivery_binding.py'
+      - 'backend/app/m42220_invitation_proof_candidate.py'
+      - 'backend/tests/test_m42220_invitation_proof_candidate_ci.py'
+      - 'docs/FR_FINANCE_M42220_INVITATION_PROOF_CANDIDATE.md'
+      - 'backend/tests/test_m38960_access_delivery_api_integration_ci.py'
+      - 'backend/tests/test_m38993_token_redemption_ci.py'
+      - 'backend/tests/test_m38999_access_without_financial_db_ci.py'
+      - 'backend/tests/test_m38990_pg18_access_delivery_ci.py'
+      - 'backend/tests/test_m40820_smtp_real_no_go_ci.py'
+      - '.github/workflows/frfinance-m40820-smtp-egress-no-go-ci.yml'
+permissions:
+  contents: read
+jobs:
+  synthetic-mail-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PYTHONPATH: backend
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIX_REAL: 'OFF'
+      PAGAMENTOS_REAIS: 'OFF'
+      ATIVACAO_REAL: 'OFF'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r backend/requirements.txt
+      - run: python -B -m pytest -q -p no:cacheprovider backend/tests/test_m40820_smtp_real_no_go_ci.py backend/tests/test_m38990_pg18_access_delivery_ci.py backend/tests/test_m38960_access_delivery_api_integration_ci.py backend/tests/test_m38993_token_redemption_ci.py backend/tests/test_m38999_access_without_financial_db_ci.py backend/tests/test_m42220_invitation_proof_candidate_ci.py

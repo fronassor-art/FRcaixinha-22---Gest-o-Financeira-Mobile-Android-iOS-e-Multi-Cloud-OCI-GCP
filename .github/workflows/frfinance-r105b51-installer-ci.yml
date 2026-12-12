@@ -1,0 +1,25 @@
+name: FR Finance R105B51 public installer template CI
+on:
+  push:
+    branches: [atualizacao-ai-studio-9b46a63187]
+    paths:
+      - 'backend/scripts/frfinance_r105b51*'
+      - 'backend/tests/test_frfinance_r105b51.py'
+      - '.github/workflows/frfinance-r105b51-installer-ci.yml'
+  pull_request:
+    paths:
+      - 'backend/scripts/frfinance_r105b51*'
+      - 'backend/tests/test_frfinance_r105b51.py'
+      - '.github/workflows/frfinance-r105b51-installer-ci.yml'
+permissions:
+  contents: read
+jobs:
+  public-installer-offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -I -B backend/tests/test_frfinance_r105b51.py

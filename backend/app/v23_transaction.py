@@ -1,0 +1,197 @@
+"""V2.3 execution in the original FastAPI / original financial pool.
+
+One stored-function call per HTTP operation, committed before returning data.
+No legacy custom-GUC context, separate pool, database, startup task or retry.
+The release dependency is deliberately denied until the authoritative schema,
+executor privileges and custody have been independently accepted.
+"""
+import os
+from datetime import date
+from urllib.parse import urlsplit
+from uuid import UUID
+import asyncpg
+from fastapi import HTTPException
+from .config import settings
+from .database import get_db_pool
+from .m40800_financial_dsn_guard import FinancialDSNBlocked, require_financial_dsn_shape
+from .v23_sql_contract import PRODUCT_SQL
+
+
+# M42854: acknowledgements of the existing financial functions must be
+# checked INSIDE the transaction. A malformed result is not a committed
+# receipt. The SQL function remains responsible for authorization, locking,
+# evidence, idempotency, accounting and all persistent state.
+_FINANCIAL_IDS = {
+    "SELECT public.fr_v23_record($1,$2,$3,$4,$5,$6,$7,$8,$9) AS receipt_id": "receipt_id",
+    "SELECT public.fr_v23_accept_policy($1,$2,$3,$4,$5,$6) AS consent_id": "consent_id",
+    "SELECT public.fr_v23_cycle($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) AS cycle_id": "cycle_id",
+    "SELECT public.fr_v23_invite($1,$2,$3,$4,$5,$6,$7) AS invitation_id": "invitation_id",
+    "SELECT public.fr_v23_exit_request($1,$2,$3,$4,$5,$6) AS request_id": "request_id",
+    "SELECT public.fr_v23_expense_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS event_id": "event_id",
+    "SELECT public.fr_v23_reserve_event($1,$2,$3,$4,$5,$6,$7,$8) AS event_id": "event_id",
+}
+_FINANCIAL_ADMISSION = "SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6) AS obligations"
+_FINANCIAL_REVIEW = "SELECT public.fr_v23_review($1,$2,$3,$4,$5,$6,$7) AS state"
+_FINANCIAL_RECEIPT = "SELECT * FROM public.fr_v23_receipt($1,$2,$3)"
+# The SQL replay returns the CURRENT state, not the historical state of
+# the original event. A confirmation replay after reversal is REVERSED.
+_REVIEW_STATES = {
+    "CONFIRM": ("CONFIRMED", "CONTESTED", "REVERSED"),
+    "CONTEST": ("CONTESTED", "REVERSED"),
+    "REVERSE": ("REVERSED",),
+}
+_POLICY_PREVIEW = "SELECT public.fr_v23_preview($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) AS policy_hash"
+_INVITE_REVOCATION = "SELECT public.fr_v23_revoke_invite($1,$2,$3,$4) AS state"
+_FINANCIAL_STATEMENTS = frozenset((*_FINANCIAL_IDS, _FINANCIAL_ADMISSION,
+                                   _FINANCIAL_REVIEW, _FINANCIAL_RECEIPT,
+                                   _POLICY_PREVIEW, _INVITE_REVOCATION))
+assert _FINANCIAL_STATEMENTS <= PRODUCT_SQL.keys()
+
+
+def _financial_ack_denied():
+    raise HTTPException(503, "Resultado financeiro não confirmado.")
+
+
+def _uuid_ack(value):
+    # asyncpg returns native UUIDs, including its UUID subclass.
+    return isinstance(value, UUID) and value.int != 0
+
+
+def _check_financial_ack(statement, args, row):
+    if statement not in _FINANCIAL_STATEMENTS:
+        return
+    try:
+        # Do not accept arbitrary iterables, strings or duplicate field names.
+        if not isinstance(row, (dict, asyncpg.Record)):
+            _financial_ack_denied()
+        values = dict(row)
+        if len(row) != len(values):
+            _financial_ack_denied()
+        if statement in _FINANCIAL_IDS:
+            key = _FINANCIAL_IDS[statement]
+            valid = set(values) == {key} and _uuid_ack(values[key])
+        elif statement == _POLICY_PREVIEW:
+            digest = values.get("policy_hash")
+            valid = (set(values) == {"policy_hash"} and type(digest) is str
+                     and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest))
+        elif statement == _INVITE_REVOCATION:
+            valid = (set(values) == {"state"} and type(values["state"]) is str
+                     and values["state"] == "REVOKED")
+        elif statement == _FINANCIAL_ADMISSION:
+            valid = (set(values) == {"obligations"}
+                     and type(values["obligations"]) is int
+                     and 1 <= values["obligations"] <= 120)
+        elif statement == _FINANCIAL_REVIEW:
+            valid = (set(values) == {"state"} and type(values["state"]) is str
+                     and values["state"] in _REVIEW_STATES.get(args[3], ()))
+        else:
+            valid = (set(values) == {"receipt_id", "contribution_id", "cycle_id",
+                                     "amount_cents", "method", "occurred", "state",
+                                     "origin", "bank_reconciled"}
+                     and all(_uuid_ack(values[k]) for k in
+                             ("receipt_id", "contribution_id", "cycle_id"))
+                     and values["receipt_id"] == args[2]
+                     and type(values["amount_cents"]) is int
+                     and 1 <= values["amount_cents"] <= 100000000
+                     and values["method"] in ("DINHEIRO", "PIX_EXTERNO", "TRANSFERENCIA", "DEPOSITO")
+                     and type(values["occurred"]) is date
+                     and values["state"] in ("PENDING", "CONFIRMED", "CONTESTED", "REVERSED")
+                     and values["origin"] == "MANUAL"
+                     and values["bank_reconciled"] is False)
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        _financial_ack_denied()
+    if not valid:
+        _financial_ack_denied()
+
+
+# M42914: bind the existing executor to the actual PostgreSQL session.
+# This is an additional rejection boundary, not a release dependency override.
+# A local connection shape or CI identity is never evidence of key custody.
+def _executor_denied():
+    raise HTTPException(503, "Executor transacional não autorizado.")
+
+
+def _executor_binding(dsn, env):
+    try:
+        require_financial_dsn_shape(dsn, env)
+        if env.get("DATABASE_URL") != dsn or any(
+            env.get(k) != "OFF" for k in ("PIX_REAL", "PAGAMENTOS_REAIS", "ATIVACAO_REAL")
+        ):
+            _executor_denied()
+        parsed = urlsplit(dsn)
+        role, host, port, db = parsed.username, parsed.hostname, parsed.port, parsed.path[1:]
+        target = (role, host, port, db)
+        local = (env.get("ENVIRONMENT") == "homologation"
+                 and env.get("FRCAIXINHA_TERMUX_LOCAL_API") == "1"
+                 and env.get("GITHUB_ACTIONS") != "true"
+                 and env.get("FRCAIXINHA_CI_ISOLATED") != "1"
+                 and target == ("frc_ai_app", "127.0.0.1", 5433, "frcaixinha_aistudio_dev"))
+        ci = (env.get("ENVIRONMENT") == "development"
+              and env.get("GITHUB_ACTIONS") == "true"
+              and env.get("FRCAIXINHA_CI_ISOLATED") == "1"
+              and env.get("FRCAIXINHA_TERMUX_LOCAL_API") != "1"
+              and target == ("frcaixinha_pg18_app", "127.0.0.1", 5432, "frcaixinha_ci"))
+        if not (local or ci):
+            _executor_denied()
+        return role, db, port, local
+    except (FinancialDSNBlocked, ValueError, TypeError, AttributeError):
+        _executor_denied()
+
+
+_EXECUTOR_IDENTITY = """SELECT current_user=session_user
+    AND session_user::text=$1::text
+    AND pg_catalog.current_database()::text=$2::text
+    AND pg_catalog.inet_server_port()=$3::integer
+    AND pg_catalog.inet_server_addr() IS NOT NULL
+    AND pg_catalog.inet_client_addr() IS NOT NULL
+    AND (NOT $4::boolean OR (
+        pg_catalog.host(pg_catalog.inet_server_addr())='127.0.0.1'
+        AND pg_catalog.host(pg_catalog.inet_client_addr())='127.0.0.1'))
+    AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls
+    AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication
+    AND NOT pg_catalog.pg_is_in_recovery()
+    AND pg_catalog.current_setting('server_version_num')::int BETWEEN 180000 AND 189999
+    FROM pg_catalog.pg_roles r WHERE r.rolname=current_user"""
+
+
+async def require_v23_runtime_release():
+    # M40840 / issue #5: CI success and a configured DSN are not release.
+    # Only the existing isolated integration suite overrides this dependency
+    # in-process. No environment switch or request can authorize it.
+    raise HTTPException(503, "Integração V2.3 aguarda instalação e aceite da fronteira SQL.")
+
+
+class V23Transaction:
+    """Request-scoped executor; all arguments are bound by the existing routes."""
+
+    def __init__(self):
+        self._used = False
+
+    async def fetchrow(self, statement, *args):
+        if self._used:
+            raise HTTPException(503, "Resultado transacional não confirmado.")
+        self._used = True
+        if (type(statement) is not str or statement not in PRODUCT_SQL
+                or len(args) != PRODUCT_SQL[statement]
+                or type(args[0]) is not str or not 32 <= len(args[0]) <= 512
+                or not isinstance(args[1], UUID) or args[1].int == 0):
+            raise HTTPException(503, "Operação transacional não registrada.")
+        try:
+            binding = _executor_binding(settings.DATABASE_URL, dict(os.environ))
+            pool = await get_db_pool()
+            async with pool.acquire() as conn:
+                async with conn.transaction(isolation="read_committed"):
+                    # Validate the authenticated SQL identity before the product
+                    # call, inside the exact transaction and without SET ROLE.
+                    if (_executor_binding(settings.DATABASE_URL, dict(os.environ)) != binding
+                            or await conn.fetchval(_EXECUTOR_IDENTITY, *binding) is not True):
+                        _executor_denied()
+                    row = await conn.fetchrow(statement, *args)
+                    _check_financial_ack(statement, args, row)
+                # asyncpg commits here, before response serialization.
+                return row
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
+            # The router maps SQLSTATE; an unknown outcome must never be retried.
+            raise
+        except RuntimeError:
+            raise HTTPException(503, "Integração transacional indisponível.") from None
