@@ -141,7 +141,12 @@ test('AuthService real: 3 perfis, isolamento, timeout e retorno tardio',async()=
     await new Promise<void>(resolve=>realTimer(resolve,0));
     assert(authService.isSessionSnapshotCurrent(newer));
     // Body stalled after receipt of HTTP 200.
-    respondMe=async opts=>{signal=opts?.signal;return {ok:true,json:()=>new Promise<never>(()=>{})} as Response;};
+    respondMe=async opts=>{
+      signal=opts?.signal;
+      const response=json(serverProfile());
+      response.json=()=>new Promise<never>(()=>{});
+      return response;
+    };
     assert.equal(await authService.checkCurrentUser(),null);assert(signal?.aborted);assert.equal(authService.getToken(),null);
     await login();
     // Native runtime without configured origin must not retain a token.
