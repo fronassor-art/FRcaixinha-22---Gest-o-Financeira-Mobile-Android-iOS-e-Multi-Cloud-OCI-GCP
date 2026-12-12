@@ -16,29 +16,32 @@ export function createForegroundSessionGuard(
   auth: ResumeAuthPort,
   onPending: (pending:boolean)=>void,
 ): ForegroundSessionGuard {
-  let running: Promise<void>|null = null;
+  let running: {snapshot: AuthSessionSnapshot; task: Promise<void>}|null = null;
   let disposed = false;
   const revalidate = ():Promise<void> => {
     if(disposed)return Promise.resolve();
-    if(running)return running;
     const snapshot = auth.captureSession();
     if(!snapshot.token)return Promise.resolve();
+    if(running && running.snapshot.generation === snapshot.generation && running.snapshot.token === snapshot.token)
+      return running.task;
+    // Revalidar uma sessão nova mesmo que a consulta anterior ainda esteja pendente.
+    // Só a tarefa mais recente pode retirar a barreira visual.
     onPending(true);
     const task=(async()=>{
       try{
-        // A API responde ou invalida localmente em falha/401; nunca
-        // confirmar sessão com dados armazenados no dispositivo.
-        await auth.checkCurrentUser();
+        const confirmed = await auth.checkCurrentUser();
+        if(!confirmed)auth.invalidateSessionIfCurrent(snapshot);
       }catch{
-        // Qualquer erro não tratado também fecha a sessão capturada,
-        // sem interferir com novo login iniciado durante a requisição.
         auth.invalidateSessionIfCurrent(snapshot);
-      }finally{
-        if(!disposed)onPending(false);
       }
     })();
-    running=task.finally(()=>{running=null;});
-    return running;
+    const completion=task.finally(()=>{
+      if(running?.task!==completion)return;
+      running=null;
+      if(!disposed)onPending(false);
+    });
+    running={snapshot,task:completion};
+    return completion;
   };
   return {revalidate,dispose:()=>{disposed=true;}};
 }

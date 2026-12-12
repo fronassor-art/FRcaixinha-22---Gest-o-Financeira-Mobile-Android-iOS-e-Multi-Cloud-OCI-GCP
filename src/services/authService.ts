@@ -20,6 +20,7 @@ export interface AuthSessionSnapshot {
 
 import {parseServerSessionInventory} from './sessionInventory';
 import {classifyApiOrigin} from './apiOriginPolicy';
+import {verifySessionWithinDeadline} from './sessionVerificationDeadline';
 
 export interface AuthContext {
   role: AuthenticatedUser['role'];
@@ -236,38 +237,32 @@ class AuthService {
    * O frontend só considera autenticado após confirmação com HTTP 200 do servidor.
    */
   public async checkCurrentUser(): Promise<AuthenticatedUser | null> {
-    if (isNativeMobilePlatform() && !getApiBaseUrl()) {
-      return null;
-    }
     if (!this.token) return null;
     const originalToken = this.token;
     const generation = this.sessionGeneration;
 
     try {
-      const headers: Record<string, string> = {
-        'X-Requested-With': 'XMLHttpRequest',
-      };
-      if (this.token) {
-        headers['Authorization'] = `Bearer ${this.token}`;
+      const baseUrl = getApiBaseUrl();
+      if (isNativeMobilePlatform() && !baseUrl) {
+        throw new Error('Servidor backend móvel não configurado.');
       }
-
-      const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/me`, {
-        redirect: 'error',
-        method: 'GET',
-        headers,
-        credentials: isNativeMobilePlatform() ? 'omit' : 'include',
+      // O trabalho com rede não modifica a sessão. Só o resultado dentro
+      // do prazo, e ainda pertencente à mesma geração, pode ser adotado.
+      const data = await verifySessionWithinDeadline(async signal => {
+        const res = await fetch(`${baseUrl}/api/v1/auth/me`, {
+          redirect: 'error',
+          method: 'GET',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            'Authorization': `Bearer ${originalToken}`,
+          },
+          credentials: isNativeMobilePlatform() ? 'omit' : 'include',
+          cache: 'no-store',
+          signal,
+        });
+        if (!res.ok) throw new Error('Sessão não confirmada pelo servidor.');
+        return await res.json();
       });
-
-      if (generation !== this.sessionGeneration || originalToken !== this.token) {
-        return null; // Logout ou troca de sessão enquanto o GET estava pendente.
-      }
-      if (!res.ok) {
-        this.clearSession();
-        this.notify();
-        return null;
-      }
-
-      const data = await res.json();
       if (generation !== this.sessionGeneration || originalToken !== this.token) return null;
       if (data && (data.user || data.id)) {
         // /me não retorna TTL. Não prorrogar indefinidamente a validade
