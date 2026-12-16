@@ -8,7 +8,7 @@ from datetime import datetime, date
 from typing import Optional, List, Dict, Any
 from decimal import Decimal
 from uuid import UUID
-from pydantic import BaseModel, EmailStr, Field, AliasChoices, ConfigDict, SecretStr
+from pydantic import BaseModel, EmailStr, Field, AliasChoices, ConfigDict, SecretStr, computed_field
 
 # --- Schemas de Entrada / Saída para Autenticação ---
 
@@ -52,6 +52,12 @@ class AuthStatusResponse(BaseModel):
     requires_authentication: bool
     message: str
     server_time: datetime
+
+    @computed_field(alias="requiresAuthentication", return_type=bool)
+    @property
+    def requires_authentication_mobile(self) -> bool:
+        """Additive R97 compatibility; the snake_case API contract remains present."""
+        return self.requires_authentication
 
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr

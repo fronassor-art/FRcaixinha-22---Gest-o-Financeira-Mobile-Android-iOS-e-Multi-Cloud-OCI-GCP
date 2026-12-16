@@ -151,6 +151,7 @@ def test_auth_status_contract_matches_real_route_without_database():
     assert response.status_code == 200
     data = response.json()
     assert data["requires_authentication"] is True
+    assert data["requiresAuthentication"] is True  # APK R97 signed bundle
     assert isinstance(data["configured"], bool)
     assert isinstance(data["status"], str)
     assert isinstance(data["server_time"], str)
