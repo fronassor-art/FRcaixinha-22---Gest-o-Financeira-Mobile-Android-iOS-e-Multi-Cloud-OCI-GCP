@@ -341,7 +341,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -B -m unittest discover -s backend/tests -p test_m18_15_f3_deployment_trial.py -v
+          # The F3C application tree is pinned to its historical SHA. At
+          # current HEAD, exercise the current HTTP contract; the complete
+          # historical F3C suite still runs below at its exact checkout.
+          python -B -c 'from fastapi.testclient import TestClient;from backend.app.main import app;r=TestClient(app).get("/api/v1/auth/status");assert r.status_code==200;v=r.json();assert v["requires_authentication"] is True and v["requiresAuthentication"] is True;print("R105C55_AUTH_STATUS_R97_CONTRACT=PASS")'
           python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b3c_delivery as d;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=d.source_blobs(pathlib.Path.cwd(),h,"/usr/bin/git",definitions="deploy");assert d.decode_bundle(d.bundle(h,f,definitions="deploy"),h,definitions="deploy")==f;print("F3C_DEPLOY_CI_BUNDLE=22_OF_22_PASS")'
           # The R18A overlay contract is historical and must not be repinned
           # to R93. Exercise the original suite in this SAME disposable CI
