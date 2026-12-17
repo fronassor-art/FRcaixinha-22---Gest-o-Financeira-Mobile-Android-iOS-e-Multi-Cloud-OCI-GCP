@@ -61,13 +61,16 @@ jobs:
           cache-dependency-path: backend/requirements.txt
       - name: Install pinned repository dependencies
         run: python -m pip install -r backend/requirements.txt
-      - name: Run required sandbox tests and existing regressions
+      - name: Run all R105C62–R105C67 tests with individual evidence
         run: >-
           python -B -m pytest -vv -p no:cacheprovider
           backend/tests/test_r105c62_mp_sandbox_probe.py
           backend/tests/test_r105c64_mp_sandbox_probe.py
           backend/tests/test_r105c65_users_me_readonly.py
           backend/tests/test_r105c67_security_ci.py
+      - name: Run existing provider regression suite
+        run: >-
+          python -B -m pytest -q -p no:cacheprovider
           backend/tests/test_m4100_orders_pix_ci.py
           backend/tests/test_m3500_mp_pix_provider_ports_ci.py
           backend/tests/test_m2800_oci_mp_connectors_ci.py
