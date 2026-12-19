@@ -100,6 +100,9 @@ _INVOKER_FUNCTIONS = frozenset({
     "fr_v23_plan_change_immutable()",
     "fr_v23_upgrade_review_immutable()",
 })
+# Exact grants installed only by the disposable PG18 fixture; Oracle expects none for invokers.
+_CI_OWNER_EXECUTE = frozenset({"fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer)", "fr_v23_capacity_usage(uuid)"})
+_CI_OWNER_NAME = "frcaixinha_pg18_v23_owner_ci"
 _EXPECTED_CONFIG = ("search_path=pg_catalog, pg_temp",)
 _READ_SQL_FUNCTIONS = frozenset(signature.split("(", 1)[0] for signature in READ_EXECUTE)
 
@@ -224,7 +227,7 @@ def normalize_signature(value: object) -> str:
     return value
 
 
-def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name="frc_ai_v23_owner") -> None:
+def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name="frc_ai_v23_owner", disposable_ci=False) -> None:
     """Validate every installed V2.3 body and the narrow read execution ACL."""
     try:
         observed = {}
@@ -237,6 +240,8 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
                 raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
             observed[signature] = row
 
+        if type(disposable_ci) is not bool or (disposable_ci and owner_name != _CI_OWNER_NAME):
+            raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
         if set(observed) != set(EXPECTED_V23_DEFINITIONS):
             raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
         for signature, digest in EXPECTED_V23_DEFINITIONS.items():
@@ -246,12 +251,13 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
             expected_owner = "frc_ai_owner" if signature in _INVOKER_FUNCTIONS else owner_name
             expected_definer = signature not in _INVOKER_FUNCTIONS
             expected_execute = signature in READ_EXECUTE
+            expected_owner_execute = expected_definer or (disposable_ci and signature in _CI_OWNER_EXECUTE)
             if (row["owner_name"] != expected_owner
                     or row["security_definer"] is not expected_definer
                     or tuple(row["function_config"] or ()) != _EXPECTED_CONFIG
                     or row["app_execute"] is not expected_execute
                     or row["public_execute"] is not False
-                    or row["v23_owner_execute"] is not expected_definer):
+                    or row["v23_owner_execute"] is not expected_owner_execute):
                 raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
             if expected_definer and (
                 row["owner_can_login"] is not False
@@ -314,8 +320,12 @@ WHERE n.nspname='public' AND p.proname='digest'
 ORDER BY signature
 """
 
-async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", relation_owner="frc_ai_owner") -> None:
+async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", relation_owner="frc_ai_owner", disposable_ci=False) -> None:
     """Read catalog metadata inside the caller's read-only transaction."""
+    expected_profile = (owner_name, relation_owner)
+    allowed_profile = (("frcaixinha_pg18_v23_owner_ci", "postgres") if disposable_ci else ("frc_ai_v23_owner", "frc_ai_owner"))
+    if type(disposable_ci) is not bool or expected_profile != allowed_profile:
+        raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
     rows = await connection.fetch(
         "SELECT p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')' AS signature, "
         "pg_catalog.pg_get_functiondef(p.oid) AS definition, "
@@ -332,7 +342,7 @@ async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", 
         "JOIN pg_catalog.pg_roles r ON r.oid=p.proowner "
         "WHERE n.nspname='public' AND p.proname LIKE 'fr_v23_%'", owner_name
     )
-    verify_v23_catalog_rows(rows, owner_name=owner_name)
+    verify_v23_catalog_rows(rows, owner_name=owner_name, disposable_ci=disposable_ci)
     helper_rows = await connection.fetch(_PGCRYPTO_DIGEST_SQL)
     verify_pgcrypto_digest_rows(helper_rows, relation_owner=relation_owner)
     relation_rows = await connection.fetch(

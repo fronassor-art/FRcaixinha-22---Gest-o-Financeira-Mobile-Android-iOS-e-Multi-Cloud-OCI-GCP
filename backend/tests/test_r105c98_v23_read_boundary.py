@@ -208,3 +208,51 @@ def test_static_dependency_scan_rejects_unreviewed_public_callable():
     root["definition"] = "SELECT public.rls_is_master()"
     with pytest.raises(boundary.V23ReadAttestationError):
         boundary._read_relation_references(definitions, boundary.EXPECTED_V23_READ_RELATIONS)
+
+def test_disposable_pg18_ci_accepts_only_two_explicit_invoker_owner_grants(monkeypatch):
+    definitions = {
+        "fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer)": "admit helper",
+        "fr_v23_capacity_usage(uuid)": "capacity helper",
+        "fr_v23_read_policy(text,uuid,uuid)": "read function",
+        "fr_v23_approval_source_version()": "source helper",
+    }
+    monkeypatch.setattr(boundary, "EXPECTED_V23_DEFINITIONS", {
+        key: hashlib.sha256(body.encode()).hexdigest() for key, body in definitions.items()
+    })
+    monkeypatch.setattr(boundary, "READ_EXECUTE", frozenset({"fr_v23_read_policy(text,uuid,uuid)"}))
+    monkeypatch.setattr(boundary, "_INVOKER_FUNCTIONS", frozenset({
+        "fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer)",
+        "fr_v23_capacity_usage(uuid)",
+        "fr_v23_approval_source_version()",
+    }))
+    rows = _rows(definitions)
+    rows[2]["owner_name"] = boundary._CI_OWNER_NAME
+    for row in rows:
+        if row["signature"].removeprefix("public.") in boundary._CI_OWNER_EXECUTE:
+            row["v23_owner_execute"] = True
+    boundary.verify_v23_catalog_rows(
+        rows, owner_name=boundary._CI_OWNER_NAME, disposable_ci=True
+    )
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(rows)
+    rows[3]["v23_owner_execute"] = True
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(
+            rows, owner_name=boundary._CI_OWNER_NAME, disposable_ci=True
+        )
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(
+            rows, owner_name="unexpected_ci_owner", disposable_ci=True
+        )
+
+def test_oracle_catalog_rejects_ci_only_invoker_owner_grant(monkeypatch):
+    signature = "fr_v23_approval_source_version()"
+    definition = "reviewed Oracle invoker helper"
+    monkeypatch.setattr(boundary, "EXPECTED_V23_DEFINITIONS", {signature: hashlib.sha256(definition.encode()).hexdigest()})
+    monkeypatch.setattr(boundary, "READ_EXECUTE", frozenset())
+    monkeypatch.setattr(boundary, "_INVOKER_FUNCTIONS", frozenset({signature}))
+    rows = _rows({signature: definition})
+    boundary.verify_v23_catalog_rows(rows)
+    rows[0]["v23_owner_execute"] = True
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(rows)

@@ -283,6 +283,7 @@ class V23ReadTransaction:
                         conn,
                         owner_name=("frcaixinha_pg18_v23_owner_ci" if ci_catalog else "frc_ai_v23_owner"),
                         relation_owner=("postgres" if ci_catalog else "frc_ai_owner"),
+                        disposable_ci=ci_catalog,
                     )
                     row = await conn.fetchrow(statement, *args)
                     if row is None:

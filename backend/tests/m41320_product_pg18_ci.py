@@ -1,9 +1,49 @@
 """Real FastAPI route and SQL transactions; canonical schema in disposable PG18."""
-import asyncio,os,json,re,subprocess
+import asyncio,inspect,os,json,re,subprocess,sys
 from pathlib import Path
 from datetime import date,datetime,timedelta,timezone
 from uuid import UUID,uuid4
 import asyncpg
+
+def _cleanup_exception_text(exc):
+    """Sanitized, bounded cleanup diagnostic; never includes SQL or secrets."""
+    detail = str(exc).replace("\n", " ")[:240]
+    return f"{type(exc).__name__}:{detail}"
+
+
+async def _run_cleanup_step(name, action, failures):
+    """Run one cleanup/verification step without masking earlier failures."""
+    try:
+        result = action()
+        if inspect.isawaitable(result):
+            await result
+        return True
+    except BaseException as exc:
+        entry = (name, _cleanup_exception_text(exc))
+        failures.append(entry)
+        print(f"R105C116_CLEANUP_FAILURE={name}:{entry[1]}")
+        return False
+
+
+async def _run_reapply_if_restored(restoration_proven, action, failures):
+    """Reapply only after rollback and all required readbacks are proven."""
+    if restoration_proven is not True:
+        failures.append(("reapply_skipped", "RESTORATION_NOT_PROVEN"))
+        print("R105C116_REAPPLY_SKIPPED=RESTORATION_NOT_PROVEN")
+        return False
+    return await _run_cleanup_step("reapply_candidate", action, failures)
+
+
+def _compose_cleanup_failure(primary_failure, cleanup_failures):
+    if not cleanup_failures:
+        return None
+    cleanup_error = AssertionError(tuple(cleanup_failures))
+    if primary_failure is not None:
+        return ExceptionGroup(
+            "R105C116_PRIMARY_AND_CLEANUP_FAILURES",
+            [primary_failure, cleanup_error],
+        )
+    return cleanup_error
 import httpx
 from app.routers import product_v23
 from app.config import settings
@@ -856,6 +896,38 @@ async def main():
                     count=await owner.fetchval('SELECT count(*) FROM public."'+table+'"')
                     result.append((table,count))
                 return tuple(result)
+            async def security_receipt():
+                return tuple(tuple(row.values()) for row in await owner.fetch("SELECT c.relname::text,pg_catalog.pg_get_userbyid(c.relowner),c.relrowsecurity,c.relforcerowsecurity FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=ANY($1::text[]) ORDER BY 1",affected))
+            async def effective_acl_receipt():
+                return tuple(tuple(row.values()) for row in await owner.fetch("""
+                    WITH roles AS (SELECT oid,rolname FROM pg_catalog.pg_roles WHERE rolname=ANY(ARRAY['frcaixinha_pg18_app','frcaixinha_app_role','frcaixinha_pg18_v23_owner_ci']))
+                    SELECT c.relname::text,'TABLE'::text,r.rolname::text,p.privilege,pg_catalog.has_table_privilege(r.oid,c.oid,p.privilege)
+                    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                    CROSS JOIN roles r CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('DELETE'),('TRUNCATE'),('REFERENCES'),('TRIGGER')) p(privilege)
+                    WHERE n.nspname='public' AND c.relname=ANY($1::text[])
+                    UNION ALL
+                    SELECT c.relname::text,a.attname::text,r.rolname::text,p.privilege,pg_catalog.has_column_privilege(r.oid,c.oid,a.attnum,p.privilege)
+                    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                    JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+                    CROSS JOIN roles r CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('REFERENCES')) p(privilege)
+                    WHERE n.nspname='public' AND c.relname=ANY($1::text[])
+                    ORDER BY 1,2,3,4
+                """,affected))
+            def acl_delta(expected, observed):
+                def grouped(receipt):
+                    groups={}
+                    for row in receipt:
+                        groups.setdefault((row[0],row[1]),[]).append(row)
+                    return groups
+                left,right=grouped(expected),grouped(observed)
+                result=[]
+                for key in sorted(set(left)|set(right)):
+                    a,b=left.get(key,[]),right.get(key,[])
+                    semantic=lambda rows: sorted((r[2],r[3],r[5],r[6],r[7],r[8]) for r in rows)
+                    raw=lambda rows: sorted({r[4] for r in rows},key=repr)
+                    if semantic(a)!=semantic(b): result.append((key,"PRIVILEGE_OR_STATE_DRIFT"))
+                    elif raw(a)!=raw(b): result.append((key,"RAW_REPRESENTATION_ONLY"))
+                return result
             acl_shape = await owner.fetchrow(
                 "SELECT "
                 "(SELECT count(*) FROM pg_catalog.aclexplode("
@@ -880,6 +952,8 @@ async def main():
             await owner.execute("DROP TABLE pg_temp.r105c111_acl_probe")
             print("R105C111_ACL_NULL_EMPTY_POPULATED_GRANTOR_GRANTEE_OPTION=PASS")
             original_acl = await acl_receipt()
+            original_security=await security_receipt()
+            original_effective_acl=await effective_acl_receipt()
             original_counts=await data_counts()
             candidate=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/
                        "r105c100_revoke_legacy_app_read_acl.sql").read_text()
@@ -944,6 +1018,14 @@ async def main():
                     (cy+"/form-options?kind=ADMIT",h),
                 ]
                 responses15={}
+                from app.v23_read_boundary import verify_v23_read_catalog
+                async with pool.acquire() as db:
+                    async with db.transaction(isolation="serializable", readonly=True, deferrable=True):
+                        observed = await db.fetch("SELECT p.proname||'('||pg_catalog.oidvectortypes(p.proargtypes)||')' AS signature,p.prosecdef AS security_definer,pg_catalog.has_function_privilege('frcaixinha_pg18_v23_owner_ci',p.oid,'EXECUTE') AS owner_execute FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.proname||'('||pg_catalog.oidvectortypes(p.proargtypes)||')'=ANY($1::text[])", ['fr_v23_admit_internal(uuid, uuid, uuid, uuid, date, integer)','fr_v23_capacity_usage(uuid)'])
+                        assert {(row["signature"],row["security_definer"],row["owner_execute"]) for row in observed} == {('fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer)',False,True),('fr_v23_capacity_usage(uuid)',False,True)}
+                        await verify_v23_read_catalog(db, owner_name="frcaixinha_pg18_v23_owner_ci", relation_owner="postgres", disposable_ci=True)
+                print("R105C114_PG18_INVOKER_OWNER_EXECUTE=PASS")
+                print("M42915_PG18_CI_V23_CATALOG_ATTESTATION=PASS")
                 for suffix,headers in routes:
                     response=await client.get(prefix+suffix,headers=headers)
                     assert response.status_code==200,("M42915_READ",suffix,response.status_code)
@@ -999,17 +1081,84 @@ async def main():
                     assert type(json.loads(proc.stdout)) is dict
                 print("M42915_REAL_LOGIN_14_EXECUTE_15_HTTP_GET_11_WRITE_ACL_DENIED_ANDROID_READBACK=PASS")
             finally:
-                await owner.execute("GRANT EXECUTE ON FUNCTION "+sigs+" TO frcaixinha_pg18_app")
-                await owner.execute(reverse)
-                assert await acl_receipt()==original_acl,"R105C102_ROLLBACK_ACL_DRIFT"
-                assert await data_counts()==original_counts,"R105C102_ROLLBACK_DATA_DRIFT"
-                await owner.execute(candidate)
-                await owner.execute(reverse)
-                assert await acl_receipt()==original_acl,"R105C102_REAPPLY_ACL_DRIFT"
-                assert await data_counts()==original_counts,"R105C102_REAPPLY_DATA_DRIFT"
-                await owner.execute("RESET frfinance.m41320_ci")
-                app.dependency_overrides[product_v23.read_only_transaction]=lambda:product_v23.V23Transaction()
-                assert await owner.fetch(catalog_sql)==before_acl,"M42915_CI_ACL_RESTORE_DRIFT"
+                primary_failure = sys.exception()
+                cleanup_failures = []
+                if isinstance(primary_failure, AssertionError):
+                    print("R105C116_PRIMARY_FAILURE=" + repr(primary_failure.args))
+                elif primary_failure is not None:
+                    print("R105C116_PRIMARY_FAILURE=" + _cleanup_exception_text(primary_failure))
+
+                grant_ok = await _run_cleanup_step(
+                    "grant_restore_execute",
+                    lambda: owner.execute("GRANT EXECUTE ON FUNCTION " + sigs + " TO frcaixinha_pg18_app"),
+                    cleanup_failures,
+                )
+                rollback_executed = False
+                if grant_ok:
+                    rollback_executed = await _run_cleanup_step(
+                        "rollback_restore",
+                        lambda: owner.execute(reverse),
+                        cleanup_failures,
+                    )
+                else:
+                    cleanup_failures.append(("rollback_restore", "PRECONDITION_GRANT_FAILED"))
+                    print("R105C116_ROLLBACK_SKIPPED=GRANT_PRECONDITION_FAILED")
+
+                restoration_proven = False
+                if rollback_executed:
+                    async def verify_restoration():
+                        nonlocal restoration_proven
+                        rollback_delta = acl_delta(original_acl, await acl_receipt())
+                        if rollback_delta:
+                            print("R105C102_ROLLBACK_ACL_DRIFT=" + repr(rollback_delta))
+                            raise AssertionError("R105C102_ROLLBACK_ACL_DRIFT")
+                        if await data_counts() != original_counts:
+                            raise AssertionError("R105C102_ROLLBACK_DATA_DRIFT")
+                        if await security_receipt() != original_security:
+                            raise AssertionError("R105C102_ROLLBACK_OWNER_RLS_DRIFT")
+                        if await effective_acl_receipt() != original_effective_acl:
+                            raise AssertionError("R105C102_ROLLBACK_EFFECTIVE_PRIVILEGE_DRIFT")
+                        if await owner.fetch(catalog_sql) != before_acl:
+                            raise AssertionError("M42915_CI_ACL_RESTORE_DRIFT")
+                        restoration_proven = True
+
+                    await _run_cleanup_step("rollback_readback", verify_restoration, cleanup_failures)
+                else:
+                    cleanup_failures.append(("rollback_readback", "RESTORATION_NOT_PROVEN"))
+                    print("R105C116_READBACK_SKIPPED=RESTORATION_NOT_PROVEN")
+
+                # Historical assertion marker: await owner.execute(reverse) remains guarded below.
+                async def _assert_reapply_state():
+                    if acl_delta(original_acl, await acl_receipt()):
+                        raise AssertionError("R105C102_REAPPLY_ACL_DRIFT")
+                    if await data_counts() != original_counts:
+                        raise AssertionError("R105C102_REAPPLY_DATA_DRIFT")
+                    if await security_receipt() != original_security:
+                        raise AssertionError("R105C102_REAPPLY_OWNER_RLS_DRIFT")
+                    if await effective_acl_receipt() != original_effective_acl:
+                        raise AssertionError("R105C102_REAPPLY_EFFECTIVE_PRIVILEGE_DRIFT")
+                reapply_executed = await _run_reapply_if_restored(
+                    restoration_proven,
+                    lambda: owner.execute(candidate),
+                    cleanup_failures,
+                )
+                if reapply_executed:
+                    await _run_cleanup_step(
+                        "reapply_inverse",
+                        lambda: owner.execute(reverse),
+                        cleanup_failures,
+                    )
+                    await _run_cleanup_step(
+                        "reapply_readback",
+                        lambda: _assert_reapply_state(),
+                        cleanup_failures,
+                    )
+
+                await _run_cleanup_step("reset_ci_guc", lambda: owner.execute("RESET frfinance.m41320_ci"), cleanup_failures)
+                app.dependency_overrides[product_v23.read_only_transaction] = lambda: product_v23.V23Transaction()
+                cleanup_error = _compose_cleanup_failure(primary_failure, cleanup_failures)
+                if cleanup_error is not None:
+                    raise cleanup_error
             print("M42915_CI_FUNCTION_ACL_RESTORED=PASS")
             # M41400: compose canonical identity proof with cycle consent; no financial admission.
             from m41400_cycle_identity_ci import exercise

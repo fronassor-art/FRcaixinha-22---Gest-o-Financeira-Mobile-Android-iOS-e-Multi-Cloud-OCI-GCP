@@ -166,7 +166,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, onNavigateT
     { name: 'Cotas', value: data.quota_count_visible, icon: Layers3 },
     { name: 'Contribuições', value: data.contribution_count_visible, icon: Wallet },
     { name: 'Empréstimos', value: data.loan_count_visible, icon: TrendingUp },
-    ...(!member ? [{ name: 'Membros', value: data.member_count_visible ?? 0, icon: Users }] : []),
+    { name: 'Membros', value: data.member_count_visible ?? 0, icon: Users },
   ];
   return (
     <section className="space-y-4" aria-label={heading}>
