@@ -923,7 +923,7 @@ async def main():
                 result=[]
                 for key in sorted(set(left)|set(right)):
                     a,b=left.get(key,[]),right.get(key,[])
-                    semantic=lambda rows: sorted((r[2],r[3],r[5],r[6],r[7],r[8]) for r in rows)
+                    semantic=lambda rows: sorted(((r[2],r[3],r[5],r[6],r[7],r[8]) for r in rows), key=repr)
                     raw=lambda rows: sorted({r[4] for r in rows},key=repr)
                     if semantic(a)!=semantic(b): result.append((key,"PRIVILEGE_OR_STATE_DRIFT"))
                     elif raw(a)!=raw(b): result.append((key,"RAW_REPRESENTATION_ONLY"))
@@ -1022,7 +1022,7 @@ async def main():
                 async with pool.acquire() as db:
                     async with db.transaction(isolation="serializable", readonly=True, deferrable=True):
                         observed = await db.fetch("SELECT p.proname||'('||pg_catalog.oidvectortypes(p.proargtypes)||')' AS signature,p.prosecdef AS security_definer,pg_catalog.has_function_privilege('frcaixinha_pg18_v23_owner_ci',p.oid,'EXECUTE') AS owner_execute FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.proname||'('||pg_catalog.oidvectortypes(p.proargtypes)||')'=ANY($1::text[])", ['fr_v23_admit_internal(uuid, uuid, uuid, uuid, date, integer)','fr_v23_capacity_usage(uuid)'])
-                        assert {(row["signature"],row["security_definer"],row["owner_execute"]) for row in observed} == {('fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer)',False,True),('fr_v23_capacity_usage(uuid)',False,True)}
+                        observed_contract={(row["signature"].replace(", ", ","),row["security_definer"],row["owner_execute"]) for row in observed}; assert observed_contract == {("fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer)",False,True),("fr_v23_capacity_usage(uuid)",False,True)}
                         await verify_v23_read_catalog(db, owner_name="frcaixinha_pg18_v23_owner_ci", relation_owner="postgres", disposable_ci=True)
                 print("R105C114_PG18_INVOKER_OWNER_EXECUTE=PASS")
                 print("M42915_PG18_CI_V23_CATALOG_ATTESTATION=PASS")
