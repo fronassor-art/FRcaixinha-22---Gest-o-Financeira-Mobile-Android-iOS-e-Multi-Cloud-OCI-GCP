@@ -873,14 +873,14 @@ async def main():
             )
             async def acl_receipt():
                 return tuple(tuple(row.values()) for row in await owner.fetch("""
-                    SELECT c.relname::text AS rel,NULL::text AS col,c.relacl IS NULL AS acl_is_null,pg_catalog.cardinality(c.relacl) AS acl_cardinality,c.relacl::text AS raw_acl,x.grantee,x.grantor,x.privilege_type,x.is_grantable
+                    SELECT c.relname::text AS rel,NULL::text AS col,c.relacl IS NULL AS acl_is_null,pg_catalog.cardinality(c.relacl) AS acl_cardinality,CASE WHEN c.relacl IS NULL THEN NULL WHEN pg_catalog.cardinality(c.relacl)=0 THEN '{}'::text ELSE (SELECT pg_catalog.string_agg(pg_catalog.format('%s:%s:%s:%s',x.grantee,x.grantor,x.privilege_type,x.is_grantable),',' ORDER BY x.grantee,x.grantor,x.privilege_type,x.is_grantable) FROM pg_catalog.aclexplode(c.relacl) x) END AS raw_acl,x.grantee,x.grantor,x.privilege_type,x.is_grantable
                     FROM pg_catalog.pg_class c
                     JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
                     LEFT JOIN LATERAL pg_catalog.aclexplode(
                       CASE WHEN c.relacl IS NULL THEN pg_catalog.acldefault('r',c.relowner) WHEN pg_catalog.cardinality(c.relacl)>0 THEN c.relacl END) x ON true
                     WHERE n.nspname='public' AND c.relname=ANY($1::text[])
                     UNION ALL
-                    SELECT c.relname::text,a.attname::text,a.attacl IS NULL AS acl_is_null,pg_catalog.cardinality(a.attacl) AS acl_cardinality,a.attacl::text AS raw_acl,x.grantee,x.grantor,x.privilege_type,x.is_grantable
+                    SELECT c.relname::text,a.attname::text,a.attacl IS NULL AS acl_is_null,pg_catalog.cardinality(a.attacl) AS acl_cardinality,CASE WHEN a.attacl IS NULL THEN NULL WHEN pg_catalog.cardinality(a.attacl)=0 THEN '{}'::text ELSE (SELECT pg_catalog.string_agg(pg_catalog.format('%s:%s:%s:%s',x.grantee,x.grantor,x.privilege_type,x.is_grantable),',' ORDER BY x.grantee,x.grantor,x.privilege_type,x.is_grantable) FROM pg_catalog.aclexplode(a.attacl) x) END AS raw_acl,x.grantee,x.grantor,x.privilege_type,x.is_grantable
                     FROM pg_catalog.pg_class c
                     JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
                     JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
@@ -1023,7 +1023,13 @@ async def main():
                     async with db.transaction(isolation="serializable", readonly=True, deferrable=True):
                         observed = await db.fetch("SELECT p.proname||'('||pg_catalog.oidvectortypes(p.proargtypes)||')' AS signature,p.prosecdef AS security_definer,pg_catalog.has_function_privilege('frcaixinha_pg18_v23_owner_ci',p.oid,'EXECUTE') AS owner_execute FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.proname||'('||pg_catalog.oidvectortypes(p.proargtypes)||')'=ANY($1::text[])", ['fr_v23_admit_internal(uuid, uuid, uuid, uuid, date, integer)','fr_v23_capacity_usage(uuid)'])
                         observed_contract={(row["signature"].replace(", ", ","),row["security_definer"],row["owner_execute"]) for row in observed}; assert observed_contract == {("fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer)",False,True),("fr_v23_capacity_usage(uuid)",False,True)}
-                        await verify_v23_read_catalog(db, owner_name="frcaixinha_pg18_v23_owner_ci", relation_owner="postgres", disposable_ci=True)
+                        try:
+                            await verify_v23_read_catalog(db, owner_name="frcaixinha_pg18_v23_owner_ci", relation_owner="postgres", disposable_ci=True)
+                        except Exception:
+                            from app.v23_read_boundary import _RELATION_ATTESTATION_SQL, EXPECTED_V23_READ_RELATIONS, v23_relation_diagnostics
+                            relation_rows = await db.fetch(_RELATION_ATTESTATION_SQL, sorted(EXPECTED_V23_READ_RELATIONS), "frcaixinha_pg18_v23_owner_ci")
+                            print("V23_READ_RELATION_DIAGNOSTIC=" + json.dumps(v23_relation_diagnostics(relation_rows, EXPECTED_V23_READ_RELATIONS, relation_owner="postgres"), sort_keys=True, separators=(",",":")))
+                            raise
                 print("R105C114_PG18_INVOKER_OWNER_EXECUTE=PASS")
                 print("M42915_PG18_CI_V23_CATALOG_ATTESTATION=PASS")
                 for suffix,headers in routes:

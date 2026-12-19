@@ -47,6 +47,23 @@ CANDIDATE_SQL_HISTORICAL = {
 }
 CANDIDATE_CLASSIFICATION = ("CANDIDATE_ONLY", "DO_NOT_APPLY", "OPERATIONAL_AUTHORIZATION_REQUIRED")
 
+# R105C124 member-read candidates are kept in a separate registry so the
+# historical three-file inventory and its frozen manifest remain unchanged.
+MEMBER_CONTRACT_CANDIDATES = ("backend/migrations/candidates/r105c123_member_read_contracts.sql",)
+
+def member_contract_inventory(root=ROOT):
+    """Classify source-only member contracts without making them applicable."""
+    rows = []
+    for path in MEMBER_CONTRACT_CANDIDATES:
+        file = Path(root) / path
+        raw = file.read_bytes()
+        rows.append({"path": path, "sha256": sha256(raw).hexdigest(),
+                     "classification": CANDIDATE_CLASSIFICATION[0],
+                     "application": CANDIDATE_CLASSIFICATION[1],
+                     "prerequisite": CANDIDATE_CLASSIFICATION[2],
+                     "apply_authorized": False})
+    return rows
+
 
 class PlanDenied(ValueError):
     pass

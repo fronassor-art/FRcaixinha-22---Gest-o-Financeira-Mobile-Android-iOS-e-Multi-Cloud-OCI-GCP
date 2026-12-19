@@ -217,6 +217,26 @@ def verify_v23_relation_rows(rows, referenced_relations, *, function_owner="frc_
         raise V23ReadAttestationError("V23_READ_RELATION_INVALID") from None
 
 
+def v23_relation_diagnostics(rows, referenced_relations, *, relation_owner="frc_ai_owner"):
+    """Return bounded relation failure reasons for disposable CI logs only."""
+    observed = {row.get("relation_name"): row for row in rows if isinstance(row, Mapping)}
+    problems = []
+    missing = sorted(EXPECTED_V23_READ_RELATIONS - set(observed))
+    if missing:
+        problems.append({"kind": "missing_expected", "relations": missing})
+    if set(referenced_relations) != EXPECTED_V23_READ_RELATIONS:
+        problems.append({"kind": "reference_set", "referenced": sorted(set(referenced_relations))})
+    for name in sorted(observed, key=lambda value: str(value)):
+        row = observed[name]
+        if not isinstance(name, str) or name not in EXPECTED_V23_READ_RELATIONS:
+            continue
+        checks = {"schema": row.get("schema_name") == "public", "relkind": row.get("relkind") in ("r", "p"), "rls": row.get("rls") is True, "force_rls": row.get("force_rls") is True, "app_table_privileges": not tuple(row.get("app_table_privileges") or ()), "app_column_privilege": row.get("app_column_privilege") is False, "public_privilege": row.get("public_privilege") is False, "owner": row.get("owner_name") == relation_owner, "owner_select": row.get("v23_owner_select") is True, "owner_select_policy": row.get("v23_owner_select_policy") is True, "owner_no_restrictive_filter": row.get("v23_owner_no_restrictive_filter") is True}
+        failed = [key for key, value in checks.items() if not value]
+        if failed:
+            problems.append({"relation": name, "failed": failed})
+    return problems
+
+
 class V23ReadAttestationError(ValueError):
     """Generic rejection; never includes SQL, identities, tokens, or hashes."""
 
