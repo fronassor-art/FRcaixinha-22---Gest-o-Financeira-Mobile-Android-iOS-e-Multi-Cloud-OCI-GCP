@@ -2229,6 +2229,10 @@ jobs:
             END IF;
            END LOOP;
           END $priv$;
+          -- The synthetic definer role may execute only its two admission helpers.
+          -- App login still has no EXECUTE on either helper.
+          GRANT EXECUTE ON FUNCTION public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer),
+           public.fr_v23_capacity_usage(uuid) TO frcaixinha_pg18_v23_owner_ci;
           GRANT SELECT(id,status,is_master,email,email_verified_at,fr_v23_approval_version)
            ON public.users TO frcaixinha_pg18_v23_owner_ci;
           GRANT SELECT(id,user_id,active_tenant_id,active_role,token_hash,revoked_at,expires_at,fr_v23_approval_version)

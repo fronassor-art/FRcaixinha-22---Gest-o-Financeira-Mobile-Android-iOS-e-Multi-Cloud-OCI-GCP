@@ -1,5 +1,5 @@
 """Real FastAPI route and SQL transactions; canonical schema in disposable PG18."""
-import asyncio,os,json,subprocess
+import asyncio,os,json,re,subprocess
 from pathlib import Path
 from datetime import date,datetime,timedelta,timezone
 from uuid import UUID,uuid4
@@ -22,6 +22,27 @@ async def main():
         raise RuntimeError("M42800_ORIGINAL_CI_DSN")
     from app.main import app
     pool=await get_db_pool()
+    # Keep the API 403 mapping while retaining a narrow diagnostic in disposable PG18.
+    # Never include bound arguments, SQL text, exception text, or PL/pgSQL source lines.
+    admission_sql="SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6) AS obligations"
+    admission_errors=[]
+    original_fetchrow=product_v23.V23Transaction.fetchrow
+    async def capture_admission_error(self,statement,*args):
+        try:
+            return await original_fetchrow(self,statement,*args)
+        except asyncpg.PostgresError as exc:
+            if statement==admission_sql and exc.sqlstate=="42501":
+                where=getattr(exc,"where","") or ""
+                match=re.search(r"PL/pgSQL function ([A-Za-z0-9_.(), ]+) line ([0-9]+)",where)
+                source=match.group(1).strip() if match else "UNRESOLVED"
+                if not re.fullmatch(r"[A-Za-z0-9_.(), ]+",source): source="UNRESOLVED"
+                admission_errors.append({"sqlstate":"42501","function":source,
+                    "line":int(match.group(2)) if match else None,
+                    "schema":getattr(exc,"schema_name",None),
+                    "table":getattr(exc,"table_name",None),
+                    "constraint":getattr(exc,"constraint_name",None)})
+            raise
+    product_v23.V23Transaction.fetchrow=capture_admission_error
     async def isolated_ci_release():
         # In-process test override of the release gate only. The real
         # transaction implementation and original routes are NOT overridden.
@@ -69,6 +90,9 @@ async def main():
             cycle=dict(request_id=str(uuid4()),start="2026-12-10",first_due="2026-12-10",last_due="2027-11-10",closing="2027-12-20",quota_cents=5000,admin_bps=1300,late_days=75,late_competences=2,mode="MANUAL",document_id=str(doc))
             async def post(path,body,headers=h,status=200):
                 res=await client.post(prefix+path,json=body,headers=headers)
+                if status==200 and res.status_code==403 and path.endswith("/admissions"):
+                    raise AssertionError(("M42800_ADMISSION_SQL_DENIED",
+                        admission_errors[-1] if admission_errors else "NO_SERVER_DIAGNOSTIC"))
                 assert res.status_code==status,(path,status,res.status_code,res.text)
                 return res.json()
             async def accepted(policy):
