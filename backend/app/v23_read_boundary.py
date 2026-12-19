@@ -196,11 +196,14 @@ def verify_v23_relation_rows(rows, referenced_relations, *, function_owner="frc_
                 or set(referenced_relations)!=EXPECTED_V23_READ_RELATIONS):
             raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
         for name,row in observed.items():
-            if (row["schema_name"]!="public" or row["relkind"] not in ("r","p")
-                    or row["rls"] is not True or row["force_rls"] is not True):
+            if row["schema_name"]!="public" or row["relkind"] not in ("r","p"):
                 raise V23ReadAttestationError("V23_READ_RELATION_INVALID")
-            if name in EXPECTED_V23_READ_RELATIONS and (
-                    tuple(row["app_table_privileges"] or ())
+            if name not in EXPECTED_V23_READ_RELATIONS:
+                # Unrelated public relations are inventory evidence only.
+                # Dependency closure rejects any function reference to them.
+                continue
+            if (row["rls"] is not True or row["force_rls"] is not True
+                    or tuple(row["app_table_privileges"] or ())
                     or row["app_column_privilege"] is not False
                     or row["public_privilege"] is not False
                     or row["owner_name"]!=relation_owner

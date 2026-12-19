@@ -256,3 +256,19 @@ def test_oracle_catalog_rejects_ci_only_invoker_owner_grant(monkeypatch):
     rows[0]["v23_owner_execute"] = True
     with pytest.raises(boundary.V23ReadAttestationError):
         boundary.verify_v23_catalog_rows(rows)
+
+
+def test_relation_boundary_orders_null_and_column_keys_without_type_error():
+    rows = _relation_rows()
+    rows.extend([
+        {**rows[0], "relation_name": "fixture_extra_null_column"},
+        {**rows[0], "relation_name": "fixture_extra_named_column"},
+    ])
+    boundary.verify_v23_relation_rows(rows, boundary.EXPECTED_V23_READ_RELATIONS)
+
+
+def test_relation_boundary_rejects_expected_relation_with_missing_rls():
+    rows = _relation_rows()
+    rows[0]["rls"] = False
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_relation_rows(rows, boundary.EXPECTED_V23_READ_RELATIONS)

@@ -921,7 +921,7 @@ async def main():
                     return groups
                 left,right=grouped(expected),grouped(observed)
                 result=[]
-                for key in sorted(set(left)|set(right)):
+                for key in sorted(set(left)|set(right), key=lambda value: (value[0], value[1] is not None, value[1] or "")):
                     a,b=left.get(key,[]),right.get(key,[])
                     semantic=lambda rows: sorted(((r[2],r[3],r[5],r[6],r[7],r[8]) for r in rows), key=repr)
                     raw=lambda rows: sorted({r[4] for r in rows},key=repr)
