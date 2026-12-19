@@ -1,0 +1,9 @@
+# FR Finance M42030 — vínculo de resposta Vault e custódia (NO-GO)
+
+Base ddcf7c105720fdf88f3f9dd8f7c28a6d228f6575, M42020 CI 146/146, geral 7/7, OCI 136/136 e M40600/M40941 confirmados pelo operador. Caderno Mestre e Contrato Técnico Mestre V2.3, 1.3/13.1/13.6 e segregação de credenciais; CP26-0022/0076/0274/0275; issue #5. Preservar 330 IDs/2310 etapas.
+
+## Entrega
+Corrigida a fronteira existente oci_secret_bridge.py, usada pelo servidor staging M3000: status HTTP 200 inteiro, ID exato do segredo solicitado, versão positiva inteira, estágio CURRENT obrigatório (LATEST coexistente permitido), tipo BASE64 explícito e codificação canônica. Metadado ausente, resposta de outra referência, estado incompatível, conteúdo inválido ou erro de objeto/provedor falham fechados, sem valor ou identificador no erro. Uma única chamada no nível do adaptador, sem fallback. Não altera o contrato de SecretValue nem a resolução tenant-side; não muda o adaptador de envelope M26900 com versão fixada. A política conservadora de estágios deve ser confirmada no SDK real, sem relaxamento silencioso.
+
+## Testes e aceite
+Suíte M2800 atualizada para metadados explícitos e casos adversariais, inclusive chamadas paralelas com referências distintas; fixture M3000 alinhada à resposta real esperada. CP26-0275 -> adaptador -> testes M2800/M3000 -> SHA/run -> identidade do host, inventário IAM/Vault e testes positivos/negativos independentes na VM autorizada -> aceite humano. Não comprova IAM efetivo, autorização do tenant, versão imutável para CURRENT, prevenção de revogação concorrente, custódia de chaves financeiras ou isolamento do runtime. Não cria SDK/role/segredo, não lê Vault real nem original PG, não altera SQL ou flags. M40840/M40930, issue #5 e PRODUCTION=BLOCKED preservados; PIX_REAL/PAGAMENTOS_REAIS/ATIVACAO_REAL/comunicações reais OFF.

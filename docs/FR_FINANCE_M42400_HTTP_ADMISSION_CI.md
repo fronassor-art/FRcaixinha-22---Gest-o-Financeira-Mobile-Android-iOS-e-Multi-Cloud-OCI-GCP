@@ -1,0 +1,11 @@
+# M42400 — bounded admission for isolated HTTP session candidate
+
+Baseline 07cd8f2d8fa06d274964c44b6730fb384c7c2573. CTM/CM V2.3 §§2.9, 3.1-A.1, 13.1–2; CP26-0019/0061/0067/0074/0263; issue #5. AT-47 applicability remains undecided. No matrix promotion.
+
+Adds a factory-only ASGI wrapper around M42390, never mounted in the operational API. Five fixed lanes, bounded rolling admission histories and concurrency slots, monotonic clock, generic 429/no-store with Retry-After, no attacker-selected identity/IP/proxy quota keys, independent logout lane, bounded 4096-byte prebuffer and total body deadline. Slots released on rejection, disconnect and downstream completion; no downstream timeout that knowingly abandons a DB worker. Existing M42390 authentication, nonce and SQL transaction controls unchanged. Test thresholds are synthetic, not production configuration.
+
+Tests cover rolling boundary, concurrent admission, clock regression, spoofed headers, malformed and oversized body, total deadline, disconnect, failure cleanup, gate, reserved logout, and PG18 integrated login/context/logout under exhausted login lane. CI evidence pending. No operational SQL, role, runtime route, service, or financial effect. Process-local quotas are not distributed or perimeter DDoS protection; per-account authenticated abuse policy, worker-wide admission, trusted ingress, TLS, device custody, GUC/ACL and independent staging remain open. Flags OFF; PRODUCTION=BLOCKED.
+
+## M42401 correction (M42400 CI failure)
+
+Push run 46282479053 and PR run 46282488106 both failed the newly added lifecycle assertion: a successful login consumes one identity-wide password attempt, as already established by M42380. The corrected test asserts zero before login, exactly one afterward, and no further budget, challenge claim or session mutation for malformed or throttled requests. It uses a fresh signed server challenge to prove 429 precedes redemption, then advances only the synthetic admission clock and verifies single redemption, no replay, continued revocation of the old session and valid context for the new one. Existing gates, password policy, SQL and implementation remain unchanged. New CI evidence pending.

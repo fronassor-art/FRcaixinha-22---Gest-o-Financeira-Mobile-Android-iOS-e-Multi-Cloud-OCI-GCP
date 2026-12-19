@@ -1,0 +1,217 @@
+import asyncio
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi import HTTPException
+
+from backend.app import v23_transaction as transaction
+
+
+def _dsn():
+    return "postgresql://frc_ai_app:unit-test-only@127.0.0.1:5433/frcaixinha_aistudio_dev"
+
+
+def _env(dsn):
+    return {
+        "DATABASE_URL": dsn,
+        "ENVIRONMENT": "homologation",
+        "PIX_REAL": "OFF",
+        "PAGAMENTOS_REAIS": "OFF",
+        "ATIVACAO_REAL": "OFF",
+    }
+
+
+def test_r105c98_read_binding_accepts_only_existing_app_target():
+    dsn = _dsn()
+    assert transaction._read_executor_binding(dsn, _env(dsn)) == dsn
+    for changed in (
+        {"DATABASE_URL": dsn.replace("frc_ai_app", "frc_ai_owner")},
+        {"DATABASE_URL": dsn.replace("5433", "5432")},
+        {"ENVIRONMENT": "production"},
+        {"PIX_REAL": "ON"},
+        {"PAGAMENTOS_REAIS": "ON"},
+        {"ATIVACAO_REAL": "ON"},
+        {"GITHUB_ACTIONS": "true"},
+        {"FRCAIXINHA_CI_ISOLATED": "1"},
+    ):
+        env = _env(dsn)
+        env.update(changed)
+        with pytest.raises(HTTPException) as error:
+            transaction._read_executor_binding(dsn, env)
+        assert error.value.status_code == 503
+        assert "unit-test-only" not in str(error.value.detail)
+
+
+def test_read_transaction_is_serializable_readonly_and_catalog_attested(monkeypatch):
+    dsn = _dsn()
+    monkeypatch.setattr(transaction.settings, "DATABASE_URL", dsn)
+    monkeypatch.setattr(transaction.os, "environ", _env(dsn))
+
+    class Tx:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class Connection:
+        def __init__(self):
+            self.transaction_kwargs = None
+            self.fetchval_calls = []
+            self.fetchrow_calls = []
+
+        def transaction(self, **kwargs):
+            self.transaction_kwargs = kwargs
+            return Tx(**kwargs)
+
+        async def fetchval(self, statement, *args):
+            self.fetchval_calls.append((statement, args))
+            return True
+
+        async def fetchrow(self, statement, *args):
+            self.fetchrow_calls.append((statement, args))
+            return {"ok": True}
+
+    class Acquire:
+        def __init__(self, conn):
+            self.conn = conn
+
+        async def __aenter__(self):
+            return self.conn
+
+        async def __aexit__(self, *args):
+            return False
+
+    class Pool:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def acquire(self):
+            return Acquire(self.conn)
+
+    conn = Connection()
+    catalog_calls = []
+
+    async def get_pool():
+        return Pool(conn)
+
+    async def verify_catalog(connection, **kwargs):
+        catalog_calls.append((connection, kwargs))
+
+    monkeypatch.setattr(transaction, "get_db_pool", get_pool)
+    monkeypatch.setattr(transaction, "verify_v23_read_catalog", verify_catalog)
+    statement = next(s for s in transaction.V23_READ_STATEMENTS if "fr_v23_workspace" in s)
+    args = ("a" * 64, uuid4(), uuid4(), 0)
+    result = asyncio.run(transaction.V23ReadTransaction().fetchrow(statement, *args))
+
+    assert result == {"ok": True}
+    assert conn.transaction_kwargs == {
+        "isolation": "serializable", "readonly": True, "deferrable": True,
+    }
+    assert conn.fetchval_calls == [(
+        transaction._READ_EXECUTOR_IDENTITY,
+        ("frc_ai_app", "frcaixinha_aistudio_dev", 5433),
+    )]
+    assert catalog_calls == [(conn, {"owner_name": "frc_ai_v23_owner", "relation_owner": "frc_ai_owner", "disposable_ci": False})]
+    assert conn.fetchrow_calls == [(statement, args)]
+
+
+def test_read_transaction_rejects_mutation_identity_failure_and_reuse(monkeypatch):
+    tx = transaction.V23ReadTransaction()
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(tx.fetchrow("DELETE FROM public.contributions", "x", uuid4()))
+    assert error.value.status_code == 503
+
+    dsn = _dsn()
+    monkeypatch.setattr(transaction.settings, "DATABASE_URL", dsn)
+    monkeypatch.setattr(transaction.os, "environ", _env(dsn))
+
+    class Tx:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+
+    class Conn:
+        fetched = False
+        def transaction(self, **kwargs):
+            assert kwargs == {"isolation": "serializable", "readonly": True, "deferrable": True}
+            return Tx()
+        async def fetchval(self, statement, *args): return False
+        async def fetchrow(self, *args):
+            self.fetched = True
+            raise AssertionError("data query ran after identity rejection")
+
+    class Acquire:
+        async def __aenter__(self): return conn
+        async def __aexit__(self, *args): return False
+
+    class Pool:
+        def acquire(self): return Acquire()
+
+    conn = Conn()
+    async def get_pool(): return Pool()
+    monkeypatch.setattr(transaction, "get_db_pool", get_pool)
+    fresh = transaction.V23ReadTransaction()
+    statement = next(s for s in transaction.V23_READ_STATEMENTS if "fr_v23_workspace" in s)
+    args = ("a" * 64, uuid4(), uuid4(), 0)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(fresh.fetchrow(statement, *args))
+    assert error.value.status_code == 503
+    assert conn.fetched is False
+    with pytest.raises(HTTPException):
+        asyncio.run(fresh.fetchrow(statement, *args))
+
+
+@pytest.mark.parametrize("args", [
+    (), ("a" * 64,), (object(), uuid4(), uuid4(), 0),
+    ("a" * 64, uuid4(), uuid4(), True),
+    ("a" * 64, UUID(int=0), uuid4(), 0),
+    ("a" * 64, uuid4(), uuid4(), 0, "extra"),
+])
+def test_read_transaction_rejects_malformed_argument_shapes_before_connection(args):
+    statement = next(s for s in transaction.V23_READ_STATEMENTS if "fr_v23_workspace" in s)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(transaction.V23ReadTransaction().fetchrow(statement, *args))
+    assert error.value.status_code == 503
+    assert error.value.detail == "Authenticated read not registered."
+
+
+def test_read_argument_signature_rejects_datetime_for_date_and_accepts_date():
+    statement = next(s for s in transaction.V23_READ_STATEMENTS if "fr_v23_contribution_position" in s)
+    base = ("a" * 64, uuid4(), uuid4(), uuid4())
+    assert not transaction._valid_call_shape(statement, (*base, __import__("datetime").datetime(2026, 12, 1)), read_only=True)
+    assert transaction._valid_call_shape(statement, (*base, __import__("datetime").date(2026, 12, 1)), read_only=True)
+
+
+@pytest.mark.parametrize("statement,args", [
+    ("SELECT public.fr_v23_cycle($1)", ()),
+    ("SELECT public.fr_v23_cycle($1,$2)", ("a" * 64, uuid4())),
+    ("SELECT public.fr_v23_record($1,$2)", ("a" * 64, uuid4())),
+])
+def test_legacy_transaction_rejects_malformed_calls_without_index_error(statement, args):
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(transaction.V23Transaction().fetchrow(statement, *args))
+    assert error.value.status_code == 503
+    assert error.value.detail == "Operação transacional não registrada."
+
+
+def test_read_binding_allows_only_exact_disposable_pg18_ci_target():
+    dsn = "postgresql://frcaixinha_pg18_app:ci-test-only@127.0.0.1:5432/frcaixinha_ci"
+    env = {
+        "DATABASE_URL": dsn, "ENVIRONMENT": "development",
+        "GITHUB_ACTIONS": "true", "FRCAIXINHA_CI_ISOLATED": "1",
+        "PIX_REAL": "OFF", "PAGAMENTOS_REAIS": "OFF", "ATIVACAO_REAL": "OFF",
+    }
+    assert transaction._read_executor_binding(dsn, env) == dsn
+    for changed in (
+        {"DATABASE_URL": dsn.replace("5432", "5433")},
+        {"GITHUB_ACTIONS": "false"},
+        {"FRCAIXINHA_CI_ISOLATED": "0"},
+        {"FRCAIXINHA_TERMUX_LOCAL_API": "1"},
+        {"PIX_REAL": "ON"},
+    ):
+        altered = dict(env, **changed)
+        with pytest.raises(HTTPException):
+            transaction._read_executor_binding(dsn, altered)

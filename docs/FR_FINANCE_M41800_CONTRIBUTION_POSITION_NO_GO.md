@@ -1,0 +1,9 @@
+# M41800 — Posição de contribuições e limites independentes (NO-GO)
+
+Base 8f870b891cc0e486f054a60df634d312d6db4c5a; M41700 sincronizado pelo operador, 146/146 CI, M40941 PASS_SOURCE_ONLY_NO_GO. CM-14/CM-15, CTM-17: evidência candidata, não aceite de produção. Preserva 330 IDs/2310 etapas e divergências de política sem resolução implícita.
+
+Novo GET por tenant/ciclo/vínculo, autorizado pelo ator e admissão canônicos, com mutex transacional existente. Conta contribuições vencidas e não quitadas, centavos restantes, recibos pendentes de conferência separados, maior atraso e competências distintas/maior sequência consecutiva. Usa limites congelados na política, não substitui um limite pelo outro nem determina sanção, rateio, saída, juros ou crédito. Data explícita limitada ao ciclo: comparação com os saldos documentados ATUAIS, nunca reconstrução histórica. Data do próprio vencimento não é atraso. Não fixa percentual/piso ou altera convenções de pagamento.
+
+SQL exclusivo backend/tests/sql/m41320_v23_candidate_ci_only.sql com guard PG18 CI descartável já existente; sem DDL autoritativo, tabela nova ou migração operacional. Readback TypeScript valida escopo, política, data, valores, limites e flags. Tela Android usa somente GET, sem fallback ou gravação. Testes candidatos: antes do vencimento, 1 dia, 60 dias/3 competências versus limites 75/2 do fixture, limite exato, pagamento parcial, pendência, estorno, outro ciclo/tenant/membro, data inválida, validação mobile e HTTP503 padrão. Evidência final exige CI no SHA exato.
+
+Capital-Dias, fechamento, despesas, quitação antecipada, saída e conciliação real ainda exigem integração canônica e decisões aplicáveis. Issue #5, custódia e executor real não resolvidos. PIX_REAL/PAGAMENTOS_REAIS/ATIVACAO_REAL/comunicações OFF, M40840 NO_GO, M40930 HTTP503, PRODUCTION BLOCKED. Nenhuma autorização para executar SQL no banco original.
