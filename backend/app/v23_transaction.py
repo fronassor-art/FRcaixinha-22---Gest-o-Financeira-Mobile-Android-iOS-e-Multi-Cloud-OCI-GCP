@@ -178,6 +178,15 @@ _READ_SIGNATURE_BY_NAME = {
 }
 _READ_ARGUMENT_TYPES = {"text": str, "uuid": UUID, "integer": int, "date": date}
 
+
+def _ci_read_diagnostic(stage, exc=None):
+    """Emit only a stage and exception class/SQLSTATE in isolated CI logs."""
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("FRCAIXINHA_CI_ISOLATED") != "1":
+        return
+    code = getattr(exc, "sqlstate", None) if exc is not None else None
+    kind = type(exc).__name__ if exc is not None else None
+    print(f"R105C127_READ_STAGE={{\"stage\":\"{stage}\",\"exception\":{kind!r},\"sqlstate\":{code!r}}}", flush=True)
+
 def _valid_call_shape(statement, args, *, read_only):
     """Validate count and scalar structure before indexing any argument."""
     expected = PRODUCT_SQL.get(statement) if type(statement) is str else None
@@ -252,6 +261,15 @@ _READ_EXECUTOR_IDENTITY = """SELECT current_user=session_user
     AND pg_catalog.current_setting('server_version_num')::int BETWEEN 180000 AND 189999
     FROM pg_catalog.pg_roles r WHERE r.rolname=current_user"""
 
+# Docker CI uses a private bridge address; it must remain non-null and bound
+# to the exact CI DSN, while loopback remains mandatory for the Oracle binding.
+_READ_EXECUTOR_IDENTITY_CI = _READ_EXECUTOR_IDENTITY.replace(
+    "    AND pg_catalog.host(pg_catalog.inet_server_addr())='127.0.0.1'\n"
+    "    AND pg_catalog.host(pg_catalog.inet_client_addr())='127.0.0.1'\n",
+    "    AND pg_catalog.inet_server_addr() IS NOT NULL\n"
+    "    AND pg_catalog.inet_client_addr() IS NOT NULL\n",
+)
+
 
 class V23ReadTransaction:
     """Single existing SQL read projection in a pinned read-only PG18 transaction."""
@@ -263,37 +281,62 @@ class V23ReadTransaction:
         if (self._used or type(statement) is not str
                 or statement not in V23_READ_STATEMENTS
                 or not _valid_call_shape(statement, args, read_only=True)):
+            _ci_read_diagnostic("shape")
             raise HTTPException(503, "Authenticated read not registered.")
         self._used = True
         try:
             dsn = settings.DATABASE_URL
-            binding = _read_executor_binding(dsn, dict(os.environ))
+            try:
+                binding = _read_executor_binding(dsn, dict(os.environ))
+            except Exception as exc:
+                _ci_read_diagnostic("binding", exc)
+                raise
+            env = dict(os.environ)
+            ci_catalog = (env.get("GITHUB_ACTIONS") == "true"
+                          and env.get("FRCAIXINHA_CI_ISOLATED") == "1")
             pool = await get_db_pool()
             async with pool.acquire() as conn:
                 async with conn.transaction(isolation="serializable", readonly=True, deferrable=True):
                     parsed = urlsplit(binding)
                     identity_args = (parsed.username, parsed.path[1:], parsed.port)
-                    if (_read_executor_binding(settings.DATABASE_URL, dict(os.environ)) != binding
-                            or await conn.fetchval(_READ_EXECUTOR_IDENTITY, *identity_args) is not True):
+                    identity_sql = _READ_EXECUTOR_IDENTITY_CI if ci_catalog else _READ_EXECUTOR_IDENTITY
+                    try:
+                        identity_ok = (_read_executor_binding(settings.DATABASE_URL, env) == binding
+                                       and await conn.fetchval(identity_sql, *identity_args) is True)
+                    except Exception as exc:
+                        _ci_read_diagnostic("identity", exc)
+                        raise
+                    if not identity_ok:
+                        _ci_read_diagnostic("identity_false")
                         _executor_denied()
                     env = dict(os.environ)
                     ci_catalog = (env.get("GITHUB_ACTIONS") == "true"
                                   and env.get("FRCAIXINHA_CI_ISOLATED") == "1")
-                    await verify_v23_read_catalog(
-                        conn,
-                        owner_name=("frcaixinha_pg18_v23_owner_ci" if ci_catalog else "frc_ai_v23_owner"),
-                        relation_owner=("postgres" if ci_catalog else "frc_ai_owner"),
-                        disposable_ci=ci_catalog,
-                    )
-                    row = await conn.fetchrow(statement, *args)
+                    try:
+                        await verify_v23_read_catalog(
+                            conn,
+                            owner_name=("frcaixinha_pg18_v23_owner_ci" if ci_catalog else "frc_ai_v23_owner"),
+                            relation_owner=("postgres" if ci_catalog else "frc_ai_owner"),
+                            disposable_ci=ci_catalog,
+                        )
+                    except Exception as exc:
+                        _ci_read_diagnostic("attestation", exc)
+                        raise
+                    try:
+                        row = await conn.fetchrow(statement, *args)
+                    except Exception as exc:
+                        _ci_read_diagnostic("sql", exc)
+                        raise
                     if row is None:
+                        _ci_read_diagnostic("empty_readback")
                         raise HTTPException(503, "Authenticated read unavailable.")
                 return row
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
             raise
         except HTTPException:
             raise
-        except (RuntimeError, ValueError, TypeError, AttributeError):
+        except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+            _ci_read_diagnostic("readback_or_runtime", exc)
             raise HTTPException(503, "Authenticated read unavailable.") from None
 
 class V23Transaction:
@@ -310,17 +353,35 @@ class V23Transaction:
                 or not _valid_call_shape(statement, args, read_only=False)):
             raise HTTPException(503, "Operação transacional não registrada.")
         try:
-            binding = _executor_binding(settings.DATABASE_URL, dict(os.environ))
+            try:
+                binding = _executor_binding(settings.DATABASE_URL, dict(os.environ))
+            except Exception as exc:
+                _ci_read_diagnostic("transaction_binding", exc)
+                raise
             pool = await get_db_pool()
             async with pool.acquire() as conn:
                 async with conn.transaction(isolation="read_committed"):
                     # Validate the authenticated SQL identity before the product
                     # call, inside the exact transaction and without SET ROLE.
-                    if (_executor_binding(settings.DATABASE_URL, dict(os.environ)) != binding
-                            or await conn.fetchval(_EXECUTOR_IDENTITY, *binding) is not True):
+                    try:
+                        identity_ok = (_executor_binding(settings.DATABASE_URL, dict(os.environ)) == binding
+                                       and await conn.fetchval(_EXECUTOR_IDENTITY, *binding) is True)
+                    except Exception as exc:
+                        _ci_read_diagnostic("transaction_identity", exc)
+                        raise
+                    if not identity_ok:
+                        _ci_read_diagnostic("transaction_identity_false")
                         _executor_denied()
-                    row = await conn.fetchrow(statement, *args)
-                    _check_financial_ack(statement, args, row)
+                    try:
+                        row = await conn.fetchrow(statement, *args)
+                    except Exception as exc:
+                        _ci_read_diagnostic("transaction_sql", exc)
+                        raise
+                    try:
+                        _check_financial_ack(statement, args, row)
+                    except Exception as exc:
+                        _ci_read_diagnostic("transaction_ack", exc)
+                        raise
                 # asyncpg commits here, before response serialization.
                 return row
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):

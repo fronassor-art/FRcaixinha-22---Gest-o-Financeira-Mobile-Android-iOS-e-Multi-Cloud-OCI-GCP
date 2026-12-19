@@ -35,6 +35,15 @@ class PrivateProductRoute(APIRoute):
 router=APIRouter(prefix="/tenants/{tenant_id}/v23",tags=["FR Finance V2.3"],
                  route_class=PrivateProductRoute)
 
+def _ci_route_diagnostic(stage, exc=None):
+    """Log only a sanitized stage for the disposable CI harness."""
+    import os
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("FRCAIXINHA_CI_ISOLATED") != "1":
+        return
+    code = getattr(exc, "sqlstate", None) if exc is not None else None
+    kind = type(exc).__name__ if exc is not None else None
+    print(f"R105C127_ROUTE_STAGE={{\"stage\":\"{stage}\",\"exception\":{kind!r},\"sqlstate\":{code!r}}}", flush=True)
+
 async def unreleased_transaction(_release=Depends(require_v23_runtime_release)):
     # The original application owns the pool and commits each SQL operation.
     # No pool is acquired while the release gate denies execution.
@@ -129,6 +138,7 @@ async def call(operation):
     try:
         result=await operation
     except asyncpg.PostgresError as exc:
+        _ci_route_diagnostic("sql_error", exc)
         if exc.sqlstate=="42501": raise HTTPException(403,"Operação fora do escopo autorizado.") from None
         if exc.sqlstate in ("23505","23514","P0001"): raise HTTPException(409,"Conflito ou pendência financeira.") from None
         if exc.sqlstate=="22023": raise HTTPException(422,"Dados incompatíveis com a política do ciclo.") from None
@@ -150,7 +160,8 @@ def readback_payload(row):
         if type(value) is not dict:
             raise ValueError("invalid readback")
         return value
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError) as exc:
+        _ci_route_diagnostic("payload", exc)
         raise HTTPException(503,"Resultado transacional não confirmado.") from None
 
 
