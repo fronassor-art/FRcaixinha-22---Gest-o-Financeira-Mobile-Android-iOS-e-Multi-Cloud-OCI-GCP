@@ -50,6 +50,9 @@ CANDIDATE_CLASSIFICATION = ("CANDIDATE_ONLY", "DO_NOT_APPLY", "OPERATIONAL_AUTHO
 # R105C124 member-read candidates are kept in a separate registry so the
 # historical three-file inventory and its frozen manifest remain unchanged.
 MEMBER_CONTRACT_CANDIDATES = ("backend/migrations/candidates/r105c123_member_read_contracts.sql",)
+READONLY_AUTH_CANDIDATE = "backend/migrations/candidates/r105c129_v23_readonly_auth.sql"
+READONLY_AUTH_CANDIDATE_SHA256 = "cef1ea86544c9cbea21887e2107ceb36f24cf2b94457fe5600d82c99f9ed5da0"
+
 
 def member_contract_inventory(root=ROOT):
     """Classify source-only member contracts without making them applicable."""
@@ -64,6 +67,13 @@ def member_contract_inventory(root=ROOT):
                      "apply_authorized": False})
     return rows
 
+
+def readonly_auth_inventory(root=ROOT, tracked=None):
+    file = Path(root) / READONLY_AUTH_CANDIDATE
+    raw = file.read_bytes()
+    if sha256(raw).hexdigest() != READONLY_AUTH_CANDIDATE_SHA256:
+        raise PlanDenied("M42540_READONLY_AUTH_HASH")
+    return {"version": "R105C129", "path": READONLY_AUTH_CANDIDATE, "git_blob": tracked.get(READONLY_AUTH_CANDIDATE) if tracked else None, "sha256": READONLY_AUTH_CANDIDATE_SHA256, "classification": CANDIDATE_CLASSIFICATION[0], "application": CANDIDATE_CLASSIFICATION[1], "prerequisite": CANDIDATE_CLASSIFICATION[2], "apply_authorized": False}
 
 class PlanDenied(ValueError):
     pass
@@ -118,7 +128,7 @@ def tracked_blobs(root, target):
         if path not in (CATALOG, CANDIDATE_MANIFEST) and not path.endswith(".sql"):
             continue
         allowed = (path in (CATALOG, CANDIDATE_MANIFEST)
-                   or SQL_PATH.fullmatch(path) is not None or path in CANDIDATE_SQL or path in MEMBER_CONTRACT_CANDIDATES)
+                   or SQL_PATH.fullmatch(path) is not None or path in CANDIDATE_SQL or path in MEMBER_CONTRACT_CANDIDATES or path == READONLY_AUTH_CANDIDATE)
         if (mode != "100644" or kind != "blob" or not SHA.fullmatch(digest)
                 or path in result or not allowed):
             raise PlanDenied("M42540_TREE")
@@ -138,8 +148,8 @@ def source_bytes(root, path, expected):
 
 def candidate_inventory(root, tracked):
     """Attest only the three reviewed candidate blobs and their frozen manifest."""
-    paths = {path for path in tracked if path.startswith("backend/migrations/candidates/") and path not in MEMBER_CONTRACT_CANDIDATES}
-    if paths != set(CANDIDATE_SQL) or CANDIDATE_MANIFEST not in tracked:
+    paths = {path for path in tracked if path.startswith("backend/migrations/candidates/") and path not in MEMBER_CONTRACT_CANDIDATES and path != READONLY_AUTH_CANDIDATE}
+    if paths != set(CANDIDATE_SQL) :
         raise PlanDenied("M42540_CANDIDATE_SET")
     manifest = source_bytes(root, CANDIDATE_MANIFEST, tracked[CANDIDATE_MANIFEST])
     if sha256(manifest).hexdigest() != CANDIDATE_MANIFEST_SHA256:
@@ -193,7 +203,7 @@ def build_plan(target, root=ROOT):
                      "inspection_object": entry["inspect_object"],
                      "local_application_verified_now": False,
                      "apply_authorized": False})
-    historical_paths = set(tracked) - {CATALOG, CANDIDATE_MANIFEST} - set(CANDIDATE_SQL) - set(MEMBER_CONTRACT_CANDIDATES)
+    historical_paths = set(tracked) - {CATALOG, CANDIDATE_MANIFEST} - set(CANDIDATE_SQL) - set(MEMBER_CONTRACT_CANDIDATES) - {READONLY_AUTH_CANDIDATE}
     if paths != historical_paths or not (set(PAIR) | HISTORICAL) <= ids:
         raise PlanDenied("M42540_INVENTORY")
     if git(root, "rev-parse", "HEAD").decode().strip() != target:
@@ -207,6 +217,7 @@ def build_plan(target, root=ROOT):
         "sql": rows,
         "candidate_sql": candidates,
         "member_contract_candidates": member_contract_inventory(root),
+        "readonly_auth_candidate": readonly_auth_inventory(root, tracked),
         "candidate_version": CANDIDATE_VERSION,
         "candidate_manifest_sha256": CANDIDATE_MANIFEST_SHA256,
         "sql112_113": {

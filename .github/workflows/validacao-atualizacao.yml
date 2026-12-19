@@ -2143,7 +2143,8 @@ jobs:
           PGDATABASE: frcaixinha_ci
         run: |
           set -euo pipefail
-          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/tests/sql/r105c102_v23_attested_ci_only.sql
+          # Historical fixture remains pinned (reference: -f backend/tests/sql/r105c102_v23_attested_ci_only.sql) and is not loaded here; this job loads one complete candidate schema only.
+          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/tests/sql/r105c129_v23_readonly_ci_only.sql
           # M42876: ownership experiment ONLY in this existing CI service.
           # Run the actual existing HTTP suite below as a non-superuser owner.
           test "$GITHUB_ACTIONS:$FRCAIXINHA_CI_ISOLATED:$PGHOST:$PGPORT:$PGUSER:$PGDATABASE:$PIX_REAL:$PAGAMENTOS_REAIS:$ATIVACAO_REAL" = 'true:1:127.0.0.1:5432:postgres:frcaixinha_ci:OFF:OFF:OFF'

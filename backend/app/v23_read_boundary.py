@@ -17,6 +17,7 @@ from collections.abc import Iterable, Mapping
 EXPECTED_V23_DEFINITIONS = {
     "fr_v23_accept_policy(text,uuid,uuid,text,date,integer)": "360a564ead4a5cfe5d79a91e3da22be1e86b1b16c605a375adb1cd16a14f9dfb",
     "fr_v23_actor(text,uuid,boolean)": "f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c",
+
     "fr_v23_admin_binding_check()": "5c47e56f37083487abf89ee5b80547f42146740a7dd9862b4ed6a74b398bc6d1",
     "fr_v23_admin_draft_activation()": "c19cd738452190cd692a2ec13bb2cf3e87b92e4561a915e2cdc0707368c0ca37",
     "fr_v23_admit(text,uuid,uuid,uuid,date,integer)": "0ca4be4867e6c41918a7ef79f497b6cda1eb032ea8d41562fa8ad55be62f6353",
@@ -65,6 +66,9 @@ EXPECTED_V23_DEFINITIONS = {
     "fr_v23_upgrade_review_immutable()": "a7a04f8580bb16968c78bcbfd1293824355cc2308ce41f75a1dadab955bb2c87",
     "fr_v23_workspace(text,uuid,uuid,integer)": "b03162c0ce696a0ce5d27b04713aef049bb8909293268dbe201741091d991f69",
 }
+# R105C129 source-only candidate digest for the disposable fixture.
+EXPECTED_R105C129_ACTOR_SOURCE_SHA256 = "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695"
+
 
 # pgcrypto is reached transitively by fr_v23_actor. Both public overloads are
 # pinned because overload resolution is part of the dependency boundary.
@@ -158,8 +162,7 @@ def _read_relation_references(function_rows, relation_names):
         changed=False
         for signature in tuple(closure):
             body=observed[signature]["definition"]
-            if re.search(r"\b(?:set_config|execute)\b|\bcurrent_setting\s*\(",body,re.I):
-                raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
+            _validate_attested_transaction_mode(body, allow_read_only_actor=False)
             # Pinned bodies provide the source inventory; pg_depend alone does
             # not describe every PL/pgSQL call. pg_catalog is trusted only under
             # the pinned PostgreSQL 18 and search_path checks.
@@ -239,6 +242,13 @@ def v23_relation_diagnostics(rows, referenced_relations, *, relation_owner="frc_
 
 class V23ReadAttestationError(ValueError):
     """Generic rejection; never includes SQL, identities, tokens, or hashes."""
+def _validate_attested_transaction_mode(definition: str, *, allow_read_only_actor: bool) -> None:
+    if re.search(r"\b(?:set_config|execute)\b", definition, re.I): raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
+    settings = re.findall(r"\bcurrent_setting\s*\(\s*'([^']+)'\s*\)", definition, re.I)
+    if not settings:
+        if re.search(r"\bcurrent_setting\s*\(", definition, re.I): raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
+        return
+    if (not allow_read_only_actor or settings != ["transaction_read_only"] or "current_setting('transaction_read_only')='on'" not in definition): raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
 
 
 def normalize_signature(value: object) -> str:
@@ -269,10 +279,15 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
             raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
         for signature, digest in EXPECTED_V23_DEFINITIONS.items():
             row = observed[signature]
-            if hashlib.sha256(row["definition"].encode("utf-8")).hexdigest() != digest:
+            definition_digest = hashlib.sha256(row["definition"].encode("utf-8")).hexdigest()
+            accepted_digests = {digest}
+            if disposable_ci and signature == "fr_v23_actor(text,uuid,boolean)":
+                accepted_digests.add(EXPECTED_R105C129_ACTOR_SOURCE_SHA256)
+            if definition_digest not in accepted_digests:
                 raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
-            expected_owner = "frc_ai_owner" if signature in _INVOKER_FUNCTIONS else owner_name
             expected_definer = signature not in _INVOKER_FUNCTIONS
+            _validate_attested_transaction_mode(row["definition"], allow_read_only_actor=(disposable_ci and signature == "fr_v23_actor(text,uuid,boolean)" and definition_digest == EXPECTED_R105C129_ACTOR_SOURCE_SHA256))
+            expected_owner = "frc_ai_owner" if signature in _INVOKER_FUNCTIONS else owner_name
             expected_execute = signature in READ_EXECUTE
             expected_owner_execute = expected_definer or (disposable_ci and signature in _CI_OWNER_EXECUTE)
             if (row["owner_name"] != expected_owner
