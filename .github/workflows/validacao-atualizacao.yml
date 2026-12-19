@@ -2143,7 +2143,7 @@ jobs:
           PGDATABASE: frcaixinha_ci
         run: |
           set -euo pipefail
-          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/tests/sql/m41320_v23_candidate_ci_only.sql
+          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/tests/sql/r105c102_v23_attested_ci_only.sql
           # M42876: ownership experiment ONLY in this existing CI service.
           # Run the actual existing HTTP suite below as a non-superuser owner.
           test "$GITHUB_ACTIONS:$FRCAIXINHA_CI_ISOLATED:$PGHOST:$PGPORT:$PGUSER:$PGDATABASE:$PIX_REAL:$PAGAMENTOS_REAIS:$ATIVACAO_REAL" = 'true:1:127.0.0.1:5432:postgres:frcaixinha_ci:OFF:OFF:OFF'
@@ -2286,7 +2286,8 @@ jobs:
           PYTHONPATH=.:backend python -B -m pytest -q -p no:cacheprovider \
             backend/tests/test_r105c98_route_wiring.py \
             backend/tests/test_r105c98_v23_read_boundary.py \
-            backend/tests/test_r105c98_v23_read_transaction.py
+            backend/tests/test_r105c98_v23_read_transaction.py \
+            backend/tests/test_r105c105_ci_compatibility.py
 
       - name: M42710 — consentimento coletivo transacional, locks e revogacao PG18 descartavel
         env:

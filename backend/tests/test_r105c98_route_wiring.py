@@ -26,7 +26,7 @@ def test_pg18_harness_reaches_real_read_transaction_without_legacy_override():
 
 
 def test_disposable_sql_fixture_uses_the_attested_search_path():
-    fixture = Path(__file__).parents[1] / "tests" / "sql" / "m41320_v23_candidate_ci_only.sql"
+    fixture = Path(__file__).parents[1] / "tests" / "sql" / "r105c102_v23_attested_ci_only.sql"
     sql = fixture.read_text()
     assert "search_path=pg_catalog,public,pg_temp" not in sql
     assert sql.count("search_path=pg_catalog,pg_temp") == 49

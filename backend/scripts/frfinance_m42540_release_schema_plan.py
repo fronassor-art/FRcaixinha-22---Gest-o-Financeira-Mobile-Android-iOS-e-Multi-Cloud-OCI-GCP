@@ -28,6 +28,17 @@ PAIR = {
     "migrations:113": "33c94b871602a8ad93f86bd7a724a8638124ff0f",
 }
 
+# R105C105: a separate, closed inventory. These SQL files are review artifacts;
+# they never enter the historical migration catalog or an apply plan.
+CANDIDATE_MANIFEST = "docs/FR_FINANCE_R105C102_CONTINUIDADE.md"
+CANDIDATE_MANIFEST_SHA256 = "30a0f3c62ca25a88509a739b38607520d1f046ca4067813945420d878daad560"
+CANDIDATE_SQL = {
+    "backend/migrations/candidates/r105c100_revoke_legacy_app_read_acl.sql": "3a80d3d6ae73ed577de8bfb625e0844135776a3b87e65f7ef49a41badf3e89f5",
+    "backend/migrations/candidates/r105c102_restore_legacy_app_read_acl.sql": "99585621a154b033e73e05993007b00ac3715158ecf8295eabbd8a1c0048c7e2",
+    "backend/migrations/candidates/r105c102_acl_receipt_readonly.sql": "c762682eab1d696f6f919368bca1b471d7e3f92cff758b3696c0c2ef1bb14734",
+}
+CANDIDATE_CLASSIFICATION = ("CANDIDATE_ONLY", "DO_NOT_APPLY", "OPERATIONAL_AUTHORIZATION_REQUIRED")
+
 
 class PlanDenied(ValueError):
     pass
@@ -71,7 +82,7 @@ def action(entry):
 
 def tracked_blobs(root, target):
     raw = git(root, "ls-tree", "-rz", "--full-tree", target, "--", CATALOG,
-              *("backend/" + x for x in FAMILIES))
+              CANDIDATE_MANIFEST, *("backend/" + x for x in FAMILIES))
     result = {}
     for item in raw.split(b"\0"):
         if not item:
@@ -79,10 +90,12 @@ def tracked_blobs(root, target):
         meta, path_bytes = item.split(b"\t", 1)
         mode, kind, digest = meta.decode("ascii").split()
         path = path_bytes.decode("utf-8")
-        if path != CATALOG and not path.endswith(".sql"):
+        if path not in (CATALOG, CANDIDATE_MANIFEST) and not path.endswith(".sql"):
             continue
+        allowed = (path in (CATALOG, CANDIDATE_MANIFEST)
+                   or SQL_PATH.fullmatch(path) is not None or path in CANDIDATE_SQL)
         if (mode != "100644" or kind != "blob" or not SHA.fullmatch(digest)
-                or path in result or (path != CATALOG and not SQL_PATH.fullmatch(path))):
+                or path in result or not allowed):
             raise PlanDenied("M42540_TREE")
         result[path] = digest
     return result
@@ -98,6 +111,32 @@ def source_bytes(root, path, expected):
     return raw
 
 
+def candidate_inventory(root, tracked):
+    """Attest only the three reviewed candidate blobs and their frozen manifest."""
+    paths = {path for path in tracked if path.startswith("backend/migrations/candidates/")}
+    if paths != set(CANDIDATE_SQL) or CANDIDATE_MANIFEST not in tracked:
+        raise PlanDenied("M42540_CANDIDATE_SET")
+    manifest = source_bytes(root, CANDIDATE_MANIFEST, tracked[CANDIDATE_MANIFEST])
+    if sha256(manifest).hexdigest() != CANDIDATE_MANIFEST_SHA256:
+        raise PlanDenied("M42540_CANDIDATE_MANIFEST")
+    try:
+        text = manifest.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PlanDenied("M42540_CANDIDATE_MANIFEST") from None
+    rows = []
+    for path, expected in sorted(CANDIDATE_SQL.items()):
+        content = source_bytes(root, path, tracked[path])
+        if (sha256(content).hexdigest() != expected
+                or text.count(f"| {path} | {expected} |") != 1):
+            raise PlanDenied("M42540_CANDIDATE_HASH")
+        rows.append({"path": path, "git_blob": tracked[path], "sha256": expected,
+                     "classification": CANDIDATE_CLASSIFICATION[0],
+                     "application": CANDIDATE_CLASSIFICATION[1],
+                     "prerequisite": CANDIDATE_CLASSIFICATION[2],
+                     "apply_authorized": False})
+    return rows
+
+
 def build_plan(target, root=ROOT):
     root = Path(root).resolve()
     if not SHA.fullmatch(target) or git(root, "rev-parse", "HEAD").decode().strip() != target:
@@ -108,6 +147,7 @@ def build_plan(target, root=ROOT):
         raise PlanDenied("M42540_ROOT")
     manifest = inventory.repo_check()
     tracked = tracked_blobs(root, target)
+    candidates = candidate_inventory(root, tracked)
     raw = source_bytes(root, CATALOG, tracked[CATALOG])
     if json.loads(raw) != manifest or manifest["not_authority_to_deploy"] is not True:
         raise PlanDenied("M42540_CATALOG")
@@ -126,7 +166,8 @@ def build_plan(target, root=ROOT):
                      "inspection_object": entry["inspect_object"],
                      "local_application_verified_now": False,
                      "apply_authorized": False})
-    if paths != set(tracked) - {CATALOG} or not (set(PAIR) | HISTORICAL) <= ids:
+    historical_paths = set(tracked) - {CATALOG, CANDIDATE_MANIFEST} - set(CANDIDATE_SQL)
+    if paths != historical_paths or not (set(PAIR) | HISTORICAL) <= ids:
         raise PlanDenied("M42540_INVENTORY")
     if git(root, "rev-parse", "HEAD").decode().strip() != target:
         raise PlanDenied("M42540_HEAD_CHANGED")
@@ -137,6 +178,8 @@ def build_plan(target, root=ROOT):
         "inventory_counts": dict(sorted(Counter(row["disposition"] for row in rows).items())),
         "local_equivalents_to_review": sum(row["local_equivalent_required"] for row in rows),
         "sql": rows,
+        "candidate_sql": candidates,
+        "candidate_manifest_sha256": CANDIDATE_MANIFEST_SHA256,
         "sql112_113": {
             "sequence": ["migrations:112", "migrations:113"],
             "state": "UNKNOWN_REQUIRE_M40540_AND_M39068_READONLY",
