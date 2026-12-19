@@ -2158,9 +2158,14 @@ jobs:
            OR EXISTS(SELECT 1 FROM pg_roles WHERE rolname='frcaixinha_pg18_v23_owner_ci')
            THEN RAISE EXCEPTION 'M42876_DISPOSABLE_ONLY'; END IF;
           END $identity$;
+          DO $owner_role$ BEGIN
+           IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='frc_ai_owner') THEN
+            EXECUTE 'CREATE ROLE frc_ai_owner NOLOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT NOCREATEROLE NOCREATEDB NOREPLICATION';
+           END IF;
+          END $owner_role$;
           CREATE ROLE frcaixinha_pg18_v23_owner_ci NOLOGIN NOSUPERUSER NOBYPASSRLS
            NOINHERIT NOCREATEROLE NOCREATEDB NOREPLICATION;
-          GRANT USAGE,CREATE ON SCHEMA public TO frcaixinha_pg18_v23_owner_ci;
+          GRANT USAGE,CREATE ON SCHEMA public TO frcaixinha_pg18_v23_owner_ci,frc_ai_owner;
           -- Explicit relation list only. Credentials and unrelated relations excluded.
           -- The owner has no membership or login; these policies are never for runtime.
           DO $priv$
@@ -2216,10 +2221,11 @@ jobs:
            FOR f IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
             WHERE n.nspname='public' AND left(p.proname,7)='fr_v23_' LOOP
             EXECUTE format('ALTER FUNCTION %s SET search_path TO pg_catalog,pg_temp',f);
+            EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC',f);
             IF (SELECT prosecdef FROM pg_proc WHERE oid=f) THEN
              EXECUTE format('ALTER FUNCTION %s OWNER TO frcaixinha_pg18_v23_owner_ci',f);
             ELSE
-             EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO frcaixinha_pg18_v23_owner_ci',f);
+             EXECUTE format('ALTER FUNCTION %s OWNER TO frc_ai_owner',f);
             END IF;
            END LOOP;
           END $priv$;
@@ -2234,7 +2240,7 @@ jobs:
            TO frcaixinha_pg18_v23_owner_ci USING (true) WITH CHECK (true);
           CREATE POLICY m42876_ci_owner_contribution ON public.contributions FOR UPDATE
            TO frcaixinha_pg18_v23_owner_ci USING (true) WITH CHECK (true);
-          REVOKE CREATE ON SCHEMA public FROM frcaixinha_pg18_v23_owner_ci;
+          REVOKE CREATE ON SCHEMA public FROM frcaixinha_pg18_v23_owner_ci,frc_ai_owner;
           DO $verify$
           DECLARE o oid; n integer;
           BEGIN
@@ -2260,12 +2266,27 @@ jobs:
            OR has_function_privilege('frcaixinha_pg18_app','public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,int)','EXECUTE')
            OR has_function_privilege('frcaixinha_pg18_app','public.fr_v23_approval_authority_hash(uuid,uuid,uuid)','EXECUTE')
            THEN RAISE EXCEPTION 'M42876_RUNTIME_ACL'; END IF;
+           IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace s ON s.oid=p.pronamespace
+               WHERE s.nspname='public' AND left(p.proname,7)='fr_v23_' AND NOT p.prosecdef
+                 AND p.proowner=(SELECT oid FROM pg_roles WHERE rolname='frc_ai_owner'))<>8
+           THEN RAISE EXCEPTION 'M42876_INVOKER_OWNER_COUNT'; END IF;
            RAISE NOTICE 'M42876_41_DEFINERS_NONLOGIN_NONSUPER_OWNER=PASS';
           END $verify$;
           COMMIT;
           M42876_SQL
           PYTHONPATH=backend python -B backend/tests/m41320_product_pg18_ci.py
           echo 'M42876_EXISTING_HTTP_SUITE_NON_SUPER_OWNER=PASS'
+
+      - name: R105C102 — fronteira V2.3 e wiring offline
+        env:
+          PIX_REAL: 'OFF'
+          PAGAMENTOS_REAIS: 'OFF'
+          ATIVACAO_REAL: 'OFF'
+        run: |
+          PYTHONPATH=.:backend python -B -m pytest -q -p no:cacheprovider \
+            backend/tests/test_r105c98_route_wiring.py \
+            backend/tests/test_r105c98_v23_read_boundary.py \
+            backend/tests/test_r105c98_v23_read_transaction.py
 
       - name: M42710 — consentimento coletivo transacional, locks e revogacao PG18 descartavel
         env:

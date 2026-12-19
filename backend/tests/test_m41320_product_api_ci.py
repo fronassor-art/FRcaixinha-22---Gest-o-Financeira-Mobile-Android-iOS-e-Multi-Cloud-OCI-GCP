@@ -19,35 +19,36 @@ def test_routes_fail_closed_without_provider():
         (f"/manual-receipts/{r}/CONFIRM",dict(request_id=str(c),occurred="2026-12-10",evidence_ref="CI-EVIDENCE"))
     ]:
         assert client.post(prefix+path,json=body).status_code==503
-    assert client.get(prefix+f"/manual-receipts/{r}").status_code==503
-    assert client.get(prefix+f"/cycles/{c}/financial-summary").status_code==503
-    assert client.get(prefix+f"/cycles/{c}/my-contributions").status_code==503
-    assert client.get(prefix+f"/cycles/{c}/policy").status_code==503
+    # Read projections now reject a missing bearer before acquiring PostgreSQL.
+    assert client.get(prefix+f"/manual-receipts/{r}").status_code==401
+    assert client.get(prefix+f"/cycles/{c}/financial-summary").status_code==401
+    assert client.get(prefix+f"/cycles/{c}/my-contributions").status_code==401
+    assert client.get(prefix+f"/cycles/{c}/policy").status_code==401
     assert client.post(prefix+f"/cycles/{c}/policy-acceptance",json=dict(policy_hash="a"*64,joined="2026-12-10",quotas=1,accepted=True)).status_code==503
     for rejected in (False,1,"true",None):
         with pytest.raises(ValidationError):
             product_v23.ConsentInput(policy_hash="a"*64,joined="2026-12-10",quotas=1,accepted=rejected)
     assert client.post(prefix+"/policies/preview",json=dict(request_id=str(r),start="2026-12-10",first_due="2026-12-10",last_due="2027-11-10",closing="2027-12-20",quota_cents=100,admin_bps=1300,late_days=90,late_competences=3,mode="MANUAL",document_id=str(c))).status_code==503
-    assert client.get(prefix+f"/cycles/{c}/members/{r}/contribution-position?reference_date=2027-03-11").status_code==503
-    assert client.get(prefix+f"/cycles/{c}/members/{r}/capital-days-scenario?cutoff_exclusive=2027-01-12").status_code==503
+    assert client.get(prefix+f"/cycles/{c}/members/{r}/contribution-position?reference_date=2027-03-11").status_code==401
+    assert client.get(prefix+f"/cycles/{c}/members/{r}/capital-days-scenario?cutoff_exclusive=2027-01-12").status_code==401
     recon=prefix+f"/cycles/{c}/members/{r}/reconciliation-position"
-    assert client.get(recon).status_code==503
+    assert client.get(recon).status_code==401
     assert client.get(recon).headers["cache-control"]=="no-store"
     path=prefix+f"/cycles/{c}/members/{r}/exit-request"
-    assert client.get(path).status_code==503
+    assert client.get(path).status_code==401
     assert client.post(path,json=dict(request_id=str(r),policy_hash="a"*64,accepted=True)).status_code==503
-    assert client.get(prefix+f"/cycles/{c}/closing-basis?cutoff_exclusive=2027-01-12").status_code==503
-    assert client.get(prefix+f"/cycles/{c}/expenses").status_code==503
+    assert client.get(prefix+f"/cycles/{c}/closing-basis?cutoff_exclusive=2027-01-12").status_code==401
+    assert client.get(prefix+f"/cycles/{c}/expenses").status_code==401
     expense=dict(request_id=str(r),action="RECORD",cents=100,occurred="2027-01-10",reference="CI-EXP",evidence_ref="CI-EVIDENCE",accepted=True)
     assert client.post(prefix+f"/cycles/{c}/expenses",json=expense).status_code==503
     with pytest.raises(ValidationError):
         product_v23.ExpenseInput(**{**expense,"accepted":1})
-    assert client.get(prefix+f"/cycles/{c}/reserves").status_code==503
+    assert client.get(prefix+f"/cycles/{c}/reserves").status_code==401
     assert client.post(prefix+f"/cycles/{c}/reserves",json=dict(request_id=str(r),action="HOLD",cents=100,reason="CI reserva gerencial")).status_code==503
-    assert client.get(prefix+"/cycles").status_code==503
-    assert client.get(prefix+f"/cycles/{c}/workspace").status_code==503
-    assert client.get(prefix+"/form-options").status_code==503
-    assert client.get(prefix+f"/cycles/{c}/form-options?kind=ADMIT").status_code==503
+    assert client.get(prefix+"/cycles").status_code==401
+    assert client.get(prefix+f"/cycles/{c}/workspace").status_code==401
+    assert client.get(prefix+"/form-options").status_code==401
+    assert client.get(prefix+f"/cycles/{c}/form-options?kind=ADMIT").status_code==401
     assert client.post(prefix+f"/cycles/{c}/invitations",json=dict(membership_id=str(r),joined="2026-12-10",quotas=1,expires_at="2027-01-01T00:00:00Z")).status_code==503
     assert client.post(prefix+f"/cycles/{c}/invitations/{r}/revoke",json={}).status_code==503
     with pytest.raises(ValidationError):
@@ -74,6 +75,7 @@ def test_m41660_private_product_boundary_and_ambiguous_transport():
 
     conn=Connection()
     app.dependency_overrides[product_v23.unreleased_transaction]=lambda:conn
+    app.dependency_overrides[product_v23.read_only_transaction]=lambda:conn
     headers={"Authorization":"Bearer "+"a"*64}
     body=dict(request_id=receipt,contribution_id=cycle,cents=50,method="DINHEIRO",
               occurred="2026-12-10",reference="private-CI-reference",evidence_ref="private-CI-evidence")
@@ -152,6 +154,7 @@ def test_m42853_financial_readbacks_fail_closed():
             return self.result
     conn=Readback()
     app.dependency_overrides[product_v23.unreleased_transaction]=lambda:conn
+    app.dependency_overrides[product_v23.read_only_transaction]=lambda:conn
     with TestClient(app) as client:
         cases=[
           ("/financial-summary",summary,False,[{"cycle_id":str(uuid4())},{"paid_cents":True},

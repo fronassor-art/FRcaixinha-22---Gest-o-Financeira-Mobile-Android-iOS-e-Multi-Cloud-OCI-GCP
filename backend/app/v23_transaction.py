@@ -6,7 +6,9 @@ The release dependency is deliberately denied until the authoritative schema,
 executor privileges and custody have been independently accepted.
 """
 import os
-from datetime import date
+import re
+from datetime import date, datetime
+from decimal import Decimal
 from urllib.parse import urlsplit
 from uuid import UUID
 import asyncpg
@@ -15,6 +17,7 @@ from .config import settings
 from .database import get_db_pool
 from .m40800_financial_dsn_guard import FinancialDSNBlocked, require_financial_dsn_shape
 from .v23_sql_contract import PRODUCT_SQL
+from .v23_read_boundary import READ_EXECUTE, verify_v23_read_catalog
 
 
 # M42854: acknowledgements of the existing financial functions must be
@@ -161,6 +164,137 @@ async def require_v23_runtime_release():
     raise HTTPException(503, "Integração V2.3 aguarda instalação e aceite da fronteira SQL.")
 
 
+# These are the existing deployed read projections only. Mutations continue
+# through require_v23_runtime_release and remain unavailable.
+V23_READ_STATEMENTS = frozenset(
+    statement for statement in PRODUCT_SQL
+    if any(f"public.{signature.split('(', 1)[0]}(" in statement
+           for signature in READ_EXECUTE)
+)
+
+_READ_SIGNATURE_BY_NAME = {
+    signature.split("(", 1)[0]: tuple(item.strip() for item in signature.split("(", 1)[1][:-1].split(","))
+    for signature in READ_EXECUTE
+}
+_READ_ARGUMENT_TYPES = {"text": str, "uuid": UUID, "integer": int, "date": date}
+
+def _valid_call_shape(statement, args, *, read_only):
+    """Validate count and scalar structure before indexing any argument."""
+    expected = PRODUCT_SQL.get(statement) if type(statement) is str else None
+    if expected is None or len(args) != expected or expected < 2:
+        return False
+    token, tenant = args[0], args[1]
+    if type(token) is not str or not 32 <= len(token) <= 512:
+        return False
+    if not isinstance(tenant, UUID) or tenant.int == 0:
+        return False
+    if not read_only:
+        return all(value is None or type(value) in (str, int, bool, float, Decimal, date, datetime, UUID) for value in args)
+    match = re.search(r"public\.(fr_v23_[a-z_]+)\(", statement)
+    signature = _READ_SIGNATURE_BY_NAME.get(match.group(1)) if match else None
+    if signature is None or len(signature) != len(args):
+        return False
+    for index, (type_name, value) in enumerate(zip(signature, args)):
+        if type_name == "uuid" and value is None and index == 2 and "form_options" in statement:
+            continue
+        expected_type = _READ_ARGUMENT_TYPES.get(type_name)
+        if expected_type is None:
+            return False
+        if expected_type is int and type(value) is not int:
+            return False
+        if expected_type is date and type(value) is not date:
+            return False
+        if expected_type is UUID and (not isinstance(value, UUID) or value.int == 0):
+            return False
+        if expected_type not in (int, date, UUID) and type(value) is not expected_type:
+            return False
+    return True
+
+
+def _read_executor_binding(dsn, env):
+    """Bind either the authoritative staging target or one exact disposable PG18 CI target."""
+    from .runtime_role_boundary import RuntimeRoleBlocked, scope
+
+    try:
+        if (type(dsn) is not str or env.get("DATABASE_URL") != dsn
+                or any(env.get(k) != "OFF" for k in
+                       ("PIX_REAL", "PAGAMENTOS_REAIS", "ATIVACAO_REAL"))):
+            _executor_denied()
+        parsed = urlsplit(dsn)
+        target = (parsed.username, parsed.hostname, parsed.port, parsed.path[1:])
+        ci = (env.get("ENVIRONMENT") == "development"
+              and env.get("GITHUB_ACTIONS") == "true"
+              and env.get("FRCAIXINHA_CI_ISOLATED") == "1"
+              and env.get("FRCAIXINHA_TERMUX_LOCAL_API") != "1"
+              and target == ("frcaixinha_pg18_app", "127.0.0.1", 5432, "frcaixinha_ci"))
+        if ci:
+            return dsn
+        local = (env.get("ENVIRONMENT") in ("homologation", "homologacao", "staging")
+                 and env.get("GITHUB_ACTIONS") != "true"
+                 and env.get("FRCAIXINHA_CI_ISOLATED") != "1"
+                 and target == ("frc_ai_app", "127.0.0.1", 5433, "frcaixinha_aistudio_dev"))
+        if not local:
+            _executor_denied()
+        scope(dsn, "frc_ai_app", env)
+        return dsn
+    except (RuntimeRoleBlocked, ValueError, TypeError, AttributeError):
+        _executor_denied()
+
+_READ_EXECUTOR_IDENTITY = """SELECT current_user=session_user
+    AND session_user::text=$1::text
+    AND pg_catalog.current_database()::text=$2::text
+    AND pg_catalog.inet_server_port()=$3::integer
+    AND pg_catalog.host(pg_catalog.inet_server_addr())='127.0.0.1'
+    AND pg_catalog.host(pg_catalog.inet_client_addr())='127.0.0.1'
+    AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls
+    AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication
+    AND NOT pg_catalog.pg_is_in_recovery()
+    AND pg_catalog.current_setting('server_version_num')::int BETWEEN 180000 AND 189999
+    FROM pg_catalog.pg_roles r WHERE r.rolname=current_user"""
+
+
+class V23ReadTransaction:
+    """Single existing SQL read projection in a pinned read-only PG18 transaction."""
+
+    def __init__(self):
+        self._used = False
+
+    async def fetchrow(self, statement, *args):
+        if (self._used or type(statement) is not str
+                or statement not in V23_READ_STATEMENTS
+                or not _valid_call_shape(statement, args, read_only=True)):
+            raise HTTPException(503, "Authenticated read not registered.")
+        self._used = True
+        try:
+            dsn = settings.DATABASE_URL
+            binding = _read_executor_binding(dsn, dict(os.environ))
+            pool = await get_db_pool()
+            async with pool.acquire() as conn:
+                async with conn.transaction(isolation="serializable", readonly=True, deferrable=True):
+                    parsed = urlsplit(binding)
+                    identity_args = (parsed.username, parsed.path[1:], parsed.port)
+                    if (_read_executor_binding(settings.DATABASE_URL, dict(os.environ)) != binding
+                            or await conn.fetchval(_READ_EXECUTOR_IDENTITY, *identity_args) is not True):
+                        _executor_denied()
+                    env = dict(os.environ)
+                    ci_catalog = (env.get("GITHUB_ACTIONS") == "true"
+                                  and env.get("FRCAIXINHA_CI_ISOLATED") == "1")
+                    await verify_v23_read_catalog(
+                        conn,
+                        owner_name=("frcaixinha_pg18_v23_owner_ci" if ci_catalog else "frc_ai_v23_owner"),
+                        relation_owner=("postgres" if ci_catalog else "frc_ai_owner"),
+                    )
+                    row = await conn.fetchrow(statement, *args)
+                    if row is None:
+                        raise HTTPException(503, "Authenticated read unavailable.")
+                return row
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
+            raise
+        except HTTPException:
+            raise
+        except (RuntimeError, ValueError, TypeError, AttributeError):
+            raise HTTPException(503, "Authenticated read unavailable.") from None
+
 class V23Transaction:
     """Request-scoped executor; all arguments are bound by the existing routes."""
 
@@ -172,9 +306,7 @@ class V23Transaction:
             raise HTTPException(503, "Resultado transacional não confirmado.")
         self._used = True
         if (type(statement) is not str or statement not in PRODUCT_SQL
-                or len(args) != PRODUCT_SQL[statement]
-                or type(args[0]) is not str or not 32 <= len(args[0]) <= 512
-                or not isinstance(args[1], UUID) or args[1].int == 0):
+                or not _valid_call_shape(statement, args, read_only=False)):
             raise HTTPException(503, "Operação transacional não registrada.")
         try:
             binding = _executor_binding(settings.DATABASE_URL, dict(os.environ))

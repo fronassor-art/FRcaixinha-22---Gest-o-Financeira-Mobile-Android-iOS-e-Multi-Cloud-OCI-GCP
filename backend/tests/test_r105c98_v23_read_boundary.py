@@ -1,0 +1,210 @@
+import hashlib
+
+import pytest
+
+from backend.app import v23_read_boundary as boundary
+from backend.app.v23_sql_contract import PRODUCT_SQL
+from backend.app.v23_transaction import V23_READ_STATEMENTS
+
+
+def _rows(definitions):
+    rows = []
+    for signature, body in definitions.items():
+        invoker = signature in boundary._INVOKER_FUNCTIONS
+        rows.append({
+            "signature": "public." + signature,
+            "definition": body,
+            "owner_name": "frc_ai_owner" if invoker else "frc_ai_v23_owner",
+            "security_definer": not invoker,
+            "function_config": ["search_path=pg_catalog, pg_temp"],
+            "app_execute": signature in boundary.READ_EXECUTE,
+            "public_execute": False,
+            "v23_owner_execute": not invoker,
+            "owner_can_login": False,
+            "owner_superuser": False,
+            "owner_bypassrls": False,
+        })
+    return rows
+
+
+def test_r105c98_deployed_function_set_is_pinned_and_matches_routes():
+    assert len(boundary.EXPECTED_V23_DEFINITIONS) == 49
+    assert len(set(boundary.EXPECTED_V23_DEFINITIONS.values())) == 49
+    assert boundary.READ_EXECUTE <= boundary.EXPECTED_V23_DEFINITIONS.keys()
+    route_functions = {
+        signature for signature in boundary.READ_EXECUTE
+        if any(f"public.{signature.split('(', 1)[0]}(" in sql for sql in PRODUCT_SQL)
+    }
+    assert route_functions == boundary.READ_EXECUTE
+    # One form-options function has two explicit call signatures.
+    assert len(V23_READ_STATEMENTS) == 15
+    assert all(statement in PRODUCT_SQL for statement in V23_READ_STATEMENTS)
+
+
+def test_read_catalog_attestation_accepts_exact_reviewed_metadata(monkeypatch):
+    definitions = {
+        "fr_v23_read_policy(text,uuid,uuid)": "reviewed read body",
+        "fr_v23_actor(text,uuid,boolean)": "reviewed auth helper",
+    }
+    monkeypatch.setattr(boundary, "EXPECTED_V23_DEFINITIONS", {
+        key: hashlib.sha256(body.encode()).hexdigest()
+        for key, body in definitions.items()
+    })
+    monkeypatch.setattr(boundary, "READ_EXECUTE", frozenset({next(iter(definitions))}))
+    monkeypatch.setattr(boundary, "_INVOKER_FUNCTIONS", frozenset())
+    boundary.verify_v23_catalog_rows(_rows(definitions))
+
+
+@pytest.mark.parametrize("mutation", [
+    "body", "missing", "extra", "duplicate", "owner", "definer",
+    "search_path", "grant", "public_grant", "owner_privilege_missing", "owner_login", "owner_superuser", "owner_bypassrls",
+])
+def test_read_catalog_attestation_rejects_drift_or_unsafe_metadata(monkeypatch, mutation):
+    definitions = {
+        "fr_v23_read_policy(text,uuid,uuid)": "reviewed read body",
+        "fr_v23_actor(text,uuid,boolean)": "reviewed auth helper",
+    }
+    monkeypatch.setattr(boundary, "EXPECTED_V23_DEFINITIONS", {
+        key: hashlib.sha256(body.encode()).hexdigest()
+        for key, body in definitions.items()
+    })
+    monkeypatch.setattr(boundary, "READ_EXECUTE", frozenset({next(iter(definitions))}))
+    monkeypatch.setattr(boundary, "_INVOKER_FUNCTIONS", frozenset())
+    rows = _rows(definitions)
+    if mutation == "body":
+        rows[0]["definition"] += " changed"
+    elif mutation == "missing":
+        rows.pop()
+    elif mutation == "extra":
+        rows.append(dict(rows[0], signature="fr_v23_unreviewed()"))
+    elif mutation == "duplicate":
+        rows.append(dict(rows[0]))
+    elif mutation == "owner":
+        rows[0]["owner_name"] = "frc_ai_owner"
+    elif mutation == "definer":
+        rows[0]["security_definer"] = False
+    elif mutation == "search_path":
+        rows[0]["function_config"] = ["search_path=public, pg_temp"]
+    elif mutation == "grant":
+        rows[1]["app_execute"] = True
+    elif mutation == "public_grant":
+        rows[0]["public_execute"] = True
+    elif mutation == "owner_privilege_missing":
+        rows[0]["v23_owner_execute"] = False
+    elif mutation == "owner_login":
+        rows[0]["owner_can_login"] = True
+    elif mutation == "owner_superuser":
+        rows[0]["owner_superuser"] = True
+    elif mutation == "owner_bypassrls":
+        rows[0]["owner_bypassrls"] = True
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(rows)
+
+
+def test_catalog_signature_normalization_accepts_oidvectortypes_spacing():
+    assert boundary.normalize_signature("public.fr_v23_read_policy(text, uuid, uuid)") == \
+        "fr_v23_read_policy(text,uuid,uuid)"
+
+
+def _relation_rows():
+    return [{
+        "schema_name": "public", "relation_name": name, "relkind": "r",
+        "owner_name": "frc_ai_owner", "rls": True, "force_rls": True,
+        "app_table_privileges": [], "app_column_privilege": False,
+        "public_privilege": False, "v23_owner_select": True,
+        "v23_owner_select_policy": True,
+        "v23_owner_no_restrictive_filter": True,
+    } for name in boundary.EXPECTED_V23_READ_RELATIONS]
+
+
+def test_relation_boundary_accepts_exact_read_custody():
+    rows = _relation_rows()
+    boundary.verify_v23_relation_rows(rows, boundary.EXPECTED_V23_READ_RELATIONS)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("app_table_privileges", ["SELECT"]),
+    ("app_table_privileges", ["UPDATE"]),
+    ("app_column_privilege", True),
+    ("public_privilege", True),
+    ("rls", False),
+    ("force_rls", False),
+    ("owner_name", "frc_ai_v23_owner"),
+    ("v23_owner_select", False),
+    ("v23_owner_select_policy", False),
+    ("v23_owner_no_restrictive_filter", False),
+])
+def test_relation_boundary_rejects_effective_acl_or_rls_drift(field, value):
+    rows = _relation_rows()
+    rows[0][field] = value
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_relation_rows(rows, boundary.EXPECTED_V23_READ_RELATIONS)
+
+
+def test_relation_boundary_rejects_missing_relation_and_unpinned_dependency():
+    rows = _relation_rows()
+    rows.pop()
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_relation_rows(rows, boundary.EXPECTED_V23_READ_RELATIONS)
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_relation_rows(_relation_rows(),
+            boundary.EXPECTED_V23_READ_RELATIONS | {"unexpected_relation"})
+
+
+def test_static_dependency_scan_rejects_guc_and_unqualified_relation_refs():
+    definitions = [{"signature": signature, "definition": "SELECT 1"}
+                   for signature in boundary.EXPECTED_V23_DEFINITIONS]
+    root = next(x for x in definitions if x["signature"] == next(iter(boundary.READ_EXECUTE)))
+    root["definition"] = "SELECT current_setting('app.tenant_id')"
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary._read_relation_references(definitions, boundary.EXPECTED_V23_READ_RELATIONS)
+    root["definition"] = "SELECT * FROM public.special_credit_audit"
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary._read_relation_references(definitions, boundary.EXPECTED_V23_READ_RELATIONS | {"special_credit_audit"})
+
+
+def _digest_rows():
+    return [{
+        "signature": signature,
+        "definition": "reviewed " + signature,
+        "schema_name": "public",
+        "owner_name": "frc_ai_owner",
+        "security_definer": False,
+        "function_config": [],
+        "app_execute": True,
+        "public_execute": True,
+        "extension_name": "pgcrypto",
+        "language_name": "c",
+    } for signature in boundary.EXPECTED_PGCRYPTO_DIGEST]
+
+
+def test_transitive_pgcrypto_helper_requires_exact_extension_metadata(monkeypatch):
+    rows = _digest_rows()
+    monkeypatch.setattr(boundary, "EXPECTED_PGCRYPTO_DIGEST", {
+        row["signature"]: hashlib.sha256(row["definition"].encode()).hexdigest()
+        for row in rows
+    })
+    boundary.verify_pgcrypto_digest_rows(rows)
+    for field, value in (
+        ("definition", "changed"),
+        ("owner_name", "frc_ai_app"),
+        ("security_definer", True),
+        ("function_config", ["search_path=public"]),
+        ("app_execute", False),
+        ("public_execute", False),
+        ("extension_name", None),
+        ("language_name", "plpgsql"),
+    ):
+        changed = [dict(row) for row in rows]
+        changed[0][field] = value
+        with pytest.raises(boundary.V23ReadAttestationError):
+            boundary.verify_pgcrypto_digest_rows(changed)
+
+
+def test_static_dependency_scan_rejects_unreviewed_public_callable():
+    definitions = [{"signature": signature, "definition": "SELECT 1"}
+                   for signature in boundary.EXPECTED_V23_DEFINITIONS]
+    root = next(x for x in definitions if x["signature"] == next(iter(boundary.READ_EXECUTE)))
+    root["definition"] = "SELECT public.rls_is_master()"
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary._read_relation_references(definitions, boundary.EXPECTED_V23_READ_RELATIONS)

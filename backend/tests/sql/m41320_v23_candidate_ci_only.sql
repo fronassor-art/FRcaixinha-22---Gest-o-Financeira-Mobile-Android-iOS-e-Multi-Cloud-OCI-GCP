@@ -54,7 +54,7 @@ CREATE TABLE public.fr_v23_plan_change_quotes(
 ALTER TABLE public.fr_v23_plan_change_quotes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.fr_v23_plan_change_quotes FORCE ROW LEVEL SECURITY;
 REVOKE ALL ON public.fr_v23_plan_change_quotes FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,frcaixinha_pg18_app;
-CREATE FUNCTION public.fr_v23_plan_change_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public,pg_temp AS $$
+CREATE FUNCTION public.fr_v23_plan_change_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  IF TG_OP='UPDATE' THEN
   IF OLD.accepted_at IS NULL AND NEW.accepted_at IS NOT NULL
@@ -80,7 +80,7 @@ CREATE TABLE public.fr_v23_upgrade_settlement_reviews(
 ALTER TABLE public.fr_v23_upgrade_settlement_reviews ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.fr_v23_upgrade_settlement_reviews FORCE ROW LEVEL SECURITY;
 REVOKE ALL ON public.fr_v23_upgrade_settlement_reviews FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,frcaixinha_pg18_app;
-CREATE FUNCTION public.fr_v23_upgrade_review_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public,pg_temp AS $$
+CREATE FUNCTION public.fr_v23_upgrade_review_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN RAISE EXCEPTION 'immutable upgrade settlement review' USING ERRCODE='23514'; END $$;
 CREATE TRIGGER fr_v23_upgrade_review_row BEFORE UPDATE OR DELETE ON public.fr_v23_upgrade_settlement_reviews FOR EACH ROW EXECUTE FUNCTION public.fr_v23_upgrade_review_immutable();
 CREATE TRIGGER fr_v23_upgrade_review_truncate BEFORE TRUNCATE ON public.fr_v23_upgrade_settlement_reviews FOR EACH STATEMENT EXECUTE FUNCTION public.fr_v23_upgrade_review_immutable();
@@ -158,7 +158,7 @@ INSERT INTO public.fr_v23_saas_provider_claims(provider_payment_id,source_kind,o
  SELECT CASE WHEN provider_payment_id ~ '^[0-9]+$' THEN coalesce(nullif(ltrim(provider_payment_id,'0'),''),'0') ELSE provider_payment_id END,
  'INTENT',id,tenant_id FROM public.saas_payment_intents WHERE provider_payment_id IS NOT NULL;
 CREATE FUNCTION public.fr_v23_claim_saas_provider(p_provider text,p_kind text,p_object uuid,p_tenant uuid)
-RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE canonical_id text;
 BEGIN
  IF p_provider IS NULL OR p_provider='' OR p_kind IS NULL OR p_kind NOT IN ('INTENT','UPGRADE') OR p_object IS NULL OR p_tenant IS NULL
@@ -170,7 +170,7 @@ BEGIN
  THEN RAISE EXCEPTION 'provider payment already claimed' USING ERRCODE='23505'; END IF;
 END $$;
 CREATE FUNCTION public.fr_v23_saas_provider_claim_trigger() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  IF NEW.provider_payment_id IS NOT NULL THEN
   IF TG_TABLE_NAME='saas_payment_intents' THEN
@@ -206,7 +206,7 @@ ALTER TABLE public.ledger_accounts ADD CHECK(
    (cycle_account_kind='DOCUMENTED_EXPENSE' AND account_type='EXPENSE'))));
 ALTER TABLE public.ledger_transactions ADD COLUMN cycle_id uuid;
 ALTER TABLE public.ledger_transactions ADD FOREIGN KEY(cycle_id,tenant_id) REFERENCES public.cycles(id,tenant_id);
-CREATE FUNCTION public.fr_v23_ledger_scope_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public,pg_temp AS $$
+CREATE FUNCTION public.fr_v23_ledger_scope_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  IF (OLD.tenant_id,OLD.cycle_id) IS DISTINCT FROM (NEW.tenant_id,NEW.cycle_id)
  THEN RAISE EXCEPTION 'ledger scope immutable' USING ERRCODE='23514'; END IF;
@@ -217,7 +217,7 @@ BEGIN
 END $$;
 CREATE TRIGGER fr_v23_account_scope BEFORE UPDATE ON public.ledger_accounts FOR EACH ROW EXECUTE FUNCTION public.fr_v23_ledger_scope_immutable();
 CREATE TRIGGER fr_v23_transaction_scope BEFORE UPDATE ON public.ledger_transactions FOR EACH ROW EXECUTE FUNCTION public.fr_v23_ledger_scope_immutable();
-CREATE FUNCTION public.fr_v23_entry_scope() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+CREATE FUNCTION public.fr_v23_entry_scope() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE ta uuid;tc uuid;aa uuid;ac uuid;
 BEGIN
  SELECT tenant_id,cycle_id INTO ta,tc FROM public.ledger_transactions WHERE id=NEW.transaction_id;
@@ -246,7 +246,7 @@ CREATE TABLE public.fr_v23_policy(
  UNIQUE(tenant_id,request_id),FOREIGN KEY(cycle_id,tenant_id) REFERENCES public.cycles(id,tenant_id)
 );
 -- Dates covered by the accepted hash cannot be edited in place.
-CREATE FUNCTION public.fr_v23_cycle_dates_immutable() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+CREATE FUNCTION public.fr_v23_cycle_dates_immutable() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  IF (OLD.tenant_id,OLD.year,OLD.start_date,OLD.end_date,OLD.settlement_date) IS DISTINCT FROM
  (NEW.tenant_id,NEW.year,NEW.start_date,NEW.end_date,NEW.settlement_date)
@@ -283,7 +283,7 @@ CREATE TABLE public.fr_v23_identity_invite_bindings(
 -- M42529: fresh version on every source-row write; no cross-row update in the
 -- trigger, no clock-derived revision, and no restoration of an old version.
 CREATE FUNCTION public.fr_v23_approval_source_version() RETURNS trigger
-LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  NEW.fr_v23_approval_version:=gen_random_uuid();
  RETURN NEW;
@@ -300,7 +300,7 @@ END $$;
 -- Private snapshot of the actual current source rows; current license validity
 -- is checked separately by the existing canonical license algorithm.
 CREATE FUNCTION public.fr_v23_approval_authority_hash(p_session uuid,p_tenant uuid,p_actor uuid)
-RETURNS text LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS text LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $$
  SELECT CASE WHEN count(*)=1 THEN min(h) END FROM (
  SELECT encode(public.digest(jsonb_build_array('FR_FINANCE_M42529_V1',
  s.id,s.fr_v23_approval_version,u.id,u.fr_v23_approval_version,
@@ -411,7 +411,7 @@ CREATE TABLE public.fr_v23_expense_events(
  CHECK((action='RECORD')=(ledger_id IS NULL))
 );
 CREATE UNIQUE INDEX fr_v23_expense_reference ON public.fr_v23_expense_events(tenant_id,reference) WHERE action='RECORD';
-CREATE FUNCTION public.fr_v23_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public,pg_temp AS $$
+CREATE FUNCTION public.fr_v23_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN RAISE EXCEPTION 'immutable V23'; END $$;
 DO $$ DECLARE t regclass; BEGIN
  FOR t IN SELECT unnest(ARRAY['public.fr_v23_policy'::regclass,'public.fr_v23_member_consent'::regclass,'public.fr_v23_admission'::regclass,'public.fr_v23_receipts'::regclass,'public.fr_v23_events'::regclass,'public.fr_v23_reservation_events'::regclass,'public.fr_v23_expense_events'::regclass,'public.fr_v23_cycle_invites'::regclass,'public.fr_v23_cycle_invite_revocations'::regclass,'public.fr_v23_identity_invite_bindings'::regclass,'public.fr_v23_admin_invite_bindings'::regclass]) LOOP
@@ -423,7 +423,7 @@ DO $$ DECLARE t regclass; BEGIN
  END LOOP;
 END $$;
 CREATE FUNCTION public.fr_v23_actor(p_token text,p_tenant uuid,p_admin boolean)
-RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;
 BEGIN
  IF p_token IS NULL OR length(p_token) NOT BETWEEN 32 AND 512 THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
@@ -438,7 +438,7 @@ END $$;
 -- Canonical license: a reconciled, in-term synthetic entitlement linked to its exact
 -- preparation, price version, Contract A and payer. Never treats a pending payment as a license.
 CREATE FUNCTION public.fr_v23_license(p_tenant uuid,p_admin uuid)
-RETURNS TABLE(members_limit int,quotas_limit int) LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS TABLE(members_limit int,quotas_limit int) LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE row_data record;upgrade_row record;refund_row record;n int:=0;
 BEGIN
  FOR row_data IN SELECT pl.members_limit ml,pl.quotas_limit ql,e.valid_from vf,e.valid_until vu,
@@ -521,7 +521,7 @@ BEGIN
  RETURN NEXT;
 END $$;
 CREATE FUNCTION public.fr_v23_preview(p_token text,p_tenant uuid,p_request uuid,p_start date,p_first date,p_last date,p_close date,p_quota bigint,p_bps int,p_late int,p_comp int,p_mode text,p_doc uuid)
-RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;doc_hash text;acc uuid;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);
@@ -534,7 +534,7 @@ BEGIN
  p_quota,p_bps,p_late,p_comp,p_mode)::text,'sha256'),'hex');
 END $$;
 CREATE FUNCTION public.fr_v23_cycle(p_token text,p_tenant uuid,p_request uuid,p_start date,p_first date,p_last date,p_close date,p_quota bigint,p_bps int,p_late int,p_comp int,p_mode text,p_doc uuid,p_hash text)
-RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;c uuid;prior record;n int;acc uuid;expected_hash text;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);
@@ -563,7 +563,7 @@ BEGIN
  RETURN c;
 END $$;
 CREATE FUNCTION public.fr_v23_live_invite(p_tenant uuid,p_cycle uuid,p_member uuid)
-RETURNS uuid LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS uuid LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
  SELECT i.id FROM public.fr_v23_cycle_invites i
  JOIN public.fr_v23_policy p ON p.cycle_id=i.cycle_id AND p.tenant_id=i.tenant_id AND p.policy_hash=i.policy_hash
  JOIN public.cycles c ON c.id=i.cycle_id AND c.tenant_id=i.tenant_id
@@ -577,7 +577,7 @@ RETURNS uuid LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public,pg_
  AND NOT EXISTS(SELECT 1 FROM public.fr_v23_cycle_invite_revocations r WHERE r.invite_id=i.id)
 $$;
 CREATE FUNCTION public.fr_v23_invite(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_joined date,p_quotas int,p_expires timestamptz)
-RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;p record;i record;m record;result_id uuid;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);
@@ -604,7 +604,7 @@ BEGIN
  RETURN result_id;
 END $$;
 CREATE FUNCTION public.fr_v23_revoke_invite(p_token text,p_tenant uuid,p_cycle uuid,p_invite uuid)
-RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;i record;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);
@@ -617,7 +617,7 @@ BEGIN
  RETURN 'REVOKED';
 END $$;
 CREATE FUNCTION public.fr_v23_member_policy_allowed(p_actor uuid,p_tenant uuid,p_cycle uuid)
-RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
  SELECT EXISTS(SELECT 1 FROM public.memberships m WHERE m.tenant_id=p_tenant AND m.user_id=p_actor
  AND m.role='TENANT_MEMBER' AND m.status='ATIVA' AND
  (EXISTS(SELECT 1 FROM public.fr_v23_member_consent co WHERE co.cycle_id=p_cycle AND co.membership_id=m.id)
@@ -626,7 +626,7 @@ $$;
 CREATE FUNCTION public.fr_v23_read_policy(p_token text,p_tenant uuid,p_cycle uuid)
 RETURNS TABLE(policy_hash text,document_id uuid,document_hash text,start_date date,first_due date,last_due date,closing date,
  quota_cents bigint,admin_bps int,late_days int,late_competences int,mode text)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,false);
@@ -640,7 +640,7 @@ BEGIN
  IF NOT FOUND THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
 END $$;
 CREATE FUNCTION public.fr_v23_accept_policy(p_token text,p_tenant uuid,p_cycle uuid,p_hash text,p_joined date,p_quotas int)
-RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;m uuid;acc uuid;p record;prior record;cid uuid;i record;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,false);
@@ -675,7 +675,7 @@ END $$;
 -- seat. Historical admissions in unsettled cycles remain occupied.
 CREATE FUNCTION public.fr_v23_capacity_usage(p_tenant uuid)
 RETURNS TABLE(members_used bigint,quotas_used bigint)
-LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $$
  SELECT
  (SELECT count(*) FROM (
   SELECT m.id FROM public.memberships m
@@ -688,7 +688,7 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp A
  JOIN public.cycles c ON c.id=ad.cycle_id WHERE c.tenant_id=p_tenant AND c.status<>'LIQUIDADO');
 $$;
 CREATE FUNCTION public.fr_v23_admit_internal(p_actor uuid,p_tenant uuid,p_cycle uuid,p_member uuid,p_joined date,p_quotas int)
-RETURNS int LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS int LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid:=p_actor;p record;acc uuid;consent uuid;prior record;n int;lim record;used record;
 BEGIN
  -- Shared owner-only algorithm; callers must authenticate the actor.
@@ -725,7 +725,7 @@ BEGIN
  GET DIAGNOSTICS n=ROW_COUNT; RETURN n;
 END $$;
 CREATE FUNCTION public.fr_v23_admit(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_joined date,p_quotas int)
-RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);
@@ -733,14 +733,14 @@ BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);
  RETURN public.fr_v23_admit_internal(a,p_tenant,p_cycle,p_member,p_joined,p_quotas);
 END $$;
-CREATE FUNCTION public.fr_v23_state(p_id uuid) RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+CREATE FUNCTION public.fr_v23_state(p_id uuid) RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
  SELECT CASE WHEN EXISTS(SELECT 1 FROM public.fr_v23_events WHERE receipt_id=p_id AND action='REVERSE') THEN 'REVERSED'
  WHEN EXISTS(SELECT 1 FROM public.fr_v23_events WHERE receipt_id=p_id AND action='CONTEST') THEN 'CONTESTED'
  WHEN EXISTS(SELECT 1 FROM public.fr_v23_events WHERE receipt_id=p_id AND action='CONFIRM') THEN 'CONFIRMED' ELSE 'PENDING' END
 $$;
 -- Both channels acquire the same tenant lock. Canonical Pix intent only;
 -- no PSP settlement is accepted for V2.3 until a trusted worker is reviewed.
-CREATE FUNCTION public.fr_v23_pix_exclusion() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+CREATE FUNCTION public.fr_v23_pix_exclusion() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE c record;
 BEGIN
  IF TG_OP='UPDATE' THEN
@@ -778,7 +778,7 @@ BEGIN
 END $$;
 CREATE TRIGGER fr_v23_pix_channel BEFORE INSERT OR UPDATE ON public.pix_payment_intents
  FOR EACH ROW EXECUTE FUNCTION public.fr_v23_pix_exclusion();
-CREATE FUNCTION public.fr_v23_pix_no_delete() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+CREATE FUNCTION public.fr_v23_pix_no_delete() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  IF EXISTS(SELECT 1 FROM public.contributions co JOIN public.fr_v23_policy p ON p.cycle_id=co.cycle_id WHERE co.id=OLD.contribution_id)
  THEN RAISE EXCEPTION 'intent history immutable' USING ERRCODE='23514'; END IF;
@@ -786,7 +786,7 @@ BEGIN
 END $$;
 CREATE TRIGGER fr_v23_pix_history BEFORE DELETE ON public.pix_payment_intents FOR EACH ROW EXECUTE FUNCTION public.fr_v23_pix_no_delete();
 CREATE FUNCTION public.fr_v23_record(p_token text,p_tenant uuid,p_request uuid,p_contribution uuid,p_cents bigint,p_method text,p_date date,p_ref text,p_evidence text)
-RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;c record;prior record;rid uuid;pending bigint;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant::text,41320));
@@ -809,7 +809,7 @@ BEGIN
  VALUES(p_tenant,c.cycle_id,c.id,p_request,a,p_cents,p_method,p_date,p_ref,p_evidence) RETURNING id INTO rid;RETURN rid;
 END $$;
 CREATE FUNCTION public.fr_v23_review(p_token text,p_tenant uuid,p_receipt uuid,p_action text,p_request uuid,p_date date,p_evidence text)
-RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;r record;c record;prior record;st text;tx uuid;cash uuid;capital uuid;delta bigint;
 BEGIN
  IF p_action IS NULL OR p_action NOT IN ('CONFIRM','CONTEST','REVERSE') THEN RAISE EXCEPTION 'invalid action' USING ERRCODE='22023'; END IF;
@@ -861,7 +861,7 @@ BEGIN
 END $$;
 CREATE FUNCTION public.fr_v23_receipt(p_token text,p_tenant uuid,p_id uuid)
 RETURNS TABLE(receipt_id uuid,contribution_id uuid,cycle_id uuid,amount_cents bigint,method text,occurred date,state text,origin text,bank_reconciled boolean)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,false);
@@ -874,7 +874,7 @@ END $$;
 CREATE FUNCTION public.fr_v23_cycle_summary(p_token text,p_tenant uuid,p_cycle uuid)
 RETURNS TABLE(cycle_id uuid,obligation_cents bigint,paid_cents bigint,manual_documented_cents bigint,
  member_capital_documented_cents bigint,manual_pending_cents bigint,contested_receipts bigint,bank_reconciled boolean)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  PERFORM public.fr_v23_actor(p_token,p_tenant,true);
  IF NOT EXISTS(SELECT 1 FROM public.fr_v23_policy p WHERE p.tenant_id=p_tenant AND p.cycle_id=p_cycle)
@@ -892,7 +892,7 @@ END $$;
 CREATE FUNCTION public.fr_v23_reserve_snapshot(p_tenant uuid,p_cycle uuid)
 RETURNS TABLE(documented_cents bigint,contested_cents bigint,reserved_cents bigint,unreserved_documented_cents bigint,
  reserve_deficit_cents bigint,bank_available_cents bigint,bank_reconciled boolean,payout_authorized boolean)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
  WITH amounts AS (
  SELECT
  (SELECT coalesce(sum(a.balance_cents),0)::bigint FROM public.ledger_accounts a WHERE a.tenant_id=p_tenant AND a.cycle_id=p_cycle AND a.cycle_account_kind='MANUAL_DOCUMENTED') d,
@@ -905,7 +905,7 @@ $$;
 -- M41810: only synthetic documented expenses, never a transfer or eligible-profit decision.
 CREATE FUNCTION public.fr_v23_expense_event(p_token text,p_tenant uuid,p_cycle uuid,p_request uuid,
  p_action text,p_original uuid,p_cents bigint,p_date date,p_reference text,p_evidence text)
-RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;pol record;prior record;o record;s record;eid uuid;tx uuid;cash uuid;expense uuid;delta bigint;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);
@@ -961,7 +961,7 @@ BEGIN
  RETURN eid;
 END $$;
 CREATE FUNCTION public.fr_v23_expense_summary(p_token text,p_tenant uuid,p_cycle uuid)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;pending bigint;documented bigint;reversed bigint;accounted bigint;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);
@@ -983,7 +983,7 @@ END $$;
 CREATE FUNCTION public.fr_v23_reserves(p_token text,p_tenant uuid,p_cycle uuid)
 RETURNS TABLE(documented_cents bigint,contested_cents bigint,reserved_cents bigint,unreserved_documented_cents bigint,
  reserve_deficit_cents bigint,bank_available_cents bigint,bank_reconciled boolean,payout_authorized boolean)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  PERFORM public.fr_v23_actor(p_token,p_tenant,true);
  IF NOT EXISTS(SELECT 1 FROM public.fr_v23_policy p WHERE p.tenant_id=p_tenant AND p.cycle_id=p_cycle)
@@ -991,7 +991,7 @@ BEGIN
  RETURN QUERY SELECT * FROM public.fr_v23_reserve_snapshot(p_tenant,p_cycle);
 END $$;
 CREATE FUNCTION public.fr_v23_reserve_event(p_token text,p_tenant uuid,p_cycle uuid,p_request uuid,p_action text,p_cents bigint,p_hold uuid,p_reason text)
-RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;prior record;h record;s record;eid uuid;cycle_status text;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,true);
@@ -1022,7 +1022,7 @@ END $$;
 CREATE FUNCTION public.fr_v23_member_summary(p_token text,p_tenant uuid,p_cycle uuid)
 RETURNS TABLE(cycle_id uuid,membership_id uuid,obligation_cents bigint,paid_cents bigint,
  manual_pending_cents bigint,contested_receipts bigint,bank_reconciled boolean)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;m uuid;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,false);
@@ -1043,7 +1043,7 @@ END $$;
 -- M41360: scoped readback for the existing Android contributions screen.
 -- Offset is bounded; no fake rows and no fallback to historical contribution rules.
 CREATE FUNCTION public.fr_v23_cycle_directory(p_token text,p_tenant uuid,p_offset int)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;r text;m uuid;items jsonb;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,false);
@@ -1065,7 +1065,7 @@ BEGIN
  'has_more',jsonb_array_length(items)>50,'items',CASE WHEN jsonb_array_length(items)>50 THEN items-50 ELSE items END);
 END $$;
 CREATE FUNCTION public.fr_v23_workspace(p_token text,p_tenant uuid,p_cycle uuid,p_offset int)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;r text;m uuid;admitted boolean;pol jsonb;summary jsonb;reserves jsonb;items jsonb;inv jsonb;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,false);
@@ -1102,7 +1102,7 @@ END $$;
 
 -- M41800: current balances compared with a scenario date, not historical reconstruction.
 CREATE FUNCTION public.fr_v23_contribution_position(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_reference date)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;r text;pol record;oldest date;n int;streak int;days int;outstanding bigint;pending bigint;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,false);
@@ -1149,7 +1149,7 @@ END $$;
 -- M41820: documented capital-day scenario, never contractual eligibility.
 -- Effective civil dates follow the canonical journal, using evidence known NOW.
 CREATE FUNCTION public.fr_v23_capital_days_scenario(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_cutoff date)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;r text;pol record;joined_date date;capital bigint;weight numeric;current_capital bigint;contested bigint;pending bigint;min_balance numeric;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,false);
@@ -1215,7 +1215,7 @@ END $$;
 
 -- M41830: atomic documentary pre-closing basis. No recognized profit or distribution.
 CREATE FUNCTION public.fr_v23_closing_basis(p_token text,p_tenant uuid,p_cycle uuid,p_cutoff date)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;pol record;m record;v jsonb;expenses jsonb;s record;cs record;
  n int:=0;weight numeric:=0;cutoff_capital numeric:=0;capital numeric:=0;
  pending numeric:=0;contested numeric:=0;unknown_tx bigint;tx_count bigint;outside_count bigint;
@@ -1294,7 +1294,7 @@ END $$;
 -- M41840: reuse the lifecycle queue, authenticate by token instead of legacy GUC.
 CREATE FUNCTION public.fr_v23_exit_scope(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid)
 RETURNS TABLE(actor uuid,role_name text,policy_hash text,document_id uuid,closing date,cycle_status text)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;r text;
 BEGIN
  a:=public.fr_v23_actor(p_token,p_tenant,false);
@@ -1310,7 +1310,7 @@ BEGIN
  IF NOT FOUND THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
 END $$;
 CREATE FUNCTION public.fr_v23_exit_request(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid,p_request uuid,p_hash text)
-RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE s record;prior record;rid uuid;tag text;
 BEGIN
  SELECT * INTO STRICT s FROM public.fr_v23_exit_scope(p_token,p_tenant,p_cycle,p_member);
@@ -1332,7 +1332,7 @@ BEGIN
  RETURN rid;
 END $$;
 CREATE FUNCTION public.fr_v23_exit_position(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE s record;v jsonb;req uuid;legacy_count bigint;obligations bigint;paid bigint;loans_count bigint;pix_count bigint;
 BEGIN
  SELECT * INTO STRICT s FROM public.fr_v23_exit_scope(p_token,p_tenant,p_cycle,p_member);
@@ -1355,7 +1355,7 @@ END $$;
 
 -- M41910: documentary cross-channel reconciliation, not settlement.
 CREATE FUNCTION public.fr_v23_reconciliation_position(p_token text,p_tenant uuid,p_cycle uuid,p_member uuid)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE s record;v jsonb;mode_name text;due bigint;paid bigint;obligations bigint;
  active_count bigint;active_cents bigint;terminal_count bigint;intent_obligations bigint;
  historical_manual_overlap bigint;pending bigint;contested bigint;
@@ -1414,7 +1414,7 @@ END $$;
 
 -- M41380: minimal, paginated selection references, candidate CI only.
 CREATE FUNCTION public.fr_v23_form_options(p_token text,p_tenant uuid,p_cycle uuid,p_kind text,p_offset int)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a uuid;r text;m uuid;items jsonb;
 BEGIN
  IF p_kind IS NULL OR p_kind NOT IN ('DOCUMENT','ADMIT','CONFIRM','REVERSE','CONTEST','RELEASE')
@@ -1469,7 +1469,7 @@ END $$;
 -- Legacy invitation acceptance cannot commit without matching V2.3 consent for a bound invitation.
 -- Deferred because the existing identity registrar consumes the invitation before returning.
 CREATE FUNCTION public.fr_v23_identity_binding_check() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE b record;
 BEGIN
  SELECT * INTO b FROM public.fr_v23_identity_invite_bindings WHERE invitation_id=NEW.id;
@@ -1501,7 +1501,7 @@ CREATE CONSTRAINT TRIGGER fr_v23_identity_binding_acceptance AFTER UPDATE ON pub
  EXECUTE FUNCTION public.fr_v23_identity_binding_check();
 
 CREATE FUNCTION public.fr_v23_admin_binding_check() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE b record;
 BEGIN
  SELECT * INTO b FROM public.fr_v23_admin_invite_bindings WHERE invitation_id=NEW.id;
@@ -1525,7 +1525,7 @@ CREATE CONSTRAINT TRIGGER fr_v23_admin_binding_acceptance AFTER UPDATE ON public
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.accepted_at IS NULL AND NEW.accepted_at IS NOT NULL)
  EXECUTE FUNCTION public.fr_v23_admin_binding_check();
 CREATE FUNCTION public.fr_v23_admin_draft_activation() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  IF OLD.status='RASCUNHO_INATIVO' AND NEW.status='ATIVO' AND EXISTS(
  SELECT 1 FROM public.invitations i JOIN public.fr_v23_admin_invite_bindings b ON b.invitation_id=i.id

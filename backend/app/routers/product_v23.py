@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field
 from ..dependencies import bearer_token
-from ..v23_transaction import V23Transaction, require_v23_runtime_release
+from ..v23_transaction import V23ReadTransaction, V23Transaction, require_v23_runtime_release
 
 class PrivateProductRoute(APIRoute):
     """Do not echo evidence references or cache private V2.3 responses."""
@@ -39,6 +39,11 @@ async def unreleased_transaction(_release=Depends(require_v23_runtime_release)):
     # The original application owns the pool and commits each SQL operation.
     # No pool is acquired while the release gate denies execution.
     return V23Transaction()
+
+
+async def read_only_transaction():
+    """Existing SQL reads attest the deployed catalog per transaction."""
+    return V23ReadTransaction()
 
 class Strict(BaseModel):
     model_config=ConfigDict(extra="forbid")
@@ -372,7 +377,7 @@ async def preview_policy(tenant_id:UUID,p:PolicyInput,request:Request,conn=Depen
         bearer_token(request),tenant_id,p.request_id,p.start,p.first_due,p.last_due,p.closing,p.quota_cents,p.admin_bps,p.late_days,p.late_competences,p.mode,p.document_id))
 
 @router.get("/cycles/{cycle_id}/policy")
-async def read_policy(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+async def read_policy(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(read_only_transaction)):
     return await call(conn.fetchrow("SELECT * FROM public.fr_v23_read_policy($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
 
 @router.post("/cycles/{cycle_id}/policy-acceptance")
@@ -401,27 +406,27 @@ async def review(tenant_id:UUID,receipt_id:UUID,action:Literal["CONFIRM","REVERS
         bearer_token(request),tenant_id,receipt_id,action,p.request_id,p.occurred,p.evidence_ref))
 
 @router.get("/manual-receipts/{receipt_id}")
-async def read_receipt(tenant_id:UUID,receipt_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+async def read_receipt(tenant_id:UUID,receipt_id:UUID,request:Request,conn=Depends(read_only_transaction)):
     return await call(conn.fetchrow("SELECT * FROM public.fr_v23_receipt($1,$2,$3)",bearer_token(request),tenant_id,receipt_id))
 
 @router.get("/cycles/{cycle_id}/financial-summary")
-async def cycle_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+async def cycle_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(read_only_transaction)):
     row = await call(conn.fetchrow("SELECT * FROM public.fr_v23_cycle_summary($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
     return _financial_summary(row, cycle_id)
 
 @router.get("/cycles/{cycle_id}/my-contributions")
-async def member_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+async def member_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(read_only_transaction)):
     row = await call(conn.fetchrow("SELECT * FROM public.fr_v23_member_summary($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
     return _financial_summary(row, cycle_id, member=True)
 
 @router.get("/cycles/{cycle_id}/members/{membership_id}/contribution-position")
-async def contribution_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,reference_date:date,request:Request,conn=Depends(unreleased_transaction)):
+async def contribution_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,reference_date:date,request:Request,conn=Depends(read_only_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_contribution_position($1,$2,$3,$4,$5)::text AS payload",
         bearer_token(request),tenant_id,cycle_id,membership_id,reference_date))
     return readback_payload(row)
 
 @router.get("/cycles/{cycle_id}/members/{membership_id}/capital-days-scenario")
-async def capital_days_scenario(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,cutoff_exclusive:date,request:Request,conn=Depends(unreleased_transaction)):
+async def capital_days_scenario(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,cutoff_exclusive:date,request:Request,conn=Depends(read_only_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_capital_days_scenario($1,$2,$3,$4,$5)::text AS payload",
         bearer_token(request),tenant_id,cycle_id,membership_id,cutoff_exclusive))
     return readback_payload(row)
@@ -432,19 +437,19 @@ async def exit_request(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,p:ExitInp
         bearer_token(request),tenant_id,cycle_id,membership_id,p.request_id,p.policy_hash))
 
 @router.get("/cycles/{cycle_id}/members/{membership_id}/reconciliation-position")
-async def reconciliation_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+async def reconciliation_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,request:Request,conn=Depends(read_only_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_reconciliation_position($1,$2,$3,$4)::text AS payload",
         bearer_token(request),tenant_id,cycle_id,membership_id))
     return _financial_reconciliation(readback_payload(row), tenant_id, cycle_id, membership_id)
 
 @router.get("/cycles/{cycle_id}/members/{membership_id}/exit-request")
-async def exit_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+async def exit_position(tenant_id:UUID,cycle_id:UUID,membership_id:UUID,request:Request,conn=Depends(read_only_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_exit_position($1,$2,$3,$4)::text AS payload",
         bearer_token(request),tenant_id,cycle_id,membership_id))
     return readback_payload(row)
 
 @router.get("/cycles/{cycle_id}/closing-basis")
-async def closing_basis(tenant_id:UUID,cycle_id:UUID,cutoff_exclusive:date,request:Request,conn=Depends(unreleased_transaction)):
+async def closing_basis(tenant_id:UUID,cycle_id:UUID,cutoff_exclusive:date,request:Request,conn=Depends(read_only_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_closing_basis($1,$2,$3,$4)::text AS payload",
         bearer_token(request),tenant_id,cycle_id,cutoff_exclusive))
     return _financial_closing(readback_payload(row), tenant_id, cycle_id, cutoff_exclusive)
@@ -455,13 +460,13 @@ async def expense_event(tenant_id:UUID,cycle_id:UUID,p:ExpenseInput,request:Requ
         bearer_token(request),tenant_id,cycle_id,p.request_id,p.action,p.original_id,p.cents,p.occurred,p.reference,p.evidence_ref))
 
 @router.get("/cycles/{cycle_id}/expenses")
-async def expense_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+async def expense_summary(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(read_only_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_expense_summary($1,$2,$3)::text AS payload",
         bearer_token(request),tenant_id,cycle_id))
     return _financial_expenses(readback_payload(row), tenant_id, cycle_id)
 
 @router.get("/cycles/{cycle_id}/reserves")
-async def read_reserves(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(unreleased_transaction)):
+async def read_reserves(tenant_id:UUID,cycle_id:UUID,request:Request,conn=Depends(read_only_transaction)):
     row = await call(conn.fetchrow("SELECT * FROM public.fr_v23_reserves($1,$2,$3)",bearer_token(request),tenant_id,cycle_id))
     return _financial_reserves(row)
 
@@ -471,22 +476,22 @@ async def reserve_event(tenant_id:UUID,cycle_id:UUID,p:ReservationInput,request:
         bearer_token(request),tenant_id,cycle_id,p.request_id,p.action,p.cents,p.related_hold,p.reason))
 
 @router.get("/cycles")
-async def cycle_directory(tenant_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(unreleased_transaction)):
+async def cycle_directory(tenant_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(read_only_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_cycle_directory($1,$2,$3)::text AS payload",bearer_token(request),tenant_id,offset))
     return readback_payload(row)
 
 @router.get("/cycles/{cycle_id}/workspace")
-async def workspace(tenant_id:UUID,cycle_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(unreleased_transaction)):
+async def workspace(tenant_id:UUID,cycle_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(read_only_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload",bearer_token(request),tenant_id,cycle_id,offset))
     return _financial_workspace(readback_payload(row), tenant_id, cycle_id, offset)
 
 @router.get("/form-options")
-async def document_options(tenant_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(unreleased_transaction)):
+async def document_options(tenant_id:UUID,request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(read_only_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_form_options($1,$2,NULL::uuid,'DOCUMENT',$3)::text AS payload",bearer_token(request),tenant_id,offset))
     return readback_payload(row)
 
 @router.get("/cycles/{cycle_id}/form-options")
-async def cycle_form_options(tenant_id:UUID,cycle_id:UUID,kind:Literal["ADMIT","CONFIRM","REVERSE","CONTEST","RELEASE"],request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(unreleased_transaction)):
+async def cycle_form_options(tenant_id:UUID,cycle_id:UUID,kind:Literal["ADMIT","CONFIRM","REVERSE","CONTEST","RELEASE"],request:Request,offset:int=Query(0,ge=0,le=10000),conn=Depends(read_only_transaction)):
     row=await call(conn.fetchrow("SELECT public.fr_v23_form_options($1,$2,$3,$4,$5)::text AS payload",bearer_token(request),tenant_id,cycle_id,kind,offset))
     return readback_payload(row)
 @router.post("/cycles/{cycle_id}/invitations")

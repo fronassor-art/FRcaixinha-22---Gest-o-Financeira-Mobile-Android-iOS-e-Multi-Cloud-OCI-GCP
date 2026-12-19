@@ -28,6 +28,7 @@ async def main():
         return None
     assert product_v23.unreleased_transaction not in app.dependency_overrides
     app.dependency_overrides[require_v23_runtime_release]=isolated_ci_release
+    app.dependency_overrides[product_v23.read_only_transaction]=lambda:product_v23.V23Transaction()
     async def user():
         u=uuid4()
         await owner.execute("INSERT INTO public.users(id,email,full_name,cpf,phone,status) VALUES($1,$2,'CI V23',$3,'+550000000000','ACTIVE')",u,f"ci-v23-{u}@example.invalid",u.hex[:14])
@@ -790,6 +791,87 @@ async def main():
             # Committed only in the preflighted, disposable CI service, so the
             # existing asyncpg login (not SET ROLE) sees the ACL transition.
             await owner.execute("REVOKE EXECUTE ON FUNCTION "+sigs+" FROM frcaixinha_pg18_app")
+            # Seed the exact R105C97 app-role ACL in this disposable fixture.
+            # The candidate artifact itself performs every REVOKE.
+            await owner.execute("""
+                GRANT SELECT ON public.contract_acceptances,public.contract_documents,
+                 public.contributions,public.member_lifecycle_requests TO frcaixinha_app_role;
+                GRANT SELECT,INSERT,UPDATE,DELETE ON public.cycles,public.loans,
+                 public.memberships,public.tenants TO frcaixinha_app_role;
+                GRANT SELECT,INSERT ON public.ledger_accounts,public.ledger_entries,
+                 public.ledger_transactions TO frcaixinha_app_role;
+                GRANT SELECT(id,full_name) ON public.users TO frcaixinha_app_role;
+            """)
+            affected=(
+                "contract_acceptances","contract_documents","contributions","cycles",
+                "ledger_accounts","ledger_entries","ledger_transactions","loans",
+                "member_lifecycle_requests","memberships","tenants","users",
+            )
+            async def acl_receipt():
+                return tuple(tuple(row.values()) for row in await owner.fetch("""
+                    SELECT c.relname::text AS rel,''::text AS col,
+                      x.grantee,x.grantor,x.privilege_type,x.is_grantable
+                    FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                    CROSS JOIN LATERAL pg_catalog.aclexplode(
+                      COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) x
+                    WHERE n.nspname='public' AND c.relname=ANY($1::text[])
+                    UNION ALL
+                    SELECT c.relname::text,a.attname::text,
+                      x.grantee,x.grantor,x.privilege_type,x.is_grantable
+                    FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                    JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+                    CROSS JOIN LATERAL pg_catalog.aclexplode(
+                      COALESCE(a.attacl,ARRAY[]::pg_catalog.aclitem[])) x
+                    WHERE n.nspname='public' AND c.relname=ANY($1::text[])
+                      AND a.attnum>0 AND NOT a.attisdropped
+                    ORDER BY 1,2,3,4,5,6
+                """,affected))
+            async def data_counts():
+                result=[]
+                for table in affected:
+                    count=await owner.fetchval('SELECT count(*) FROM public."'+table+'"')
+                    result.append((table,count))
+                return tuple(result)
+            original_acl=await acl_receipt()
+            original_counts=await data_counts()
+            candidate=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/
+                       "r105c100_revoke_legacy_app_read_acl.sql").read_text()
+            reverse=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/
+                     "r105c102_restore_legacy_app_read_acl.sql").read_text()
+            await owner.execute("RESET frfinance.m41320_ci")
+            try:
+                await owner.execute(candidate)
+            except asyncpg.PostgresError:
+                await owner.execute("ROLLBACK")
+            else:
+                raise AssertionError("R105C102_IDENTITY_PREFLIGHT_ACCEPTED")
+            assert await acl_receipt()==original_acl
+            await owner.execute("SET frfinance.m41320_ci='DISPOSABLE_ONLY'")
+            await owner.execute("GRANT TRUNCATE ON public.contributions TO frcaixinha_app_role")
+            try:
+                await owner.execute(candidate)
+            except asyncpg.PostgresError:
+                await owner.execute("ROLLBACK")
+            else:
+                raise AssertionError("R105C102_ACL_DRIFT_ACCEPTED")
+            await owner.execute("REVOKE TRUNCATE ON public.contributions FROM frcaixinha_app_role")
+            assert await acl_receipt()==original_acl
+            async with pool.acquire() as db:
+                assert await db.fetchval(
+                    "SELECT pg_catalog.has_table_privilege(current_user,"
+                    "'public.contributions','SELECT')") is True
+            await owner.execute(candidate)
+            assert await data_counts()==original_counts
+            async with pool.acquire() as db:
+                try:
+                    await db.fetchval("SELECT count(*) FROM public.contributions")
+                except asyncpg.PostgresError as exc:
+                    assert exc.sqlstate=="42501"
+                else:
+                    raise AssertionError("R105C102_DIRECT_TABLE_READ_ACCEPTED")
+            app.dependency_overrides.pop(product_v23.read_only_transaction, None)
             try:
                 async with pool.acquire() as db:
                     assert await db.fetchval("SELECT current_user=session_user AND session_user='frcaixinha_pg18_app' AND current_database()='frcaixinha_ci' AND inet_server_port()=5432")
@@ -825,6 +907,23 @@ async def main():
                 assert responses15[cy+"/workspace"]["membership_id"]==str(ma)
                 assert responses15[cy+"/workspace"]["reserves"] is None
                 assert responses15[cy+"/policy"]["policy_hash"]==payload2["policy_hash"]
+                # Real PG18 negative attestations: direct ACL, inherited ACL,
+                # function EXECUTE drift and wrong session identity all fail closed.
+                await owner.execute("GRANT SELECT ON public.contributions TO frcaixinha_pg18_app")
+                denied=await client.get(prefix+cy+"/workspace",headers=ha)
+                assert denied.status_code==503
+                await owner.execute("REVOKE SELECT ON public.contributions FROM frcaixinha_pg18_app")
+                await owner.execute("GRANT SELECT ON public.contributions TO frcaixinha_app_role")
+                denied=await client.get(prefix+cy+"/workspace",headers=ha)
+                assert denied.status_code==503
+                await owner.execute("REVOKE SELECT ON public.contributions FROM frcaixinha_app_role")
+                await owner.execute("GRANT EXECUTE ON FUNCTION public.fr_v23_record(text,uuid,uuid,uuid,bigint,text,date,text,text) TO frcaixinha_pg18_app")
+                denied=await client.get(prefix+cy+"/workspace",headers=ha)
+                assert denied.status_code==503
+                await owner.execute("REVOKE EXECUTE ON FUNCTION public.fr_v23_record(text,uuid,uuid,uuid,bigint,text,date,text,text) FROM frcaixinha_pg18_app")
+                from app.v23_transaction import _READ_EXECUTOR_IDENTITY
+                assert await owner.fetchval(_READ_EXECUTOR_IDENTITY,
+                    "frcaixinha_pg18_app","frcaixinha_ci",5432) is False
                 for suffix,headers in [
                     (cy+"/workspace",ho),(cy+"/workspace",hb),
                     (cy+"/closing-basis?cutoff_exclusive=2027-01-12",ha),
@@ -856,6 +955,15 @@ async def main():
                 print("M42915_REAL_LOGIN_14_EXECUTE_15_HTTP_GET_11_WRITE_ACL_DENIED_ANDROID_READBACK=PASS")
             finally:
                 await owner.execute("GRANT EXECUTE ON FUNCTION "+sigs+" TO frcaixinha_pg18_app")
+                await owner.execute(reverse)
+                assert await acl_receipt()==original_acl,"R105C102_ROLLBACK_ACL_DRIFT"
+                assert await data_counts()==original_counts,"R105C102_ROLLBACK_DATA_DRIFT"
+                await owner.execute(candidate)
+                await owner.execute(reverse)
+                assert await acl_receipt()==original_acl,"R105C102_REAPPLY_ACL_DRIFT"
+                assert await data_counts()==original_counts,"R105C102_REAPPLY_DATA_DRIFT"
+                await owner.execute("RESET frfinance.m41320_ci")
+                app.dependency_overrides[product_v23.read_only_transaction]=lambda:product_v23.V23Transaction()
                 assert await owner.fetch(catalog_sql)==before_acl,"M42915_CI_ACL_RESTORE_DRIFT"
             print("M42915_CI_FUNCTION_ACL_RESTORED=PASS")
             # M41400: compose canonical identity proof with cycle consent; no financial admission.
