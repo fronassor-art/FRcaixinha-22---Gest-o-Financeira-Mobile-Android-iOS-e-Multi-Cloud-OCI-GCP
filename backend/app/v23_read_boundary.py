@@ -116,8 +116,8 @@ EXPECTED_V23_READ_RELATIONS = frozenset({
     "sessions", "tenants", "users",
 })
 _RELATION_ATTESTATION_SQL = """
-SELECT n.nspname AS schema_name,c.relname AS relation_name,c.relkind,
- pg_catalog.pg_get_userbyid(c.relowner) AS owner_name,c.relrowsecurity AS rls,
+SELECT n.nspname::text AS schema_name,c.relname::text AS relation_name,c.relkind::text AS relkind,
+ pg_catalog.pg_get_userbyid(c.relowner)::text AS owner_name,c.relrowsecurity AS rls,
  c.relforcerowsecurity AS force_rls,
  ARRAY(SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) p
        WHERE pg_catalog.has_table_privilege(session_user,c.oid,p)) AS app_table_privileges,
@@ -219,7 +219,7 @@ def verify_v23_relation_rows(rows, referenced_relations, *, function_owner="frc_
 
 def v23_relation_diagnostics(rows, referenced_relations, *, relation_owner="frc_ai_owner"):
     """Return bounded relation failure reasons for disposable CI logs only."""
-    observed = {row.get("relation_name"): row for row in rows if isinstance(row, Mapping)}
+    observed = {row.get("relation_name"): row for row in rows if hasattr(row, "get")}
     problems = []
     missing = sorted(EXPECTED_V23_READ_RELATIONS - set(observed))
     if missing:
