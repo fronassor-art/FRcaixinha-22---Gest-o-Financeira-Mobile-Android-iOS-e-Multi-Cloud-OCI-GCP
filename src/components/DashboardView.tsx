@@ -161,7 +161,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, onNavigateT
   }
 
   const data = current.tenant!;
-  const member = role === 'TENANT_MEMBER';
+  const member = false;
   const cards = [
     { name: 'Cotas', value: data.quota_count_visible, icon: Layers3 },
     { name: 'Contribuições', value: data.contribution_count_visible, icon: Wallet },
