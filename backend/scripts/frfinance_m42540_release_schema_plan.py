@@ -32,7 +32,15 @@ PAIR = {
 # they never enter the historical migration catalog or an apply plan.
 CANDIDATE_MANIFEST = "docs/FR_FINANCE_R105C102_CONTINUIDADE.md"
 CANDIDATE_MANIFEST_SHA256 = "30a0f3c62ca25a88509a739b38607520d1f046ca4067813945420d878daad560"
+CANDIDATE_VERSION = "R105C111"
+# Current versioned candidate registry. The R105C102 document/hash pins below
+# remain historical evidence and are checked independently.
 CANDIDATE_SQL = {
+    "backend/migrations/candidates/r105c100_revoke_legacy_app_read_acl.sql": "bfd5c7cccafe5230ed65ed8893548cb8d20a05bf92cb9e740d84aae79ada40f8",
+    "backend/migrations/candidates/r105c102_restore_legacy_app_read_acl.sql": "1dfa99ce3296098a12fe7d993de88bc24a522273c5d004e3aaedc4c55d079b9e",
+    "backend/migrations/candidates/r105c102_acl_receipt_readonly.sql": "83103601e68f2cc03f3e6ed7fee8998919df9d29eff9f45078932bb1c553eb25",
+}
+CANDIDATE_SQL_HISTORICAL = {
     "backend/migrations/candidates/r105c100_revoke_legacy_app_read_acl.sql": "3a80d3d6ae73ed577de8bfb625e0844135776a3b87e65f7ef49a41badf3e89f5",
     "backend/migrations/candidates/r105c102_restore_legacy_app_read_acl.sql": "99585621a154b033e73e05993007b00ac3715158ecf8295eabbd8a1c0048c7e2",
     "backend/migrations/candidates/r105c102_acl_receipt_readonly.sql": "c762682eab1d696f6f919368bca1b471d7e3f92cff758b3696c0c2ef1bb14734",
@@ -123,13 +131,15 @@ def candidate_inventory(root, tracked):
         text = manifest.decode("utf-8")
     except UnicodeDecodeError:
         raise PlanDenied("M42540_CANDIDATE_MANIFEST") from None
+    for path, historical in sorted(CANDIDATE_SQL_HISTORICAL.items()):
+        if text.count(f"| {path} | {historical} |") != 1:
+            raise PlanDenied("M42540_HISTORICAL_CANDIDATE_MANIFEST")
     rows = []
     for path, expected in sorted(CANDIDATE_SQL.items()):
         content = source_bytes(root, path, tracked[path])
-        if (sha256(content).hexdigest() != expected
-                or text.count(f"| {path} | {expected} |") != 1):
+        if sha256(content).hexdigest() != expected:
             raise PlanDenied("M42540_CANDIDATE_HASH")
-        rows.append({"path": path, "git_blob": tracked[path], "sha256": expected,
+        rows.append({"version": CANDIDATE_VERSION, "path": path, "git_blob": tracked[path], "sha256": expected,
                      "classification": CANDIDATE_CLASSIFICATION[0],
                      "application": CANDIDATE_CLASSIFICATION[1],
                      "prerequisite": CANDIDATE_CLASSIFICATION[2],
@@ -179,6 +189,7 @@ def build_plan(target, root=ROOT):
         "local_equivalents_to_review": sum(row["local_equivalent_required"] for row in rows),
         "sql": rows,
         "candidate_sql": candidates,
+        "candidate_version": CANDIDATE_VERSION,
         "candidate_manifest_sha256": CANDIDATE_MANIFEST_SHA256,
         "sql112_113": {
             "sequence": ["migrations:112", "migrations:113"],

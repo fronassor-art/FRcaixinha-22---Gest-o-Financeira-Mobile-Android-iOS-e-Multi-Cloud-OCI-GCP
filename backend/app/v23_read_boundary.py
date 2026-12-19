@@ -121,10 +121,10 @@ SELECT n.nspname AS schema_name,c.relname AS relation_name,c.relkind,
  EXISTS(SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
    AND EXISTS(SELECT 1 FROM unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) p
               WHERE pg_catalog.has_column_privilege(session_user,c.oid,a.attnum,p))) AS app_column_privilege,
- EXISTS(SELECT 1 FROM pg_catalog.aclexplode(COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) a
+ EXISTS(SELECT 1 FROM pg_catalog.aclexplode(CASE WHEN c.relacl IS NULL THEN pg_catalog.acldefault('r',c.relowner) WHEN pg_catalog.cardinality(c.relacl)>0 THEN c.relacl END) a
    WHERE a.grantee=0 AND a.privilege_type IN ('SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER'))
  OR EXISTS(SELECT 1 FROM pg_catalog.pg_attribute ca CROSS JOIN LATERAL
-   pg_catalog.aclexplode(COALESCE(ca.attacl,ARRAY[]::pg_catalog.aclitem[])) a
+   pg_catalog.aclexplode(CASE WHEN pg_catalog.cardinality(ca.attacl)>0 THEN ca.attacl END) a
    WHERE ca.attrelid=c.oid AND ca.attnum>0 AND NOT ca.attisdropped AND a.grantee=0
      AND a.privilege_type IN ('SELECT','INSERT','UPDATE','REFERENCES')) AS public_privilege,
  CASE WHEN c.relname=ANY($1::text[]) THEN
@@ -300,8 +300,7 @@ SELECT p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')' AS si
  n.nspname AS schema_name, pg_catalog.pg_get_userbyid(p.proowner) AS owner_name,
  p.prosecdef AS security_definer, COALESCE(p.proconfig,ARRAY[]::text[]) AS function_config,
  pg_catalog.has_function_privilege(session_user,p.oid,'EXECUTE') AS app_execute,
- EXISTS(SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl,
-   pg_catalog.acldefault('f',p.proowner))) a
+ EXISTS(SELECT 1 FROM pg_catalog.aclexplode(CASE WHEN p.proacl IS NULL THEN pg_catalog.acldefault('f',p.proowner) WHEN pg_catalog.cardinality(p.proacl)>0 THEN p.proacl END) a
    WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS public_execute,
  e.extname AS extension_name, l.lanname AS language_name
 FROM pg_catalog.pg_proc p
@@ -323,8 +322,8 @@ async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", 
         "pg_catalog.pg_get_userbyid(p.proowner) AS owner_name, p.prosecdef AS security_definer, "
         "COALESCE(p.proconfig, ARRAY[]::text[]) AS function_config, "
         "pg_catalog.has_function_privilege(session_user, p.oid, 'EXECUTE') AS app_execute, "
-        "EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl, "
-        "pg_catalog.acldefault('f', p.proowner))) a WHERE a.grantee=0 "
+        "EXISTS (SELECT 1 FROM pg_catalog.aclexplode(CASE WHEN p.proacl IS NULL THEN "
+        "pg_catalog.acldefault('f', p.proowner) WHEN pg_catalog.cardinality(p.proacl)>0 THEN p.proacl END) a WHERE a.grantee=0 "
         "AND a.privilege_type='EXECUTE') AS public_execute, "
         "pg_catalog.has_function_privilege($1, p.oid, 'EXECUTE') AS v23_owner_execute, "
         "r.rolcanlogin AS owner_can_login, r.rolsuper AS owner_superuser, "

@@ -102,14 +102,14 @@ BEGIN
    SELECT array_agg(a.privilege_type ORDER BY a.privilege_type) INTO actual
    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
    CROSS JOIN LATERAL pg_catalog.aclexplode(
-     COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) a
+     CASE WHEN c.relacl IS NULL THEN pg_catalog.acldefault('r',c.relowner) WHEN pg_catalog.cardinality(c.relacl)>0 THEN c.relacl END) a
    WHERE s.nspname='public' AND c.relname=r.name AND a.grantee=group_oid
      AND a.grantor=owner_oid AND NOT a.is_grantable;
    IF actual IS DISTINCT FROM r.expected
       OR EXISTS(SELECT 1 FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
         CROSS JOIN LATERAL pg_catalog.aclexplode(
-          COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) a
+          CASE WHEN c.relacl IS NULL THEN pg_catalog.acldefault('r',c.relowner) WHEN pg_catalog.cardinality(c.relacl)>0 THEN c.relacl END) a
         WHERE s.nspname='public' AND c.relname=r.name
           AND a.grantee=group_oid AND (a.grantor<>owner_oid OR a.is_grantable))
    THEN RAISE EXCEPTION 'R105C102_TABLE_ACL_DRIFT'; END IF;
@@ -119,7 +119,7 @@ BEGIN
  JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
  JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
  CROSS JOIN LATERAL pg_catalog.aclexplode(
-   COALESCE(a.attacl,ARRAY[]::pg_catalog.aclitem[])) x
+   CASE WHEN pg_catalog.cardinality(a.attacl)>0 THEN a.attacl END) x
  WHERE s.nspname='public' AND c.relname='users'
    AND a.attnum>0 AND NOT a.attisdropped AND x.grantee=group_oid
    AND x.grantor=owner_oid AND NOT x.is_grantable;
@@ -128,7 +128,7 @@ BEGIN
       JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
       JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
       CROSS JOIN LATERAL pg_catalog.aclexplode(
-        COALESCE(a.attacl,ARRAY[]::pg_catalog.aclitem[])) x
+        CASE WHEN pg_catalog.cardinality(a.attacl)>0 THEN a.attacl END) x
       WHERE s.nspname='public' AND c.relname='users'
         AND a.attnum>0 AND NOT a.attisdropped AND x.grantee=group_oid
         AND (x.grantor<>owner_oid OR x.is_grantable))
@@ -138,11 +138,11 @@ BEGIN
   JOIN pg_catalog.pg_class c ON c.relname=l.name
   JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace AND s.nspname='public'
   WHERE EXISTS(SELECT 1 FROM pg_catalog.aclexplode(
-      COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) a
+      CASE WHEN c.relacl IS NULL THEN pg_catalog.acldefault('r',c.relowner) WHEN pg_catalog.cardinality(c.relacl)>0 THEN c.relacl END) a
       WHERE a.grantee IN (0,app_oid))
     OR EXISTS(SELECT 1 FROM pg_catalog.pg_attribute t
       CROSS JOIN LATERAL pg_catalog.aclexplode(
-        COALESCE(t.attacl,ARRAY[]::pg_catalog.aclitem[])) a
+        CASE WHEN pg_catalog.cardinality(t.attacl)>0 THEN t.attacl END) a
       WHERE t.attrelid=c.oid AND t.attnum>0 AND NOT t.attisdropped
         AND a.grantee IN (0,app_oid))
  ) THEN RAISE EXCEPTION 'R105C102_PUBLIC_OR_DIRECT_APP_ACL'; END IF;

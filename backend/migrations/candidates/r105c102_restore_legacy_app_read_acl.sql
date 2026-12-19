@@ -40,14 +40,14 @@ BEGIN
    IF EXISTS(SELECT 1 FROM pg_catalog.pg_class c
      JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
      CROSS JOIN LATERAL pg_catalog.aclexplode(
-       COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) a
+       CASE WHEN c.relacl IS NULL THEN pg_catalog.acldefault('r',c.relowner) WHEN pg_catalog.cardinality(c.relacl)>0 THEN c.relacl END) a
      WHERE s.nspname='public' AND c.relname=rel
        AND a.grantee IN (group_oid,app_oid))
      OR EXISTS(SELECT 1 FROM pg_catalog.pg_attribute t
        JOIN pg_catalog.pg_class c ON c.oid=t.attrelid
        JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
        CROSS JOIN LATERAL pg_catalog.aclexplode(
-         COALESCE(t.attacl,ARRAY[]::pg_catalog.aclitem[])) a
+         CASE WHEN pg_catalog.cardinality(t.attacl)>0 THEN t.attacl END) a
        WHERE s.nspname='public' AND c.relname=rel
          AND t.attnum>0 AND NOT t.attisdropped
          AND a.grantee IN (group_oid,app_oid))
@@ -86,7 +86,7 @@ BEGIN
    SELECT array_agg(a.privilege_type ORDER BY a.privilege_type) INTO actual
    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
    CROSS JOIN LATERAL pg_catalog.aclexplode(
-     COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) a
+     CASE WHEN c.relacl IS NULL THEN pg_catalog.acldefault('r',c.relowner) WHEN pg_catalog.cardinality(c.relacl)>0 THEN c.relacl END) a
    WHERE s.nspname='public' AND c.relname=r.name AND a.grantee=group_oid
      AND a.grantor=owner_oid AND NOT a.is_grantable;
    IF actual IS DISTINCT FROM r.expected
@@ -97,7 +97,7 @@ BEGIN
  JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
  JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
  CROSS JOIN LATERAL pg_catalog.aclexplode(
-   COALESCE(a.attacl,ARRAY[]::pg_catalog.aclitem[])) x
+   CASE WHEN pg_catalog.cardinality(a.attacl)>0 THEN a.attacl END) x
  WHERE s.nspname='public' AND c.relname='users'
    AND a.attnum>0 AND NOT a.attisdropped AND x.grantee=group_oid
    AND x.grantor=owner_oid AND NOT x.is_grantable;

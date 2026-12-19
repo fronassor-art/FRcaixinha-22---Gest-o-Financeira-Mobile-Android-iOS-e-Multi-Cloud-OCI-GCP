@@ -798,9 +798,9 @@ async def main():
             catalog_sql="""SELECT p.oid,format('%I.%I(%s)',n.nspname,p.proname,oidvectortypes(p.proargtypes)) AS sig,
                 has_function_privilege('frcaixinha_pg18_app',p.oid,'EXECUTE') AS allowed,
                 ARRAY(SELECT format('%s:%s:%s:%s',a.grantor,a.grantee,a.privilege_type,a.is_grantable)
-                    FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                    FROM aclexplode(CASE WHEN p.proacl IS NULL THEN acldefault('f',p.proowner) WHEN cardinality(p.proacl)>0 THEN p.proacl END) a
                     ORDER BY a.grantor,a.grantee,a.privilege_type,a.is_grantable) AS acl,
-                EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                EXISTS(SELECT 1 FROM aclexplode(CASE WHEN p.proacl IS NULL THEN acldefault('f',p.proowner) WHEN cardinality(p.proacl)>0 THEN p.proacl END) a
                     WHERE a.grantee='frcaixinha_pg18_app'::regrole AND a.grantor=p.proowner
                       AND a.privilege_type='EXECUTE' AND NOT a.is_grantable) AS direct
                 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
@@ -833,24 +833,22 @@ async def main():
             )
             async def acl_receipt():
                 return tuple(tuple(row.values()) for row in await owner.fetch("""
-                    SELECT c.relname::text AS rel,''::text AS col,
-                      x.grantee,x.grantor,x.privilege_type,x.is_grantable
+                    SELECT c.relname::text AS rel,NULL::text AS col,c.relacl IS NULL AS acl_is_null,pg_catalog.cardinality(c.relacl) AS acl_cardinality,c.relacl::text AS raw_acl,x.grantee,x.grantor,x.privilege_type,x.is_grantable
                     FROM pg_catalog.pg_class c
                     JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-                    CROSS JOIN LATERAL pg_catalog.aclexplode(
-                      COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) x
+                    LEFT JOIN LATERAL pg_catalog.aclexplode(
+                      CASE WHEN c.relacl IS NULL THEN pg_catalog.acldefault('r',c.relowner) WHEN pg_catalog.cardinality(c.relacl)>0 THEN c.relacl END) x ON true
                     WHERE n.nspname='public' AND c.relname=ANY($1::text[])
                     UNION ALL
-                    SELECT c.relname::text,a.attname::text,
-                      x.grantee,x.grantor,x.privilege_type,x.is_grantable
+                    SELECT c.relname::text,a.attname::text,a.attacl IS NULL AS acl_is_null,pg_catalog.cardinality(a.attacl) AS acl_cardinality,a.attacl::text AS raw_acl,x.grantee,x.grantor,x.privilege_type,x.is_grantable
                     FROM pg_catalog.pg_class c
                     JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
                     JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
-                    CROSS JOIN LATERAL pg_catalog.aclexplode(
-                      COALESCE(a.attacl,ARRAY[]::pg_catalog.aclitem[])) x
+                    LEFT JOIN LATERAL pg_catalog.aclexplode(
+                      CASE WHEN pg_catalog.cardinality(a.attacl)>0 THEN a.attacl END) x ON true
                     WHERE n.nspname='public' AND c.relname=ANY($1::text[])
                       AND a.attnum>0 AND NOT a.attisdropped
-                    ORDER BY 1,2,3,4,5,6
+                    ORDER BY 1,2,6,7,8,9
                 """,affected))
             async def data_counts():
                 result=[]
@@ -858,7 +856,30 @@ async def main():
                     count=await owner.fetchval('SELECT count(*) FROM public."'+table+'"')
                     result.append((table,count))
                 return tuple(result)
-            original_acl=await acl_receipt()
+            acl_shape = await owner.fetchrow(
+                "SELECT "
+                "(SELECT count(*) FROM pg_catalog.aclexplode("
+                "CASE WHEN pg_catalog.cardinality(NULL::pg_catalog.aclitem[])>0 "
+                "THEN NULL::pg_catalog.aclitem[] END)) AS null_n, "
+                "(SELECT count(*) FROM pg_catalog.aclexplode("
+                "CASE WHEN pg_catalog.cardinality(ARRAY[]::pg_catalog.aclitem[])>0 "
+                "THEN ARRAY[]::pg_catalog.aclitem[] END)) AS empty_n"
+            )
+            assert acl_shape["null_n"] == 0 and acl_shape["empty_n"] == 0
+            await owner.execute("CREATE TEMP TABLE r105c111_acl_probe(id integer)")
+            await owner.execute("GRANT SELECT ON pg_temp.r105c111_acl_probe TO frcaixinha_pg18_app WITH GRANT OPTION")
+            acl_grant = await owner.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c "
+                "CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) x "
+                "WHERE c.relname=$1 AND x.grantee=$2::pg_catalog.regrole "
+                "AND x.grantor=current_user::pg_catalog.regrole "
+                "AND x.privilege_type=$3 AND x.is_grantable)",
+                "r105c111_acl_probe", "frcaixinha_pg18_app", "SELECT"
+            )
+            assert acl_grant is True
+            await owner.execute("DROP TABLE pg_temp.r105c111_acl_probe")
+            print("R105C111_ACL_NULL_EMPTY_POPULATED_GRANTOR_GRANTEE_OPTION=PASS")
+            original_acl = await acl_receipt()
             original_counts=await data_counts()
             candidate=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/
                        "r105c100_revoke_legacy_app_read_acl.sql").read_text()

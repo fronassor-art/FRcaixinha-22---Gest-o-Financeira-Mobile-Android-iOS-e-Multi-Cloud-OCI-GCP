@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { BriefcaseBusiness, ChevronRight, Coins, Gift, Layers3, Megaphone, ShieldCheck, TrendingUp, Users, Wallet } from 'lucide-react';
 import { financialApi } from '../services/financialApiService';
+import { ProductTransactionalPanelV23 } from './ProductTransactionalPanelV23';
 import { AppState } from '../services/store';
 
 interface DashboardViewProps {
@@ -33,6 +34,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, onNavigateT
   useEffect(() => {
     let alive = true;
     setResult({ scope, status: 'loading' });
+    if (role === 'TENANT_MEMBER') {
+      setResult({ scope, status: 'ready' });
+      return () => { alive = false; };
+    }
     const request = role === 'MASTER'
       ? financialApi.fetchMasterOverview().then(master => {
           if (master.source !== 'POSTGRESQL_RLS') throw Error('Origem de dados inválida');
@@ -52,6 +57,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, onNavigateT
   const current: Result = result.scope === scope ? result : { scope, status: 'loading' };
   const heading = role === 'MASTER' ? 'Minha plataforma'
     : role === 'TENANT_ADMIN' ? 'Gestão da caixinha' : 'Meu painel';
+
+  if (role === "TENANT_MEMBER") {
+    return (
+      <section className="space-y-4" aria-label="Meu painel">
+        <div className="fr-green-card rounded-2xl p-5 text-white">
+          <p className="text-sm text-emerald-100">Olá, {firstName}</p>
+          <h2 className="mt-1 text-2xl font-bold text-[#f7d988]">Meu painel</h2>
+          <p className="mt-3 text-sm text-emerald-50/85">Consulte sua participação e obrigações autorizadas.</p>
+        </div>
+        <ProductTransactionalPanelV23 key={JSON.stringify([state.currentUserId, state.currentTenantId, role])} userId={state.currentUserId} tenantId={state.currentTenantId} role={role} />
+      </section>
+    );
+  }
 
   if (current.status !== 'ready') {
     return (

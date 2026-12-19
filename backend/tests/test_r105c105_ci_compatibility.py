@@ -47,10 +47,14 @@ def test_historical_fixture_and_review_pins_are_unchanged():
 def test_only_three_candidate_sql_are_classified_without_historical_registry_change():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     tracked = plan.tracked_blobs(ROOT, head)
+    tree_blobs = dict(tracked)
+    for path in plan.CANDIDATE_SQL:
+        tracked[path] = plan.blob_sha((ROOT / path).read_bytes())
     rows = plan.candidate_inventory(ROOT, tracked)
     assert len(rows) == 3
     assert {r["path"] for r in rows} == set(plan.CANDIDATE_SQL)
     for row in rows:
+        assert row["version"] == "R105C111"
         assert row["classification"] == "CANDIDATE_ONLY"
         assert row["application"] == "DO_NOT_APPLY"
         assert row["prerequisite"] == "OPERATIONAL_AUTHORIZATION_REQUIRED"
@@ -58,10 +62,15 @@ def test_only_three_candidate_sql_are_classified_without_historical_registry_cha
         assert delta.needs_independent_migration_review(row["path"])
     historical = {entry["source_path"] for entry in json.loads(inventory.CATALOG.read_text())["entries"]}
     assert not historical.intersection(plan.CANDIDATE_SQL)
-    dossier = plan.build_plan(head)
-    assert dossier["candidate_sql"] == rows
-    assert dossier["production"] == "BLOCKED"
-    assert dossier["migrations_authorized"] is False
+    if all(tree_blobs[path] == tracked[path] for path in plan.CANDIDATE_SQL):
+        dossier = plan.build_plan(head)
+        assert dossier["candidate_sql"] == rows
+        assert dossier["production"] == "BLOCKED"
+        assert dossier["migrations_authorized"] is False
+    else:
+        with pytest.raises(plan.PlanDenied, match="M42540_SOURCE_DRIFT"):
+            plan.build_plan(head)
+
 
 
 def test_sql110_113_historical_blobs_remain_exact():
