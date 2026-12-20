@@ -215,3 +215,14 @@ def test_read_binding_allows_only_exact_disposable_pg18_ci_target():
         altered = dict(env, **changed)
         with pytest.raises(HTTPException):
             transaction._read_executor_binding(dsn, altered)
+
+def test_document_form_options_uses_bound_argument_signature():
+    statement = "SELECT public.fr_v23_form_options($1,$2,NULL::uuid,'DOCUMENT',$3)::text AS payload"
+    args = ("a" * 64, uuid4(), 0)
+    assert transaction._valid_call_shape(statement, args, read_only=True)
+    assert not transaction._valid_call_shape(statement, ("a" * 64, uuid4(), True), read_only=True)
+
+def test_cycle_form_options_keeps_full_function_signature():
+    statement = "SELECT public.fr_v23_form_options($1,$2,$3,$4,$5)::text AS payload"
+    args = ("a" * 64, uuid4(), uuid4(), "ADMIT", 0)
+    assert transaction._valid_call_shape(statement, args, read_only=True)

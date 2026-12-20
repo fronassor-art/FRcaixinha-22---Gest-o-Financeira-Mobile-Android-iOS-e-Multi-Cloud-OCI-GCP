@@ -177,6 +177,9 @@ _READ_SIGNATURE_BY_NAME = {
     for signature in READ_EXECUTE
 }
 _READ_ARGUMENT_TYPES = {"text": str, "uuid": UUID, "integer": int, "date": date}
+_READ_BOUND_SIGNATURES = {
+    "SELECT public.fr_v23_form_options($1,$2,NULL::uuid,'DOCUMENT',$3)::text AS payload": ("text", "uuid", "integer"),
+}
 
 
 def _ci_read_diagnostic(stage, exc=None):
@@ -201,6 +204,7 @@ def _valid_call_shape(statement, args, *, read_only):
         return all(value is None or type(value) in (str, int, bool, float, Decimal, date, datetime, UUID) for value in args)
     match = re.search(r"public\.(fr_v23_[a-z_]+)\(", statement)
     signature = _READ_SIGNATURE_BY_NAME.get(match.group(1)) if match else None
+    signature = _READ_BOUND_SIGNATURES.get(statement, signature)
     if signature is None or len(signature) != len(args):
         return False
     for index, (type_name, value) in enumerate(zip(signature, args)):
