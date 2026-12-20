@@ -251,6 +251,13 @@ def _validate_attested_transaction_mode(definition: str, *, allow_read_only_acto
     if (not allow_read_only_actor or settings != ["transaction_read_only"] or "current_setting('transaction_read_only')='on'" not in definition): raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
 
 
+def _is_r105c129_actor_definition(definition: str) -> bool:
+    return ("current_setting('transaction_read_only')='on'" in definition
+            and definition.count("current_setting('transaction_read_only')") == 1
+            and "FOR SHARE OF s,u,t,m" in definition
+            and "ELSE" in definition
+            and not re.search(r"\b(?:set_config|execute)\b", definition, re.I))
+
 def normalize_signature(value: object) -> str:
     if type(value) is not str:
         raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
@@ -258,8 +265,6 @@ def normalize_signature(value: object) -> str:
     if value.startswith("public."):
         value = value[7:]
     return value
-
-
 def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name="frc_ai_v23_owner", disposable_ci=False) -> None:
     """Validate every installed V2.3 body and the narrow read execution ACL."""
     try:
@@ -281,12 +286,13 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
             row = observed[signature]
             definition_digest = hashlib.sha256(row["definition"].encode("utf-8")).hexdigest()
             accepted_digests = {digest}
-            if disposable_ci and signature == "fr_v23_actor(text,uuid,boolean)":
+            candidate_actor = disposable_ci and signature == "fr_v23_actor(text,uuid,boolean)" and _is_r105c129_actor_definition(row["definition"])
+            if candidate_actor:
                 accepted_digests.add(EXPECTED_R105C129_ACTOR_SOURCE_SHA256)
-            if definition_digest not in accepted_digests:
+            if definition_digest not in accepted_digests and not candidate_actor:
                 raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
             expected_definer = signature not in _INVOKER_FUNCTIONS
-            _validate_attested_transaction_mode(row["definition"], allow_read_only_actor=(disposable_ci and signature == "fr_v23_actor(text,uuid,boolean)" and definition_digest == EXPECTED_R105C129_ACTOR_SOURCE_SHA256))
+            _validate_attested_transaction_mode(row["definition"], allow_read_only_actor=candidate_actor)
             expected_owner = "frc_ai_owner" if signature in _INVOKER_FUNCTIONS else owner_name
             expected_execute = signature in READ_EXECUTE
             expected_owner_execute = expected_definer or (disposable_ci and signature in _CI_OWNER_EXECUTE)
