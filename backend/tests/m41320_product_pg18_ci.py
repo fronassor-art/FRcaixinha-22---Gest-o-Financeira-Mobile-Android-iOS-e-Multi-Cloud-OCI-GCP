@@ -49,6 +49,7 @@ from app.routers import product_v23
 from app.config import settings
 from app.database import get_db_pool, close_db_pool
 from app.v23_transaction import require_v23_runtime_release
+from app.v23_onboarding_execution import require_onboarding_executor
 
 async def main():
     expected={"GITHUB_ACTIONS":"true","FRCAIXINHA_CI_ISOLATED":"1","PGHOST":"127.0.0.1","PGPORT":"5432","PGUSER":"postgres","PGPASSWORD":"ci-test-only","PGDATABASE":"frcaixinha_ci","PIX_REAL":"OFF","PAGAMENTOS_REAIS":"OFF","ATIVACAO_REAL":"OFF"}
@@ -82,14 +83,15 @@ async def main():
                     "table":getattr(exc,"table_name",None),
                     "constraint":getattr(exc,"constraint_name",None)})
             raise
-    product_v23.V23Transaction.fetchrow=capture_admission_error
     async def isolated_ci_release():
         # In-process test override of the release gate only. The real
         # transaction implementation and original routes are NOT overridden.
         return None
     assert product_v23.unreleased_transaction not in app.dependency_overrides
-    app.dependency_overrides[require_v23_runtime_release]=isolated_ci_release
-    app.dependency_overrides[product_v23.read_only_transaction]=lambda:product_v23.V23Transaction()
+    assert not any(dependency in app.dependency_overrides for dependency in (
+        require_v23_runtime_release, product_v23.read_only_transaction,
+        require_onboarding_executor,
+    ))
     async def user():
         u=uuid4()
         await owner.execute("INSERT INTO public.users(id,email,full_name,cpf,phone,status) VALUES($1,$2,'CI V23',$3,'+550000000000','ACTIVE')",u,f"ci-v23-{u}@example.invalid",u.hex[:14])
@@ -106,6 +108,9 @@ async def main():
         await owner.execute("INSERT INTO public.sessions(token_hash,user_id,active_role,active_tenant_id,expires_at) VALUES(encode(public.digest($1,'sha256'),'hex'),$2,$3,$4,now()+interval '30 minutes')",raw,u,role,t)
         return {"Authorization":"Bearer "+raw}
     try:
+        product_v23.V23Transaction.fetchrow=capture_admission_error
+        app.dependency_overrides[require_v23_runtime_release]=isolated_ci_release
+        app.dependency_overrides[product_v23.read_only_transaction]=lambda:product_v23.V23Transaction()
         # M42867: additional tenant-bound FK on the new event table only.
         # This suite is already fenced to the original disposable CI service.
         await owner.execute("ALTER TABLE public.fr_v23_events ADD CONSTRAINT fr_v23_event_ledger_tenant_fk FOREIGN KEY(ledger_id,tenant_id) REFERENCES public.ledger_transactions(id,tenant_id)")
@@ -1247,17 +1252,62 @@ async def main():
             await owner.execute("UPDATE public.sessions SET revoked_at=now() WHERE token_hash=encode(public.digest($1,'sha256'),'hex')",h["Authorization"].split()[1])
             await post("/manual-receipts",selected,h,403)
             await get("/form-options",h,403)
-        # The existing suite exercised the original application routes, not
-        # an alternate router or transaction override. Restore the default gate.
-        from app.v23_onboarding_execution import require_onboarding_executor
-        app.dependency_overrides.pop(require_onboarding_executor,None)
-        app.dependency_overrides.pop(require_v23_runtime_release,None)
+        # The race tenant's administrator has already completed a successful
+        # preview and cycle creation. Confirm the same session, role and tenant
+        # remain valid before testing the release boundary independently.
+        assert await owner.fetchval("""
+            SELECT EXISTS (
+                SELECT 1 FROM public.sessions s
+                JOIN public.users u ON u.id=s.user_id
+                JOIN public.tenants t ON t.id=s.active_tenant_id
+                JOIN public.memberships m ON m.tenant_id=t.id AND m.user_id=u.id
+                WHERE s.token_hash=encode(public.digest($1,'sha256'),'hex')
+                  AND s.user_id=$2 AND s.active_role='TENANT_ADMIN'
+                  AND s.active_tenant_id=$3 AND s.revoked_at IS NULL
+                  AND s.expires_at>clock_timestamp()
+                  AND u.status='ACTIVE' AND t.status='ATIVO'
+                  AND m.role='TENANT_ADMIN' AND m.status='ATIVA'
+            )
+        """, race_headers["Authorization"].split()[1], race_admin, race_tenant) is True
+        for dependency in (require_onboarding_executor, require_v23_runtime_release,
+                           product_v23.read_only_transaction):
+            app.dependency_overrides.pop(dependency, None)
+        assert not any(dependency in app.dependency_overrides for dependency in (
+            require_onboarding_executor, require_v23_runtime_release,
+            product_v23.read_only_transaction, product_v23.unreleased_transaction,
+        ))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://ci.invalid") as client:
-            blocked=await client.get(prefix+"/cycles",headers=h)
-            assert blocked.status_code==503 and blocked.headers["cache-control"]=="no-store"
+            # Preview is a registered write route and actually depends on the
+            # release gate. Its valid request must be rejected before SQL runs.
+            blocked_write=await client.post(race_prefix+"/policies/preview",
+                json=race_form,headers=race_headers)
+            assert blocked_write.status_code==503 and blocked_write.headers["cache-control"]=="no-store"
+            assert blocked_write.json()=={"detail":"Integração V2.3 aguarda instalação e aceite da fronteira SQL."}
+            print("R105C136_WRITE_RELEASE_GATE_503=PASS")
+            # ACL restoration intentionally returns the fixture to its legacy
+            # state. The real read transaction must reject that catalog.
+            from app.v23_read_boundary import V23ReadAttestationError, verify_v23_read_catalog
+            async with pool.acquire() as db:
+                async with db.transaction(isolation="serializable", readonly=True, deferrable=True):
+                    assert await db.fetchval(
+                        "SELECT pg_catalog.has_table_privilege(current_user,"
+                        "'public.contributions','SELECT')") is True
+                    try:
+                        await verify_v23_read_catalog(db,
+                            owner_name="frcaixinha_pg18_v23_owner_ci",
+                            relation_owner="postgres",disposable_ci=True)
+                    except V23ReadAttestationError:
+                        pass
+                    else:
+                        raise AssertionError("R105C136_RESTORED_LEGACY_ACL_READ_ACCEPTED")
+            blocked_read=await client.get(race_prefix+"/cycles",headers=race_headers)
+            assert blocked_read.status_code==503 and blocked_read.headers["cache-control"]=="no-store"
+            assert blocked_read.json()=={"detail":"Authenticated read unavailable."}
+            print("R105C136_RESTORED_LEGACY_ACL_READ_503=PASS")
             blocked_onboarding=await client.post(settings.API_V1_STR+"/v23/onboarding/admin/preliminary-login",
                 json={"email":"ci@example.invalid","password":"CI-Only-Password!"})
             assert blocked_onboarding.status_code==503 and blocked_onboarding.headers["cache-control"]=="no-store"
+            assert blocked_onboarding.json()=={"detail":"Contratação V2.3 bloqueada."}
         print("M42810_ORIGINAL_ONBOARDING_HTTP_AND_SAAS=PASS")
         print("M42800_ORIGINAL_FASTAPI_POOL_AND_TRANSACTION=PASS")
         print("M41800_CONTRIBUTION_POSITION_SCOPE_PARTIAL_REVERSE_DISTINCT_THRESHOLDS=PASS")
@@ -1273,8 +1323,16 @@ async def main():
         print("M41400_NEW_IDENTITY_REISSUE_DUAL_PROOF_ATOMIC_CONSENT_RACE=PASS")
         print("M41410_PRELIMINARY_ADMIN_A_INDEPENDENT_SAAS_PERIODS_DRAFT_GATE_B=PASS")
     finally:
-        app.dependency_overrides.pop(require_v23_runtime_release,None)
-        await close_db_pool()
-        await owner.close()
+        primary_failure = sys.exception()
+        for dependency in (require_onboarding_executor, require_v23_runtime_release,
+                           product_v23.read_only_transaction):
+            app.dependency_overrides.pop(dependency, None)
+        product_v23.V23Transaction.fetchrow = original_fetchrow
+        cleanup_failures = []
+        await _run_cleanup_step("close_db_pool", close_db_pool, cleanup_failures)
+        await _run_cleanup_step("close_owner", owner.close, cleanup_failures)
+        cleanup_error = _compose_cleanup_failure(primary_failure, cleanup_failures)
+        if cleanup_error is not None:
+            raise cleanup_error
 
 if __name__=="__main__": asyncio.run(main())
