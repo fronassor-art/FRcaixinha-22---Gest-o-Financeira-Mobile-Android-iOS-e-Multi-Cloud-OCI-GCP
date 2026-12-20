@@ -162,7 +162,7 @@ def _read_relation_references(function_rows, relation_names):
         changed=False
         for signature in tuple(closure):
             body=observed[signature]["definition"]
-            _validate_attested_transaction_mode(body, allow_read_only_actor=False)
+            _validate_attested_transaction_mode(body, allow_read_only_actor=_is_r105c129_actor_definition(body))
             # Pinned bodies provide the source inventory; pg_depend alone does
             # not describe every PL/pgSQL call. pg_catalog is trusted only under
             # the pinned PostgreSQL 18 and search_path checks.
