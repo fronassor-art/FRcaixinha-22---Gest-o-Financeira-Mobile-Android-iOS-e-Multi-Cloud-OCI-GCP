@@ -143,6 +143,14 @@ export function parseReconciliationPosition(v:unknown,s:Scope,cycle:string,membe
 export type ReconciliationPosition=ReturnType<typeof parseReconciliationPosition>;
 export type Directory=ReturnType<typeof parseDirectory>;
 export type Workspace=ReturnType<typeof parseWorkspace>;
+export function canOfferContributionPixV23(
+ workspace:Workspace, item:Workspace['items'][number], role:Scope['role'], enabled:boolean,
+):boolean {
+ return role==='TENANT_MEMBER'&&workspace.scope.role===role&&enabled===true
+  &&workspace.summary!==null&&workspace.items.includes(item)
+  &&item.payment_status!=='QUITADA'&&item.due_cents>item.paid_cents
+  &&item.pending_manual_cents===0;
+}
 export type OptionKind='DOCUMENT'|'ADMIT'|'CONFIRM'|'REVERSE'|'CONTEST'|'RELEASE';
 export function parseFormOptions(v:unknown,s:Scope,kind:OptionKind,cycle:string|null,offset:number){
  const x=exact(v,'tenant_id user_id role cycle_id kind offset has_more items');sameScope(x,s);

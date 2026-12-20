@@ -17,6 +17,7 @@ from .config import settings
 from .database import get_db_pool
 from .m40800_financial_dsn_guard import FinancialDSNBlocked, require_financial_dsn_shape
 from .v23_sql_contract import PRODUCT_SQL
+from .member_read_contracts import CONTRACT_SQL as R105C138_READ_SQL
 from .v23_read_boundary import READ_EXECUTE, R105C138_READ_EXECUTE, verify_v23_read_catalog
 
 
@@ -171,10 +172,7 @@ V23_READ_STATEMENTS = frozenset(
     if any(f"public.{signature.split('(', 1)[0]}(" in statement
            for signature in READ_EXECUTE)
 )
-V23_READ_STATEMENTS_SUCCESSOR = V23_READ_STATEMENTS | frozenset(
-    statement for statement in PRODUCT_SQL
-    if f"public.{R105C138_READ_EXECUTE.split('(', 1)[0]}(" in statement
-)
+V23_READ_STATEMENTS_SUCCESSOR = V23_READ_STATEMENTS | frozenset({R105C138_READ_SQL})
 
 _READ_SIGNATURE_BY_NAME = {
     signature.split("(", 1)[0]: tuple(item.strip() for item in signature.split("(", 1)[1][:-1].split(","))
@@ -197,6 +195,8 @@ def _ci_read_diagnostic(stage, exc=None):
 def _valid_call_shape(statement, args, *, read_only):
     """Validate count and scalar structure before indexing any argument."""
     expected = PRODUCT_SQL.get(statement) if type(statement) is str else None
+    if read_only and statement == R105C138_READ_SQL:
+        expected = 3
     if expected is None or len(args) != expected or expected < 2:
         return False
     token, tenant = args[0], args[1]

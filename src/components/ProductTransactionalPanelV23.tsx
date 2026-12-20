@@ -2,13 +2,13 @@ import {OnboardingGateV23} from './OnboardingGateV23';
 import React,{useEffect,useRef,useState} from 'react';
 import {authService} from '../services/authService';
 import {productTransactionalApiV23 as api} from '../services/productTransactionalApiV23';
-import type {Scope,Directory,Workspace,ContributionPosition,ExpenseSummary,CapitalDaysScenario,ClosingBasis,ExitPosition,ReconciliationPosition} from '../services/productTransactionalBoundaryV23';
+import {canOfferContributionPixV23,type Scope,type Directory,type Workspace,type ContributionPosition,type ExpenseSummary,type CapitalDaysScenario,type ClosingBasis,type ExitPosition,type ReconciliationPosition} from '../services/productTransactionalBoundaryV23';
 import {formatBRL} from '../services/financialEngine';
 import {ProductTransactionalFormsV23} from './ProductTransactionalFormsV23';
 const money=(n:number)=>formatBRL(n/100);
 const btn='min-h-11 rounded-lg border border-emerald-700 px-3 py-2 text-sm font-semibold disabled:opacity-50';
 const field='w-full min-h-11 rounded-lg border border-slate-300 bg-white p-2';
-export function ProductTransactionalPanelV23(scope:Scope){
+export function ProductTransactionalPanelV23(scope:Scope & {pixEnabled?:boolean;pixBusyId?:string|null;onGeneratePix?:(contributionId:string)=>void}){
  const {userId,tenantId,role}=scope;
  const [directory,setDirectory]=useState<Directory|null>(null),[workspace,setWorkspace]=useState<Workspace|null>(null);
  const [cycle,setCycle]=useState(''),[offset,setOffset]=useState(0),[directoryOffset,setDirectoryOffset]=useState(0);
@@ -157,7 +157,7 @@ export function ProductTransactionalPanelV23(scope:Scope){
     <button type="button" className={btn} disabled={busy||!closingCutoff} onClick={()=>void loadClosingBasis()}>Conferir base do ciclo</button>
     {closingBasis&&<div role="status" className="space-y-1"><p>Vínculos admitidos: {closingBasis.admitted_members} · política registrada: {closingBasis.admin_bps/100}% / {closingBasis.member_bps/100}%</p><p>Capital no corte: {money(closingBasis.capital_at_cutoff_cents)} · peso documental: {closingBasis.capital_days_cents} centavos × dias</p><p>Capital atual: {money(closingBasis.current_capital_cents)} · caixa documental: {money(closingBasis.current_documented_cash_cents)} · despesas documentadas: {money(closingBasis.current_documented_expense_cents)}</p><p>Despesas pendentes: {money(closingBasis.pending_expense_cents)} · recebimentos pendentes: {money(closingBasis.pending_receipt_cents)} · contestados: {money(closingBasis.contested_receipt_cents)}</p><p>Reservas: {money(closingBasis.reserved_cents)} · déficit: {money(closingBasis.reserve_deficit_cents)}</p><p>Partidas conferidas em {closingBasis.journal_transactions} transações; {closingBasis.journal_at_or_after_cutoff} no corte ou após.</p><p className="font-semibold">Receitas conciliadas, perdas reconhecidas, lucro elegível e parcelas de rateio: não determinados. Sem liquidação autorizada.</p></div>}
    </div>}
-   {workspace.items.map(x=><article className="rounded border p-2 text-sm" key={x.contribution_id}><p className="font-medium">Competência {x.competence} · vencimento {x.due_date} · {x.payment_status}</p>{role==='TENANT_ADMIN'&&<p className="break-all text-xs">Vínculo {x.membership_id}</p>}<p>Devido {money(x.due_cents)} · pago {money(x.paid_cents)} · saldo em aberto {money(x.due_cents-x.paid_cents)} · pendente de conferência {money(x.pending_manual_cents)}</p></article>)}
+   {workspace.items.map(x=><article className="rounded border p-2 text-sm" key={x.contribution_id}><p className="font-medium">Competência {x.competence} · vencimento {x.due_date} · {x.payment_status}</p>{role==='TENANT_ADMIN'&&<p className="break-all text-xs">Vínculo {x.membership_id}</p>}<p>Devido {money(x.due_cents)} · pago {money(x.paid_cents)} · saldo em aberto {money(x.due_cents-x.paid_cents)} · pendente de conferência {money(x.pending_manual_cents)}</p>{scope.onGeneratePix&&canOfferContributionPixV23(workspace,x,role,scope.pixEnabled===true)&&<button type="button" className={btn} disabled={busy||scope.pixBusyId!==null&&scope.pixBusyId!==undefined} onClick={()=>scope.onGeneratePix?.(x.contribution_id)}>{scope.pixBusyId===x.contribution_id?'Solicitando...':'Gerar Pix desta competência'}</button>}</article>)}
    <div className="flex flex-wrap gap-2"><button className={btn} disabled={busy} onClick={()=>void load('workspace',offset,cycle)}>Atualizar ciclo</button>{offset>0&&<button className={btn} disabled={busy} onClick={()=>void load('workspace',offset-50,cycle)}>Competências anteriores</button>}{workspace.has_more&&offset<10000&&<button className={btn} disabled={busy} onClick={()=>void load('workspace',offset+50,cycle)}>Mais competências</button>}</div>
   </>}
  </section>;

@@ -226,3 +226,19 @@ def test_cycle_form_options_keeps_full_function_signature():
     statement = "SELECT public.fr_v23_form_options($1,$2,$3,$4,$5)::text AS payload"
     args = ("a" * 64, uuid4(), uuid4(), "ADMIT", 0)
     assert transaction._valid_call_shape(statement, args, read_only=True)
+
+
+
+def test_r105c138_successor_read_is_not_in_historical_or_write_contract():
+    from app.member_read_contracts import CONTRACT_SQL
+    from app.v23_sql_contract import PRODUCT_SQL
+    assert len(PRODUCT_SQL) == 26
+    assert CONTRACT_SQL not in PRODUCT_SQL
+    assert CONTRACT_SQL in transaction.V23_READ_STATEMENTS_SUCCESSOR
+    assert CONTRACT_SQL not in transaction.V23_READ_STATEMENTS
+    args = ("a" * 64, uuid4(), None)
+    assert transaction._valid_call_shape(CONTRACT_SQL, args, read_only=True)
+    assert not transaction._valid_call_shape(CONTRACT_SQL, args, read_only=False)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(transaction.V23Transaction().fetchrow(CONTRACT_SQL, *args))
+    assert error.value.status_code == 503
