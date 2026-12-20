@@ -2318,7 +2318,6 @@ jobs:
           ENVIRONMENT: development
           FRCAIXINHA_TEST_AUTH: '1'
           FRFINANCE_MEMBER_READ_CONTRACTS: '1'
-          FRCAIXINHA_TEST_AUTH: '1'
           PIX_REAL: 'OFF'
           PAGAMENTOS_REAIS: 'OFF'
           ATIVACAO_REAL: 'OFF'
