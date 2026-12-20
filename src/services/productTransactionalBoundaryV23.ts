@@ -56,7 +56,7 @@ export function parseWorkspace(v:unknown,s:Scope,cycle:string,offset:number){
  }else if(x.reserves!==null)fail();
  const seen=new Set<string>();const items=p.items.map(v=>{const z=exact(v,'contribution_id membership_id competence due_date due_cents paid_cents payment_status pending_manual_cents');const id=uuid(z.contribution_id),member=uuid(z.membership_id),due=date(z.due_date),a=num(z.due_cents,1),b=num(z.paid_cents),pending=num(z.pending_manual_cents),status=one(z.payment_status,['PENDENTE','PARCIAL','QUITADA'] as const);
  if(seen.has(id)||(!admin&&member!==m)||due<policy.first_due||due>policy.last_due||z.competence!==due.slice(0,7)||b>a||pending>a-b||(status==='QUITADA'?b!==a:status==='PENDENTE'?b!==0:b<=0||b>=a))fail();seen.add(id);
- return {contribution_id:id,membership_id:member,due_date:due,due_cents:a,paid_cents:b,pending_manual_cents:pending,payment_status:status};});
+ return {contribution_id:id,membership_id:member,competence:z.competence as string,due_date:due,due_cents:a,paid_cents:b,pending_manual_cents:pending,payment_status:status};});
  let invitation:null|{id:string;joined:string;quotas:number;policy_hash:string}=null;
  if(hasInvitation){const z=exact(x.invitation,'id joined quotas policy_hash');
   if(admin||summary!==null||reserves!==null||items.length||p.has_more)fail();

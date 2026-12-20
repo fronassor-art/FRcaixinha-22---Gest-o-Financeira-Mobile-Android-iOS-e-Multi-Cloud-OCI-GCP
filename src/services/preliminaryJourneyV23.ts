@@ -25,7 +25,7 @@ export type PreliminaryJourney=ReturnType<typeof parsePreliminaryJourney>;
 const order:Record<PreliminaryState,number>={SELECT_OFFER:0,PAYMENT_PENDING:1,REAUTH_REQUIRED:2};
 export function preliminaryContext(v:unknown,clock:()=>number=Date.now){
  const x=exact(v,'preliminary_token expires_at journey');
- if(typeof x.preliminary_token!=='string'||!/^frp_[A-Za-z0-9_-]{43}$/.test(x.preliminary_token)||typeof x.expires_at!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$/.test(x.expires_at))return deny();
+ if(typeof x.preliminary_token!=='string'||!/^frp_[A-Za-z0-9_-]{43}$/.test(x.preliminary_token)||typeof x.expires_at!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/.test(x.expires_at))return deny();
  const until=Date.parse(x.expires_at),now=clock();
  if(!Number.isFinite(until)||!Number.isFinite(now)||until<=now||until-now>660000)deny();
  let token:string|null=x.preliminary_token,current=parsePreliminaryJourney(x.journey);

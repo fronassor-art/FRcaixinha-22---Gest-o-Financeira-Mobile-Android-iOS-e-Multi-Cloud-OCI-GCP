@@ -6,6 +6,7 @@ from types import MappingProxyType
 PRODUCT_SQL = MappingProxyType({
     "SELECT public.fr_v23_preview($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) AS policy_hash": 13,
     "SELECT * FROM public.fr_v23_read_policy($1,$2,$3)": 3,
+    "SELECT cycle_id,start_date,end_date,monthly_interest_rate,max_installments FROM public.fr_v23_member_loan_simulation_inputs($1::text,$2::uuid,$3::uuid)": 3,
     "SELECT public.fr_v23_accept_policy($1,$2,$3,$4,$5,$6) AS consent_id": 6,
     "SELECT public.fr_v23_cycle($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) AS cycle_id": 14,
     "SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6) AS obligations": 6,

@@ -31,7 +31,12 @@ assert.throws(()=>parseWorkspace({...ws,items:[{...item,due_cents:50.5}]},s,cycl
 const ms:Scope={...s,role:'TENANT_MEMBER'};
 const {manual_documented_cents,member_capital_documented_cents,...ownSummary}=summary;
 const own={...ws,role:ms.role,membership_id:member,reserves:null,summary:{...ownSummary,membership_id:member}};
-assert.equal(parseWorkspace(own,ms,cycle,0).summary?.paid_cents,1000);
+const ownParsed=parseWorkspace(own,ms,cycle,0);
+assert.equal(ownParsed.summary?.paid_cents,1000);
+assert.equal(ownParsed.items[0].competence,'2026-12');
+assert.equal(ownParsed.items[0].due_date,dates.first_due);
+assert.equal(ownParsed.items[0].due_cents-ownParsed.items[0].paid_cents,4000);
+assert.throws(()=>parseWorkspace({...own,items:[{...item,competence:'2027-01'}]},ms,cycle,0));
 assert.throws(()=>parseWorkspace({...own,reserves},ms,cycle,0));
 assert.throws(()=>parseWorkspace({...own,items:[{...item,membership_id:id(9)}]},ms,cycle,0));
 assert.equal(parseWorkspace({...own,summary:null,items:[]},ms,cycle,0).summary,null);

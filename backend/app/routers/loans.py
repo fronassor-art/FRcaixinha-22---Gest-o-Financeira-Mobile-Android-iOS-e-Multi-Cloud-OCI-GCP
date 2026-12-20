@@ -4,7 +4,8 @@ Contrato Técnico Mestre (Cláusulas 2.3, 2.8, 4.2, 5.4, 8.2, 8.4, 8.5, 8.6, 8.8
 Precisão Monetária: Uso de Decimal com ROUND_HALF_UP (Sem uso de float para cálculos autoritativos).
 """
 
-from fastapi import APIRouter, HTTPException, status, Depends
+from fastapi import APIRouter, HTTPException, status, Depends, Request
+from contextlib import aclosing
 from typing import List, Optional
 import uuid
 from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR, InvalidOperation
@@ -14,10 +15,11 @@ from ..models import (
     LoanRequestPayload, LoanResponse, LoanInstallmentResponse,
     LoanRepayPayload, LoanRepayResponse, LoanEarlySettlementResponse
 )
-from ..dependencies import get_current_session, require_tenant_access, AuthenticatedSession
+from ..dependencies import get_current_session, require_tenant_access, AuthenticatedSession, bearer_token
 from ..database import get_rls_db_connection
 from ..config import settings
 from ..member_read_contracts import member_read_contracts_enabled, fetch_member_loan_inputs
+from ..v23_transaction import V23ReadTransaction
 
 router = APIRouter(prefix="/tenants/{tenant_id}/loans", tags=["Empréstimos e Tabela Price"])
 
@@ -130,12 +132,30 @@ def compute_price_schedule(
     )
 
 
+async def loan_simulation_connection(
+    session: AuthenticatedSession = Depends(get_current_session),
+    request: Request = None,
+):
+    """Use the attested READ ONLY executor when the candidate is enabled.
+
+    Preserve the original transaction and its rollback on the legacy path.
+    Neither path treats client GUCs as SQL authorization evidence.
+    """
+    if member_read_contracts_enabled():
+        yield V23ReadTransaction()
+        return
+    async with aclosing(get_rls_db_connection(session, request)) as original:
+        async for connection in original:
+            yield connection
+
+
 @router.post("/simulate", response_model=LoanSimulateResponse)
 async def simulate_loan_price(
     tenant_id: str,
     payload: LoanSimulateRequest,
     session: AuthenticatedSession = Depends(get_current_session),
-    conn=Depends(get_rls_db_connection),
+    conn=Depends(loan_simulation_connection),
+    token: str = Depends(bearer_token),
 ):
     """Simulação Price só pela política ACTIVE do ciclo ABERTO do tenant.
 
@@ -156,7 +176,9 @@ async def simulate_loan_price(
 
     if member_read_contracts_enabled():
         try:
-            contract_row = await fetch_member_loan_inputs(conn, tenant, payload.cycle_id)
+            contract_row = await fetch_member_loan_inputs(conn, token, tenant, payload.cycle_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Acesso à simulação não autorizado.") from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail="Contrato de leitura do membro indisponível.") from exc
         cycle = dict(contract_row) if contract_row else None

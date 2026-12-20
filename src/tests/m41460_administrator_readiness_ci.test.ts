@@ -9,6 +9,10 @@ const text='Contrato B sintético, somente CI.';
 const doc={document_id:id(3),kind:'TENANT_MEMBERSHIP',version:'CI',text,document_hash:createHash('sha256').update(text).digest('hex'),ci_only:true};
 let now=Date.parse('2026-11-27T16:00:00Z');
 const login={...identity,session_token:'a'.repeat(43),expires_at:'2026-11-27T16:15:00Z'};
+const localOffset={...login,expires_at:'2026-11-27T13:15:00-03:00'};
+assert.equal(parseAdminReauthentication(localOffset,scope,()=>now).identity.role,'TENANT_ADMIN');
+for(const invalid of ['2026-11-27T13:15:00-15:00','2026-11-27T13:15:00-14:01','2026-11-27T13:15:00+14:30'])
+ assert.throws(()=>parseAdminReauthentication({...login,expires_at:invalid},scope,()=>now));
 const c=parseAdminReauthentication(login,scope,()=>now);
 assert.equal(c.authorization(),'Bearer '+login.session_token);
 assert.ok(!JSON.stringify(c).includes(login.session_token));

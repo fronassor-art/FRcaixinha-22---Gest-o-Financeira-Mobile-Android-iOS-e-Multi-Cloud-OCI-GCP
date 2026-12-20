@@ -8,10 +8,13 @@ import {prepareSelectedV23} from '../services/productTransactionalSelectionV23';
 import {exerciseCandidate} from '../services/productTransactionalFormsV23';
 import {masterInviteForm,adminBForm,memberInviteForm,invitationProofForm,registrationForm,checkoutForm} from '../services/onboardingFormsV23';
 if(!globalThis.crypto)Object.defineProperty(globalThis,'crypto',{value:webcrypto});
+let stage='environment';
 try{
  if(process.env.GITHUB_ACTIONS!=='true'||process.env.FRCAIXINHA_CI_ISOLATED!=='1'||['PIX_REAL','PAGAMENTOS_REAIS','ATIVACAO_REAL'].some(k=>process.env[k]!=='OFF'))throw Error();
+ stage='json-input';
  const x=JSON.parse(readFileSync(0,'utf8'));
  let request:unknown;
+ stage='operation';
  switch(x.op){
   case 'MASTER':request=await masterInviteForm(x.scope,x.raw,x.id,x.form);break;
   case 'B':request=await adminBForm(x.scope,x.raw,x.id,x.accepted);break;
@@ -19,8 +22,8 @@ try{
   case 'PROOFS':request={path:'/invitation-terms',body:invitationProofForm(x.proofs)};break;
   case 'REGISTER':request=(await registrationForm(x.raw,x.proofs)).prepare(x.form);break;
   case 'CHECKOUT':request=checkoutForm(x.scope,x.raw,x.id,x.period,x.accepted);break;
-  case 'PRELIMINARY_LOGIN_VIEW':{const c=preliminaryContext(x.raw);request=c.initial;c.discard();break;}
-  case 'PRELIMINARY_JOURNEY_VIEW':request=parsePreliminaryJourney(x.raw,x.scope);break;
+  case 'PRELIMINARY_LOGIN_VIEW':{stage='preliminary-login-validation';const c=preliminaryContext(x.raw);request=c.initial;c.discard();break;}
+  case 'PRELIMINARY_JOURNEY_VIEW':stage='preliminary-journey-validation';request=parsePreliminaryJourney(x.raw,x.scope);break;
   case 'MEMBER_REAUTH_VIEW':{const c=parseMemberReauthentication(x.raw,x.scope);request=c.identity;c.discard();break;}
   case 'ADMIN_REAUTH_VIEW':{const c=parseAdminReauthentication(x.raw,x.scope);request=c.identity;c.discard();break;}
   case 'ADMIN_READINESS_VIEW':request=await parseAdministratorReadiness(x.raw,x.scope,x.id);break;
@@ -40,5 +43,6 @@ try{
   }
   default:throw Error();
  }
+ stage='json-output';
  process.stdout.write(JSON.stringify(request));
-}catch{process.exitCode=2;}
+}catch{process.stderr.write('M41440_STAGE='+stage+'\n');process.exitCode=2;}

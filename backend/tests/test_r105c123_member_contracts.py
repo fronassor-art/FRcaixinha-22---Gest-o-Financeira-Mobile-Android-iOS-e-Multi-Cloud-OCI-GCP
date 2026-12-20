@@ -56,10 +56,11 @@ async def test_simulation_uses_server_owned_candidate_contract(monkeypatch):
     session = AuthenticatedSession(str(uuid.uuid4()), "TENANT_MEMBER", tenant,
                                    "member@example.invalid", "Member", False)
     result = await simulate_loan_price(
-        tenant, LoanSimulateRequest(principal="500.00", term_months=3), session, conn
+        tenant, LoanSimulateRequest(principal="500.00", term_months=3), session, conn, "t" * 32
     )
     assert result.monthly_rate == Decimal("0.15")
     assert len(conn.calls) == 1
+    assert conn.calls[0][1] == ("t" * 32, uuid.UUID(tenant), None)
     assert "public.cycles" not in conn.calls[0][0]
     assert "public.policies" not in conn.calls[0][0]
 

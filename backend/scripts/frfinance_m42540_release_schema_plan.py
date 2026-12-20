@@ -49,17 +49,26 @@ CANDIDATE_CLASSIFICATION = ("CANDIDATE_ONLY", "DO_NOT_APPLY", "OPERATIONAL_AUTHO
 
 # R105C124 member-read candidates are kept in a separate registry so the
 # historical three-file inventory and its frozen manifest remain unchanged.
-MEMBER_CONTRACT_CANDIDATES = ("backend/migrations/candidates/r105c123_member_read_contracts.sql",)
+MEMBER_CONTRACT_CANDIDATES = {
+    "backend/migrations/candidates/r105c123_member_read_contracts.sql": "52e5106a1ee83de7f4ae49339c511efccec8f82b95fed50a46011a6afc13162d",
+    "backend/migrations/candidates/r105c138_member_loan_read_boundary.sql": "88541d376cea1d37fdef9790309708803a287e9c1ce84bf20a4c7865b53b1930",
+}
 READONLY_AUTH_CANDIDATE = "backend/migrations/candidates/r105c129_v23_readonly_auth.sql"
 READONLY_AUTH_CANDIDATE_SHA256 = "cef1ea86544c9cbea21887e2107ceb36f24cf2b94457fe5600d82c99f9ed5da0"
 
 
-def member_contract_inventory(root=ROOT):
+def member_contract_inventory(root=ROOT, tracked=None):
     """Classify source-only member contracts without making them applicable."""
     rows = []
     for path in MEMBER_CONTRACT_CANDIDATES:
+        if tracked is not None and path not in tracked:
+            continue  # Unpublished source cannot appear in a HEAD-bound plan.
         file = Path(root) / path
         raw = file.read_bytes()
+        if sha256(raw).hexdigest() != MEMBER_CONTRACT_CANDIDATES[path]:
+            raise PlanDenied("M42540_MEMBER_CONTRACT_HASH")
+        if tracked is not None and tracked.get(path) != blob_sha(raw):
+            raise PlanDenied("M42540_MEMBER_CONTRACT_UNTRACKED")
         rows.append({"path": path, "sha256": sha256(raw).hexdigest(),
                      "classification": CANDIDATE_CLASSIFICATION[0],
                      "application": CANDIDATE_CLASSIFICATION[1],
@@ -216,7 +225,7 @@ def build_plan(target, root=ROOT):
         "local_equivalents_to_review": sum(row["local_equivalent_required"] for row in rows),
         "sql": rows,
         "candidate_sql": candidates,
-        "member_contract_candidates": member_contract_inventory(root),
+        "member_contract_candidates": member_contract_inventory(root, tracked),
         "readonly_auth_candidate": readonly_auth_inventory(root, tracked),
         "candidate_version": CANDIDATE_VERSION,
         "candidate_manifest_sha256": CANDIDATE_MANIFEST_SHA256,

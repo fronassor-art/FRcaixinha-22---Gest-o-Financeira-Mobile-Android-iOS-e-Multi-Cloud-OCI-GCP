@@ -1,3 +1,5 @@
+import {spawnSync} from 'node:child_process';
+import {join} from 'node:path';
 import assert from 'node:assert/strict';
 import {parsePreliminaryJourney,preliminaryContext} from '../services/preliminaryJourneyV23';
 const id=(n:number)=>'aaaaaaaa-aaaa-4aaa-8aaa-'+String(n).padStart(12,'0');
@@ -6,6 +8,10 @@ const pending={...start,state:'PAYMENT_PENDING',intent_id:id(3),cents:8990,perio
 const ready={...pending,state:'REAUTH_REQUIRED'};
 let now=Date.parse('2026-11-27T16:00:00Z');
 const login={preliminary_token:'frp_'+'x'.repeat(43),expires_at:'2026-11-27T16:10:00Z',journey:start};
+const localOffset={...login,expires_at:'2026-11-27T13:10:00-03:00'};
+assert.equal(preliminaryContext(localOffset,()=>now).initial.state,'SELECT_OFFER');
+for(const invalid of ['2026-11-27T13:10:00-15:00','2026-11-27T13:10:00-14:01','2026-11-27T13:10:00+14:30'])
+ assert.throws(()=>preliminaryContext({...login,expires_at:invalid},()=>now));
 const context=preliminaryContext(login,()=>now);
 assert.equal(context.initial.state,'SELECT_OFFER');
 assert.equal(context.authorization(),'Bearer '+login.preliminary_token);
@@ -22,4 +28,16 @@ const expired=preliminaryContext(login,()=>now);now+=600000;assert.throws(()=>ex
 assert.throws(()=>preliminaryContext(login,()=>now));
 now-=600000;const discarded=preliminaryContext(login,()=>now);discarded.discard();assert.throws(()=>discarded.authorization());
 assert.throws(()=>preliminaryContext({...login,preliminary_token:'x'.repeat(43)},()=>now));
+const bridgeEnv={...process.env,GITHUB_ACTIONS:'true',FRCAIXINHA_CI_ISOLATED:'1',PGDATABASE:'frcaixinha_ci',PGPORT:'5432',PIX_REAL:'OFF',PAGAMENTOS_REAIS:'OFF',ATIVACAO_REAL:'OFF'};
+const bridgePath=join(process.cwd(),'node_modules/.bin/tsx');
+const bridgeScript='src/tests/m41440_onboarding_form_bridge.ts';
+const validBridge=spawnSync(bridgePath,[bridgeScript],{encoding:'utf8',timeout:30000,env:bridgeEnv,input:JSON.stringify({op:'PRELIMINARY_LOGIN_VIEW',raw:{...login,expires_at:new Date(Date.now()+600000).toISOString()}})});
+assert.equal(validBridge.status,0,'M41440 valid bridge process: '+validBridge.stderr.trim());
+assert.deepEqual(JSON.parse(validBridge.stdout),start);
+const invalidToken={...login,preliminary_token:'frp_'+'x'.repeat(42),expires_at:new Date(Date.now()+600000).toISOString()};
+const invalidBridge=spawnSync(bridgePath,[bridgeScript],{encoding:'utf8',timeout:30000,env:bridgeEnv,input:JSON.stringify({op:'PRELIMINARY_LOGIN_VIEW',raw:invalidToken})});
+assert.equal(invalidBridge.status,2,'M41440 invalid bridge status');
+assert.equal(invalidBridge.stderr.trim(),'M41440_STAGE=preliminary-login-validation');
+assert.ok(!invalidBridge.stderr.includes(invalidToken.preliminary_token));
+console.log('M41440_SUBPROCESS_JSON_AND_SANITIZED_REJECTION=PASS');
 console.log('M41450_MOBILE_PRELIMINARY_SCOPE_RESUME_EXPIRY=PASS');

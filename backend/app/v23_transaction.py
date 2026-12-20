@@ -17,7 +17,7 @@ from .config import settings
 from .database import get_db_pool
 from .m40800_financial_dsn_guard import FinancialDSNBlocked, require_financial_dsn_shape
 from .v23_sql_contract import PRODUCT_SQL
-from .v23_read_boundary import READ_EXECUTE, verify_v23_read_catalog
+from .v23_read_boundary import READ_EXECUTE, R105C138_READ_EXECUTE, verify_v23_read_catalog
 
 
 # M42854: acknowledgements of the existing financial functions must be
@@ -171,10 +171,14 @@ V23_READ_STATEMENTS = frozenset(
     if any(f"public.{signature.split('(', 1)[0]}(" in statement
            for signature in READ_EXECUTE)
 )
+V23_READ_STATEMENTS_SUCCESSOR = V23_READ_STATEMENTS | frozenset(
+    statement for statement in PRODUCT_SQL
+    if f"public.{R105C138_READ_EXECUTE.split('(', 1)[0]}(" in statement
+)
 
 _READ_SIGNATURE_BY_NAME = {
     signature.split("(", 1)[0]: tuple(item.strip() for item in signature.split("(", 1)[1][:-1].split(","))
-    for signature in READ_EXECUTE
+    for signature in (*READ_EXECUTE, R105C138_READ_EXECUTE)
 }
 _READ_ARGUMENT_TYPES = {"text": str, "uuid": UUID, "integer": int, "date": date}
 _READ_BOUND_SIGNATURES = {
@@ -208,7 +212,8 @@ def _valid_call_shape(statement, args, *, read_only):
     if signature is None or len(signature) != len(args):
         return False
     for index, (type_name, value) in enumerate(zip(signature, args)):
-        if type_name == "uuid" and value is None and index == 2 and "form_options" in statement:
+        if (type_name == "uuid" and value is None and index == 2
+                and ("form_options" in statement or "member_loan_simulation_inputs" in statement)):
             continue
         expected_type = _READ_ARGUMENT_TYPES.get(type_name)
         if expected_type is None:
@@ -283,7 +288,7 @@ class V23ReadTransaction:
 
     async def fetchrow(self, statement, *args):
         if (self._used or type(statement) is not str
-                or statement not in V23_READ_STATEMENTS
+                or statement not in V23_READ_STATEMENTS_SUCCESSOR
                 or not _valid_call_shape(statement, args, read_only=True)):
             _ci_read_diagnostic("shape")
             raise HTTPException(503, "Authenticated read not registered.")

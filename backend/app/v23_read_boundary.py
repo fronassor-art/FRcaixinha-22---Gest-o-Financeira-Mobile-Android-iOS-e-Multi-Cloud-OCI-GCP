@@ -66,6 +66,11 @@ EXPECTED_V23_DEFINITIONS = {
     "fr_v23_upgrade_review_immutable()": "a7a04f8580bb16968c78bcbfd1293824355cc2308ce41f75a1dadab955bb2c87",
     "fr_v23_workspace(text,uuid,uuid,integer)": "b03162c0ce696a0ce5d27b04713aef049bb8909293268dbe201741091d991f69",
 }
+EXPECTED_R105C138_DEFINITIONS = {
+    "fr_v23_member_loan_simulation_inputs(text,uuid,uuid)": "93f99c7130b8cd12596552718b70464cac9f7df222b428e824050087bc651f8a",
+}
+R105C138_READ_EXECUTE = "fr_v23_member_loan_simulation_inputs(text,uuid,uuid)"
+
 # R105C129 source-only candidate digest for the disposable fixture.
 EXPECTED_R105C129_ACTOR_SOURCE_SHA256 = "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695"
 
@@ -119,6 +124,7 @@ EXPECTED_V23_READ_RELATIONS = frozenset({
     "member_lifecycle_requests", "memberships", "pix_payment_intents",
     "sessions", "tenants", "users",
 })
+R105C138_READ_RELATIONS = EXPECTED_V23_READ_RELATIONS | {"policies"}
 _RELATION_ATTESTATION_SQL = """
 SELECT n.nspname::text AS schema_name,c.relname::text AS relation_name,c.relkind::text AS relkind,
  pg_catalog.pg_get_userbyid(c.relowner)::text AS owner_name,c.relrowsecurity AS rls,
@@ -151,11 +157,13 @@ FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespac
 WHERE n.nspname='public' AND c.relkind IN ('r','p') ORDER BY c.relname
 """
 
-def _read_relation_references(function_rows, relation_names):
+def _read_relation_references(function_rows, relation_names, expected_relations=EXPECTED_V23_READ_RELATIONS):
     """Resolve static SQL refs beyond pg_depend using exact pinned bodies."""
     observed={normalize_signature(row["signature"]):row for row in function_rows}
     closure=set(READ_EXECUTE)
-    allowed_names={sig.split("(",1)[0] for sig in EXPECTED_V23_DEFINITIONS}
+    if R105C138_READ_EXECUTE in observed:
+        closure.add(R105C138_READ_EXECUTE)
+    allowed_names={sig.split("(",1)[0] for sig in (*EXPECTED_V23_DEFINITIONS, *EXPECTED_R105C138_DEFINITIONS)}
     pat=re.compile(r"\b(?:FROM|JOIN|UPDATE|INTO|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?(?:(public)\.)?([a-z_][a-z0-9_]*)",re.I)
     changed=True
     while changed:
@@ -181,12 +189,12 @@ def _read_relation_references(function_rows, relation_names):
         for match in pat.finditer(observed[signature]["definition"]):
             name = match.group(2)
             if name in relation_names:
-                if match.group(1)!="public" or name not in EXPECTED_V23_READ_RELATIONS:
+                if match.group(1)!="public" or name not in expected_relations:
                     raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
                 refs.add(name)
     return refs
 
-def verify_v23_relation_rows(rows, referenced_relations, *, function_owner="frc_ai_v23_owner", relation_owner="frc_ai_owner"):
+def verify_v23_relation_rows(rows, referenced_relations, *, function_owner="frc_ai_v23_owner", relation_owner="frc_ai_owner", expected_relations=EXPECTED_V23_READ_RELATIONS):
     """Reject GUC-capable app ACLs and incomplete definer read custody."""
     try:
         observed={}
@@ -195,13 +203,13 @@ def verify_v23_relation_rows(rows, referenced_relations, *, function_owner="frc_
             if type(name) is not str or name in observed:
                 raise V23ReadAttestationError("V23_READ_RELATION_INVALID")
             observed[name]=row
-        if (not EXPECTED_V23_READ_RELATIONS <= observed.keys()
-                or set(referenced_relations)!=EXPECTED_V23_READ_RELATIONS):
+        if (not expected_relations <= observed.keys()
+                or set(referenced_relations)!=expected_relations):
             raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
         for name,row in observed.items():
             if row["schema_name"]!="public" or row["relkind"] not in ("r","p"):
                 raise V23ReadAttestationError("V23_READ_RELATION_INVALID")
-            if name not in EXPECTED_V23_READ_RELATIONS:
+            if name not in expected_relations:
                 # Unrelated public relations are inventory evidence only.
                 # Dependency closure rejects any function reference to them.
                 continue
@@ -220,18 +228,18 @@ def verify_v23_relation_rows(rows, referenced_relations, *, function_owner="frc_
         raise V23ReadAttestationError("V23_READ_RELATION_INVALID") from None
 
 
-def v23_relation_diagnostics(rows, referenced_relations, *, relation_owner="frc_ai_owner"):
+def v23_relation_diagnostics(rows, referenced_relations, *, relation_owner="frc_ai_owner", expected_relations=EXPECTED_V23_READ_RELATIONS):
     """Return bounded relation failure reasons for disposable CI logs only."""
     observed = {row.get("relation_name"): row for row in rows if hasattr(row, "get")}
     problems = []
-    missing = sorted(EXPECTED_V23_READ_RELATIONS - set(observed))
+    missing = sorted(expected_relations - set(observed))
     if missing:
         problems.append({"kind": "missing_expected", "relations": missing})
-    if set(referenced_relations) != EXPECTED_V23_READ_RELATIONS:
+    if set(referenced_relations) != expected_relations:
         problems.append({"kind": "reference_set", "referenced": sorted(set(referenced_relations))})
     for name in sorted(observed, key=lambda value: str(value)):
         row = observed[name]
-        if not isinstance(name, str) or name not in EXPECTED_V23_READ_RELATIONS:
+        if not isinstance(name, str) or name not in expected_relations:
             continue
         checks = {"schema": row.get("schema_name") == "public", "relkind": row.get("relkind") in ("r", "p"), "rls": row.get("rls") is True, "force_rls": row.get("force_rls") is True, "app_table_privileges": not tuple(row.get("app_table_privileges") or ()), "app_column_privilege": row.get("app_column_privilege") is False, "public_privilege": row.get("public_privilege") is False, "owner": row.get("owner_name") == relation_owner, "owner_select": row.get("v23_owner_select") is True, "owner_select_policy": row.get("v23_owner_select_policy") is True, "owner_no_restrictive_filter": row.get("v23_owner_no_restrictive_filter") is True}
         failed = [key for key, value in checks.items() if not value]
@@ -282,9 +290,14 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
 
         if type(disposable_ci) is not bool or (disposable_ci and owner_name != _CI_OWNER_NAME):
             raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
-        if set(observed) != set(EXPECTED_V23_DEFINITIONS):
+        baseline = set(EXPECTED_V23_DEFINITIONS)
+        successor = baseline | set(EXPECTED_R105C138_DEFINITIONS)
+        if set(observed) not in (baseline, successor):
             raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
-        for signature, digest in EXPECTED_V23_DEFINITIONS.items():
+        expected = dict(EXPECTED_V23_DEFINITIONS)
+        if set(observed) == successor:
+            expected.update(EXPECTED_R105C138_DEFINITIONS)
+        for signature, digest in expected.items():
             row = observed[signature]
             definition_digest = hashlib.sha256(row["definition"].encode("utf-8")).hexdigest()
             accepted_digests = {digest}
@@ -296,7 +309,7 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
             expected_definer = signature not in _INVOKER_FUNCTIONS
             _validate_attested_transaction_mode(row["definition"], allow_read_only_actor=candidate_actor)
             expected_owner = "frc_ai_owner" if signature in _INVOKER_FUNCTIONS else owner_name
-            expected_execute = signature in READ_EXECUTE
+            expected_execute = signature in READ_EXECUTE or (set(observed) == successor and signature == R105C138_READ_EXECUTE)
             expected_owner_execute = expected_definer or (disposable_ci and signature in _CI_OWNER_EXECUTE)
             if (row["owner_name"] != expected_owner
                     or row["security_definer"] is not expected_definer
@@ -389,11 +402,13 @@ async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", 
         "WHERE n.nspname='public' AND p.proname LIKE 'fr_v23_%'", owner_name
     )
     verify_v23_catalog_rows(rows, owner_name=owner_name, disposable_ci=disposable_ci)
+    successor_installed = any(normalize_signature(row["signature"]) in EXPECTED_R105C138_DEFINITIONS for row in rows)
+    expected_relations = R105C138_READ_RELATIONS if successor_installed else EXPECTED_V23_READ_RELATIONS
     helper_rows = await connection.fetch(_PGCRYPTO_DIGEST_SQL)
     verify_pgcrypto_digest_rows(helper_rows, relation_owner=relation_owner)
     relation_rows = await connection.fetch(
-        _RELATION_ATTESTATION_SQL, sorted(EXPECTED_V23_READ_RELATIONS), owner_name
+        _RELATION_ATTESTATION_SQL, sorted(expected_relations), owner_name
     )
     relation_names = {row["relation_name"] for row in relation_rows}
-    references = _read_relation_references(rows, relation_names)
-    verify_v23_relation_rows(relation_rows, references, function_owner=owner_name, relation_owner=relation_owner)
+    references = _read_relation_references(rows, relation_names, expected_relations)
+    verify_v23_relation_rows(relation_rows, references, function_owner=owner_name, relation_owner=relation_owner, expected_relations=expected_relations)

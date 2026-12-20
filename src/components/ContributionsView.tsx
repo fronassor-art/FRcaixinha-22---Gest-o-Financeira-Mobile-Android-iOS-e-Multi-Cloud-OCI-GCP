@@ -66,6 +66,12 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
       setResult({ key, status: 'error', items: [], message: 'Não há uma caixinha disponível para esta conta.' });
       return () => { active = false; };
     }
+    // Membro consulta competências apenas pela fronteira V2.3 atestada abaixo.
+    // A rota legada /contributions ainda exige ACLs diretas e permanece bloqueada.
+    if (state.currentRole === 'TENANT_MEMBER') {
+      setResult({ key, status: 'ready', items: [] });
+      return () => { active = false; };
+    }
     financialApi.fetchPixAutomationCapabilities(tenant).then(value => {
       if(active)setPixCapability({key,enabled:value.pix_collection_enabled===true});
     }).catch(()=>{if(active)setPixCapability({key,enabled:false});});
@@ -269,7 +275,7 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
       {pixFeedback && <p role="status" className="rounded-lg border border-slate-200 bg-white p-3 text-sm text-slate-800">
         {pixFeedback}
       </p>}
-      <div aria-live="polite">
+      {state.currentRole!=='TENANT_MEMBER' && <div aria-live="polite">
         {current.status === 'loading' && <p className="py-4 text-sm text-slate-600">Carregando contribuições...</p>}
         {current.status === 'error' && <div role="alert" className="flex gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900"><AlertTriangle className="h-5 w-5 shrink-0" aria-hidden="true" />{current.message}</div>}
         {current.status === 'ready' && current.items.length === 0 && <p className="rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-600">Nenhuma contribuição encontrada para esta conta.</p>}
@@ -300,7 +306,7 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
             ))}
           </div>
         )}
-      </div>
+      </div>}
       {checkout && state.currentTenantId && (
         <RealPixCheckout checkout={checkout} tenantId={state.currentTenantId}
                          onClose={() => setCheckout(null)} />

@@ -2311,6 +2311,33 @@ jobs:
           PGOPTIONS='-c frfinance.m42710_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/tests/sql/m42710_cycle_consent_ci_only.sql
           PYTHONPATH=backend python -B backend/tests/m42710_cycle_consent_pg18_ci.py
 
+      - name: R105C138 — simulacao V2.3 com ACL revogada no PG18 descartavel
+        env:
+          GITHUB_ACTIONS: 'true'
+          FRCAIXINHA_CI_ISOLATED: '1'
+          ENVIRONMENT: development
+          FRCAIXINHA_TEST_AUTH: '1'
+          FRFINANCE_MEMBER_READ_CONTRACTS: '1'
+          FRCAIXINHA_TEST_AUTH: '1'
+          PIX_REAL: 'OFF'
+          PAGAMENTOS_REAIS: 'OFF'
+          ATIVACAO_REAL: 'OFF'
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: ci-test-only
+          PGDATABASE: frcaixinha_ci
+          DATABASE_URL: postgresql://frcaixinha_pg18_app:ci-test-only@127.0.0.1:5432/frcaixinha_ci
+          AUTH_DATABASE_URL: postgresql://frcaixinha_pg18_auth:ci-test-only@127.0.0.1:5432/frcaixinha_ci
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$FRCAIXINHA_CI_ISOLATED:$PGHOST:$PGPORT:$PGUSER:$PGDATABASE:$PIX_REAL:$PAGAMENTOS_REAIS:$ATIVACAO_REAL" = 'true:1:127.0.0.1:5432:postgres:frcaixinha_ci:OFF:OFF:OFF'
+          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/migrations/candidates/r105c138_member_loan_read_boundary.sql
+          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -f backend/migrations/candidates/r105c100_revoke_legacy_app_read_acl.sql
+          PYTHONPATH=backend python -B backend/tests/r105c138_v23_attested_pg18_ci.py
+          PYTHONPATH=backend python -B backend/tests/r105c138_member_loan_pg18_ci.py
+          PYTHONPATH=.:backend python -B -m pytest -q -p no:cacheprovider backend/tests/test_r105c138_member_loan_boundary.py
+
   m37500-sql-disposable:
     name: M37500 SQL 066-068 PostgreSQL 18 descartavel
     runs-on: ubuntu-latest

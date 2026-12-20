@@ -12,7 +12,7 @@ function scope<R extends 'TENANT_ADMIN'|'TENANT_MEMBER'>(x:Record<string,unknown
 function parseReauthentication<R extends 'TENANT_ADMIN'|'TENANT_MEMBER'>(raw:unknown,expected:AdminIdentity,role:R,clock:()=>number){
  const x=exact(raw,'session_token expires_at user_id tenant_id role ci_only production_authorized');
  const identity=scope(x,expected,role);
- if(typeof x.session_token!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(x.session_token)||x.session_token.startsWith('frp_')||typeof x.expires_at!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$/.test(x.expires_at))return deny();
+ if(typeof x.session_token!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(x.session_token)||x.session_token.startsWith('frp_')||typeof x.expires_at!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/.test(x.expires_at))return deny();
  const end=Date.parse(x.expires_at),now=clock();
  if(!Number.isFinite(end)||!Number.isFinite(now)||end<=now||end-now>960000)deny();
  let token:string|null=x.session_token;
