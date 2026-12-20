@@ -3,14 +3,17 @@ from __future__ import annotations
 
 from decimal import Decimal
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from ..dependencies import get_current_session, require_tenant_access
+from ..dependencies import bearer_token, get_current_session, require_tenant_access
 from ..database import get_rls_db_connection
+from .product_v23 import (
+    PrivateProductRoute, _financial_workspace, read_only_transaction, readback_payload,
+)
 
 CONTRACT = "AI_STUDIO_M3800_PIX_APP_AUTOMATION_JOURNEYS_V1"
 router = APIRouter(prefix="/tenants/{tenant_id}/financial-automation",
-                   tags=["Automação Pix"])
+                   tags=["Automação Pix"], route_class=PrivateProductRoute)
 
 
 def scope(tenant_id, session):
@@ -59,34 +62,38 @@ async def capabilities(tenant_id: str, session=Depends(get_current_session)):
 
 @router.get("/contributions/{contribution_id}/quote")
 async def contribution_quote(
-    tenant_id: str, contribution_id: str,
+    tenant_id: str, contribution_id: str, request: Request,
+    cycle_id: UUID = Query(...),
     session=Depends(get_current_session),
-    conn=Depends(get_rls_db_connection),
+    conn=Depends(read_only_transaction),
 ):
+    """Read the member-visible V2.3 workspace; never query legacy tables."""
     scope(tenant_id, session)
+    tenant, obligation = identifier(tenant_id), identifier(contribution_id)
     row = await conn.fetchrow(
-        "SELECT c.id,c.cycle_id,c.competence,c.due_date,c.amount_due,"
-        "c.amount_paid,c.payment_status,m.user_id "
-        "FROM contributions c JOIN memberships m ON m.id=c.membership_id "
-        "WHERE c.tenant_id=$1 AND c.id=$2",
-        identifier(tenant_id), identifier(contribution_id),
+        "SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload",
+        bearer_token(request), tenant, cycle_id, 0,
     )
-    if row is None:
+    workspace = _financial_workspace(
+        readback_payload(row), tenant, cycle_id, 0,
+    )
+    item = next((entry for entry in workspace["items"]
+                 if entry["contribution_id"] == str(obligation)), None)
+    if item is None:
+        # An inaccessible contribution is indistinguishable from a missing one.
         raise HTTPException(404, "Contribuição não encontrada")
-    if session.role == "TENANT_MEMBER" and str(row["user_id"]) != session.user_id:
-        raise HTTPException(403, "Contribuição de outro membro")
-    due, paid = cents(row["amount_due"]), cents(row["amount_paid"])
+    due, paid = item["due_cents"], item["paid_cents"]
     if paid > due:
         raise HTTPException(503, "Saldo inconsistente")
     return {
         "obligation_kind": "CONTRIBUTION",
-        "obligation_id": str(row["id"]),
-        "cycle_id": str(row["cycle_id"]),
-        "competence": str(row["competence"]),
-        "due_date": str(row["due_date"]),
+        "obligation_id": str(obligation),
+        "cycle_id": str(cycle_id),
+        "competence": item["competence"],
+        "due_date": item["due_date"],
         "expected_cents": due,
         "paid_cents": paid, "open_cents": due - paid,
-        "payment_status": str(row["payment_status"]),
+        "payment_status": item["payment_status"],
         "pix_payable": False,
         "bank_reconciled": False,
     }

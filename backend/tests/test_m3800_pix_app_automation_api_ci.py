@@ -1,9 +1,10 @@
 """M3800: real scoped user journeys without bank/provider writes."""
+import json
 from uuid import UUID
 from datetime import date
 from decimal import Decimal
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from app.main import app
 from app.dependencies import AuthenticatedSession,get_current_session
@@ -57,16 +58,26 @@ def test_master_has_no_access_to_member_finance():
 
 @pytest.mark.asyncio
 async def test_january_150_member_quote_is_authoritative_read_only():
-    row=dict(id=UUID(O),cycle_id=UUID(O),competence="2027-01",
-             due_date=date(2027,1,10),amount_due=Decimal("150.00"),
-             amount_paid=Decimal("0.00"),payment_status="PENDENTE",
-             user_id=UUID(U))
-    db=DB(row)
-    r=await contribution_quote(T,O,session(),db)
+    payload={
+        "tenant_id":T,"user_id":U,"role":"TENANT_MEMBER",
+        "cycle_id":O,"membership_id":O,"offset":0,"has_more":False,
+        "items":[{"contribution_id":O,"membership_id":O,"competence":"2027-01",
+                  "due_date":"2027-01-10","due_cents":15000,"paid_cents":0,
+                  "payment_status":"PENDENTE","pending_manual_cents":0}],
+        "summary":{"cycle_id":O,"membership_id":O,"obligation_cents":15000,
+                   "paid_cents":0,"manual_pending_cents":0,"contested_receipts":0,
+                   "bank_reconciled":False},
+        "reserves":None,
+    }
+    db=DB({"payload":json.dumps(payload)})
+    request=Request({"type":"http","method":"GET","path":"/quote",
+                     "headers":[(b"authorization",b"Bearer "+b"a"*40)],
+                     "query_string":b"","server":("test",443),"scheme":"https",
+                     "client":("127.0.0.1",1)})
+    r=await contribution_quote(T,O,request,UUID(O),session(),db)
     assert (r["open_cents"],r["paid_cents"])==(15000,0)
     assert not r["pix_payable"]
-    with pytest.raises(HTTPException):
-        await contribution_quote(T,O,session(user_id=X),db)
+    assert db.calls==1
 
 
 @pytest.mark.asyncio
