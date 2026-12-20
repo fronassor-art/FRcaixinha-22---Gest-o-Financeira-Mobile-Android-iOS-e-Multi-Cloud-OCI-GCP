@@ -245,16 +245,18 @@ class V23ReadAttestationError(ValueError):
 def _validate_attested_transaction_mode(definition: str, *, allow_read_only_actor: bool) -> None:
     if re.search(r"\b(?:set_config|execute)\b", definition, re.I): raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
     settings = re.findall(r"\bcurrent_setting\s*\(\s*'([^']+)'\s*\)", definition, re.I)
+    settings = settings or re.findall(r"\bcurrent_setting\s*\(\s*'([^']+)'\s*::\s*text\s*\)", definition, re.I)
     if not settings:
         if re.search(r"\bcurrent_setting\s*\(", definition, re.I): raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
         return
-    if (not allow_read_only_actor or settings != ["transaction_read_only"] or "current_setting('transaction_read_only')='on'" not in definition): raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
+    if (not allow_read_only_actor or settings != ["transaction_read_only"] or not re.search(r"current_setting\s*\(\s*'transaction_read_only'(?:\s*::\s*text)?\s*\)\s*=\s*'on'", definition, re.I)):
+        raise V23ReadAttestationError("V23_READ_DEPENDENCY_INVALID")
 
 
 def _is_r105c129_actor_definition(definition: str) -> bool:
-    return ("current_setting('transaction_read_only')='on'" in definition
-            and definition.count("current_setting('transaction_read_only')") == 1
-            and "FOR SHARE OF s,u,t,m" in definition
+    return (bool(re.search(r"current_setting\s*\(\s*'transaction_read_only'(?:\s*::\s*text)?\s*\)\s*=\s*'on'", definition, re.I))
+            and len(re.findall(r"current_setting\s*\(\s*'transaction_read_only'", definition, re.I)) == 1
+            and bool(re.search(r"FOR\s+SHARE\s+OF\s+s\s*,\s*u\s*,\s*t\s*,\s*m", definition, re.I))
             and "ELSE" in definition
             and not re.search(r"\b(?:set_config|execute)\b", definition, re.I))
 
