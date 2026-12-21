@@ -20,6 +20,14 @@ def _blocked():
     raise HTTPException(503, "Consulta V2.3 indisponível ou inconsistente.",
                         headers={"Cache-Control": "no-store"})
 
+def _ci_stage(stage, exc=None):
+    """Emit only fixed stage/type metadata in isolated CI, never query data."""
+    import os
+    if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("FRCAIXINHA_CI_ISOLATED") == "1":
+        state = getattr(exc, "sqlstate", None) if exc is not None else None
+        kind = type(exc).__name__ if exc is not None else None
+        print(f"R105C144_CONTRIBUTION_READ={{\"stage\":{stage!r},\"exception\":{kind!r},\"sqlstate\":{state!r}}}", flush=True)
+
 
 def _read_executor(conn):
     """Use a fresh one-call V23ReadTransaction for each SQL projection."""
@@ -54,9 +62,11 @@ async def v23_contribution_list(conn, request, tenant_id: UUID,
     token = bearer_token(request)
     cycles, seen_cycles = [], set()
     offset = 0
+    stage = "directory_read"
     while True:
         try:
             raw = await _read_executor(conn).fetchrow(_DIRECTORY, token, tenant_id, offset)
+            stage = "directory_contract"
             page = _directory_page(readback_payload(raw), tenant_id, session, offset)
             for item in page["items"]:
                 if type(item) is not dict or type(item.get("cycle_id")) is not str:
@@ -74,11 +84,13 @@ async def v23_contribution_list(conn, request, tenant_id: UUID,
             if offset > 10_000:
                 _blocked()
         except HTTPException as exc:
+            _ci_stage(stage, exc)
             if not exc.headers or exc.headers.get("Cache-Control") != "no-store":
                 raise HTTPException(exc.status_code, exc.detail,
                                     headers={**(exc.headers or {}), "Cache-Control": "no-store"}) from None
             raise
-        except Exception:
+        except Exception as exc:
+            _ci_stage(stage, exc)
             _blocked()
 
     rows, seen_rows = [], set()
@@ -86,7 +98,9 @@ async def v23_contribution_list(conn, request, tenant_id: UUID,
         offset = 0
         while True:
             try:
+                stage = "workspace_read"
                 raw = await _read_executor(conn).fetchrow(_WORKSPACE, token, tenant_id, cycle, offset)
+                stage = "workspace_contract"
                 workspace = _financial_workspace(readback_payload(raw), tenant_id,
                                                   cycle, offset)
                 if (workspace.get("user_id") != session.user_id
@@ -113,11 +127,13 @@ async def v23_contribution_list(conn, request, tenant_id: UUID,
                 if offset > 10_000:
                     _blocked()
             except HTTPException as exc:
+                _ci_stage(stage, exc)
                 if not exc.headers or exc.headers.get("Cache-Control") != "no-store":
                     raise HTTPException(exc.status_code, exc.detail,
                                         headers={**(exc.headers or {}), "Cache-Control": "no-store"}) from None
                 raise
-            except Exception:
+            except Exception as exc:
+                _ci_stage(stage, exc)
                 _blocked()
     return {"source": "POSTGRESQL_V23_ATTESTED", "consistency": "PER_ATTESTED_READ",
             "tenant_id": str(tenant_id), "user_id": session.user_id,
