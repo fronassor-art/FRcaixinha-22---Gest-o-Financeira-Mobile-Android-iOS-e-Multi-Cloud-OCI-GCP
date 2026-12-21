@@ -13,7 +13,7 @@ from ..models import ContributionResponse, ContributionPayRequest, ContributionP
 from ..dependencies import get_current_session, require_tenant_access, AuthenticatedSession
 from ..database import get_rls_db_connection
 from ..config import settings
-from ..v23_contribution_read import annual_contribution_totals
+from ..v23_contribution_read import annual_contribution_totals, v23_contribution_list
 from .product_v23 import read_only_transaction
 
 router = APIRouter(prefix="/tenants/{tenant_id}", tags=["Contribuições e Cotas"])
@@ -155,6 +155,28 @@ def checked_annual_preview(row):
     if count>0 and due<Decimal('150.00')*count:
         raise HTTPException(409,'Demonstrativo com dados antigos de desenvolvimento. Saneamento necessário.')
     return count,pending,due,paid
+
+
+@router.get("/contributions/v23")
+async def list_v23_contributions(
+    tenant_id: uuid.UUID,
+    request: Request,
+    response: Response,
+    session: AuthenticatedSession = Depends(get_current_session),
+    conn = Depends(read_only_transaction),
+):
+    """Complete bounded list through the attested V2.3 workspace."""
+    response.headers["Cache-Control"] = "no-store"
+    tenant_text = str(tenant_id)
+    try:
+        require_tenant_access(tenant_text, session)
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, exc.detail,
+                            headers={**(exc.headers or {}), "Cache-Control": "no-store"}) from None
+    if session.role not in ("TENANT_ADMIN", "TENANT_MEMBER"):
+        raise HTTPException(status_code=403, detail="Consulta fora do escopo autorizado.",
+                            headers={"Cache-Control": "no-store"})
+    return await v23_contribution_list(conn, request, tenant_id, session)
 
 
 @router.get("/contributions/annual-preview/me", response_model=MemberAnnualPreviewResponse)

@@ -31,7 +31,7 @@ import {
 } from './tenantReadBoundary';
 import {DisplayLoan, parseTenantLoans} from './loanReadBoundary';
 import {LoanSimulation, parseLoanSimulation, validateSimulationRequest} from './loanSimulationBoundary';
-import {DisplayContribution, normalizeContributions} from './contributionsData';
+import {DisplayContribution, normalizeContributions, V23DisplayContribution, normalizeV23Contributions} from './contributionsData';
 import {CycleContributionPolicy,parseCycleContributionPolicy,CyclePriceChangeResult,parseCyclePriceChange} from './cyclePriceBoundary';
 import {LegacyContributionReview,parseLegacyContributionReview} from './legacyContributionReviewBoundary';
 import {CycleOpeningPreview,parseCycleOpeningPreview,CycleOpeningReceipt,parseCycleOpeningReceipt} from './cycleOpeningBoundary';
@@ -644,6 +644,16 @@ class FinancialApiService {
       '/api/v1/tenants/'+encodeURIComponent(tenantId)+'/cycle-contribution-price/opening',
       {method:'POST',body:JSON.stringify({year,amount_cents:amountCents,reason,idempotency_key:idempotencyKey})});
     return parseCycleOpeningReceipt(raw,tenantId);
+  }
+
+  public async fetchV23Contributions(tenantId: string): Promise<V23DisplayContribution[]> {
+    const user=this.currentTenantReader();
+    assertTenantReadScope(user,tenantId,'DASHBOARD');
+    if(user.role!=='TENANT_ADMIN'&&user.role!=='TENANT_MEMBER')
+      throw new SessionBoundaryError('Consulta restrita a membros e administradores.','SESSION_REQUIRED');
+    const raw:unknown=await this.request(
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/contributions/v23`);
+    return normalizeV23Contributions(raw,tenantId,user.id,user.role);
   }
 
   public async fetchContributions(tenantId: string): Promise<DisplayContribution[]> {

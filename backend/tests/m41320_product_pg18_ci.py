@@ -1045,6 +1045,30 @@ async def main():
                 assert responses15[cy+"/workspace"]["membership_id"]==str(ma)
                 assert responses15[cy+"/workspace"]["reserves"] is None
                 assert responses15[cy+"/policy"]["policy_hash"]==payload2["policy_hash"]
+                # R105C144: original contributions screen now reads only through
+                # the same authenticated V2.3 cycle-directory/workspace contracts.
+                contribution_list=await client.get(prefix+"/contributions/v23",headers=ha)
+                assert contribution_list.status_code==200, ("R105C144_MEMBER_CONTRIBUTIONS",contribution_list.status_code)
+                assert contribution_list.headers["cache-control"]=="no-store"
+                contribution_body=contribution_list.json()
+                assert contribution_body["source"]=="POSTGRESQL_V23_ATTESTED"
+                assert contribution_body["consistency"]=="PER_ATTESTED_READ"
+                assert contribution_body["tenant_id"]==str(t) and contribution_body["user_id"]==str(member_a)
+                assert contribution_body["role"]=="TENANT_MEMBER"
+                assert all(row["tenant_id"]==str(t) and row["membership_id"]==str(ma)
+                           for row in contribution_body["items"])
+                same_tenant_contribution_list=await client.get(prefix+"/contributions/v23",headers=hb)
+                assert same_tenant_contribution_list.status_code==200
+                assert all(row["tenant_id"]==str(t) and row["membership_id"]==str(mb)
+                           for row in same_tenant_contribution_list.json()["items"])
+                admin_contribution_list=await client.get(prefix+"/contributions/v23",headers=h)
+                assert admin_contribution_list.status_code==200
+                assert all(row["tenant_id"]==str(t) and row["membership_id"] in {str(ma),str(mb)}
+                           for row in admin_contribution_list.json()["items"])
+                denied_contribution_list=await client.get(prefix+"/contributions/v23",headers=ho)
+                assert denied_contribution_list.status_code==403
+                assert denied_contribution_list.headers["cache-control"]=="no-store"
+                print("R105C144_V23_CONTRIBUTIONS_MEMBER_ADMIN_ISOLATION=PASS")
                 # Real PG18 negative attestations: direct ACL, inherited ACL,
                 # function EXECUTE drift and wrong session identity all fail closed.
                 await owner.execute("GRANT SELECT ON public.contributions TO frcaixinha_pg18_app")

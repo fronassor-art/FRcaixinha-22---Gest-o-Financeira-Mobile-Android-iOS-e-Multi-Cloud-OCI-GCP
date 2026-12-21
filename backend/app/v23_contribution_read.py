@@ -13,10 +13,11 @@ from .routers.product_v23 import _financial_workspace, readback_payload
 _DIRECTORY = "SELECT public.fr_v23_cycle_directory($1,$2,$3)::text AS payload"
 _WORKSPACE = "SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload"
 _PAGE = 50
+_MAX_CONTRIBUTIONS = 10_000
 
 
 def _blocked():
-    raise HTTPException(503, "Resumo anual indisponível.",
+    raise HTTPException(503, "Consulta V2.3 indisponível ou inconsistente.",
                         headers={"Cache-Control": "no-store"})
 
 
@@ -31,6 +32,91 @@ def _directory_page(value, tenant_id, session, offset):
             or value["has_more"] and len(value["items"]) != _PAGE):
         _blocked()
     return value
+
+
+async def v23_contribution_list(conn, request, tenant_id: UUID,
+                               session: AuthenticatedSession):
+    """Return a bounded list from authenticated, attested V2.3 reads.
+
+    Only fields supplied by the workspace contract are exposed. This does not
+    synthesize quota rows, member names, due status, or receipt timestamps.
+    """
+    if (type(tenant_id) is not UUID or type(session) is not AuthenticatedSession
+            or session.role not in ("TENANT_ADMIN", "TENANT_MEMBER")
+            or session.tenant_id != str(tenant_id)):
+        raise HTTPException(403, "Consulta fora do escopo autorizado.",
+                            headers={"Cache-Control": "no-store"})
+    token = bearer_token(request)
+    cycles, seen_cycles = [], set()
+    offset = 0
+    while True:
+        try:
+            raw = await conn.fetchrow(_DIRECTORY, token, tenant_id, offset)
+            page = _directory_page(readback_payload(raw), tenant_id, session, offset)
+            for item in page["items"]:
+                if type(item) is not dict or type(item.get("cycle_id")) is not str:
+                    _blocked()
+                cycle = UUID(item["cycle_id"])
+                if cycle in seen_cycles:
+                    _blocked()
+                seen_cycles.add(cycle)
+                cycles.append(cycle)
+            if len(cycles) > 200:
+                _blocked()
+            if not page["has_more"]:
+                break
+            offset += _PAGE
+            if offset > 10_000:
+                _blocked()
+        except HTTPException as exc:
+            if not exc.headers or exc.headers.get("Cache-Control") != "no-store":
+                raise HTTPException(exc.status_code, exc.detail,
+                                    headers={**(exc.headers or {}), "Cache-Control": "no-store"}) from None
+            raise
+        except Exception:
+            _blocked()
+
+    rows, seen_rows = [], set()
+    for cycle in cycles:
+        offset = 0
+        while True:
+            try:
+                raw = await conn.fetchrow(_WORKSPACE, token, tenant_id, cycle, offset)
+                workspace = _financial_workspace(readback_payload(raw), tenant_id,
+                                                  cycle, offset)
+                if (workspace.get("user_id") != session.user_id
+                        or workspace.get("role") != session.role):
+                    _blocked()
+                for item in workspace["items"]:
+                    ident = item["contribution_id"]
+                    if ident in seen_rows or len(rows) >= _MAX_CONTRIBUTIONS:
+                        _blocked()
+                    seen_rows.add(ident)
+                    rows.append({
+                        "tenant_id": str(tenant_id), "cycle_id": str(cycle),
+                        "contribution_id": ident,
+                        "membership_id": item["membership_id"],
+                        "competence": item["competence"],
+                        "due_date": item["due_date"],
+                        "due_cents": item["due_cents"],
+                        "paid_cents": item["paid_cents"],
+                        "payment_status": item["payment_status"],
+                    })
+                if not workspace["has_more"]:
+                    break
+                offset += _PAGE
+                if offset > 10_000:
+                    _blocked()
+            except HTTPException as exc:
+                if not exc.headers or exc.headers.get("Cache-Control") != "no-store":
+                    raise HTTPException(exc.status_code, exc.detail,
+                                        headers={**(exc.headers or {}), "Cache-Control": "no-store"}) from None
+                raise
+            except Exception:
+                _blocked()
+    return {"source": "POSTGRESQL_V23_ATTESTED", "consistency": "PER_ATTESTED_READ",
+            "tenant_id": str(tenant_id), "user_id": session.user_id,
+            "role": session.role, "items": rows}
 
 
 async def annual_contribution_totals(conn, request, tenant_id: UUID, year: int,

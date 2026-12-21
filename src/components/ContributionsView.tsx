@@ -3,7 +3,7 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { AppState } from '../services/store';
 import { financialApi } from '../services/financialApiService';
 import {classifyCyclePolicyLoadFailure} from '../services/cyclePolicyLoadBoundary';
-import { DisplayContribution, contributionScopeKey } from '../services/contributionsData';
+import { V23DisplayContribution, contributionScopeKey } from '../services/contributionsData';
 import { formatBRL } from '../services/financialEngine';
 import { authService } from '../services/authService';
 import { RealPixCheckout } from './RealPixCheckout';
@@ -22,7 +22,7 @@ interface ContributionsViewProps {
   }) => void;
 }
 
-type Result = { key: string; status: 'loading' | 'ready' | 'error'; items: DisplayContribution[]; message?: string };
+type Result = { key: string; status: 'loading' | 'ready' | 'error'; items: V23DisplayContribution[]; message?: string };
 
 export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) => {
   // O papel integra a chave: uma resposta do perfil administrador nunca pode ser exibida no perfil membro.
@@ -66,16 +66,10 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
       setResult({ key, status: 'error', items: [], message: 'Não há uma caixinha disponível para esta conta.' });
       return () => { active = false; };
     }
-    // Membro consulta competências apenas pela fronteira V2.3 atestada abaixo.
-    // A rota legada /contributions ainda exige ACLs diretas e permanece bloqueada.
-    if (state.currentRole === 'TENANT_MEMBER') {
-      setResult({ key, status: 'ready', items: [] });
-      return () => { active = false; };
-    }
     financialApi.fetchPixAutomationCapabilities(tenant).then(value => {
       if(active)setPixCapability({key,enabled:value.pix_collection_enabled===true});
     }).catch(()=>{if(active)setPixCapability({key,enabled:false});});
-    financialApi.fetchContributions(tenant).then(items => {
+    financialApi.fetchV23Contributions(tenant).then(items => {
       if (active) setResult({ key, status: 'ready', items });
     }).catch(() => {
       if (active) setResult({ key, status: 'error', items: [], message: 'Não foi possível carregar as contribuições. Verifique a conexão e tente novamente.' });
@@ -275,7 +269,7 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
       {pixFeedback && <p role="status" className="rounded-lg border border-slate-200 bg-white p-3 text-sm text-slate-800">
         {pixFeedback}
       </p>}
-      {state.currentRole!=='TENANT_MEMBER' && <div aria-live="polite">
+      <div aria-live="polite">
         {current.status === 'loading' && <p className="py-4 text-sm text-slate-600">Carregando contribuições...</p>}
         {current.status === 'error' && <div role="alert" className="flex gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900"><AlertTriangle className="h-5 w-5 shrink-0" aria-hidden="true" />{current.message}</div>}
         {current.status === 'ready' && current.items.length === 0 && <p className="rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-600">Nenhuma contribuição encontrada para esta conta.</p>}
@@ -284,17 +278,17 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
             {current.items.map(c => (
               <article key={c.id} className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0"><h3 className="break-words font-semibold text-slate-900">{c.member_name || 'Contribuição'}</h3><p className="text-sm text-slate-600">Competência {c.competence}</p></div>
+                  <div className="min-w-0"><h3 className="break-words font-semibold text-slate-900">{state.currentRole==='TENANT_MEMBER'?'Minha contribuição':`Vínculo ${c.membership_id}`}</h3><p className="text-sm text-slate-600">Competência {c.competence}</p></div>
                   <span className="rounded-full bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-800">{c.payment_status}</span>
                 </div>
                 <dl className="mt-4 grid grid-cols-2 gap-x-3 gap-y-3 text-sm">
                   <div><dt className="text-slate-600">Vencimento</dt><dd className="font-medium text-slate-900">{c.due_date.split('-').reverse().join('/')}</dd></div>
-                  <div><dt className="text-slate-600">Situação</dt><dd className="break-words font-medium text-slate-900">{c.due_status.replaceAll('_', ' ')}</dd></div>
-                  <div><dt className="text-slate-600">Valor devido</dt><dd className="font-semibold text-slate-900">{formatBRL(c.amount_due)}</dd></div>
-                  <div><dt className="text-slate-600">Valor pago</dt><dd className="font-semibold text-slate-900">{formatBRL(c.amount_paid)}</dd></div>
-                  <div className="col-span-2 border-t border-slate-100 pt-3"><dt className="text-slate-600">Saldo em aberto</dt><dd className="text-base font-bold text-slate-900">{formatBRL(Math.max(0, c.amount_due - c.amount_paid))}</dd></div>
+                  <div><dt className="text-slate-600">Estado do pagamento</dt><dd className="break-words font-medium text-slate-900">{c.payment_status}</dd></div>
+                  <div><dt className="text-slate-600">Valor devido</dt><dd className="font-semibold text-slate-900">{formatBRL(c.due_cents/100)}</dd></div>
+                  <div><dt className="text-slate-600">Valor pago</dt><dd className="font-semibold text-slate-900">{formatBRL(c.paid_cents/100)}</dd></div>
+                  <div className="col-span-2 border-t border-slate-100 pt-3"><dt className="text-slate-600">Saldo em aberto</dt><dd className="text-base font-bold text-slate-900">{formatBRL(Math.max(0, c.due_cents - c.paid_cents)/100)}</dd></div>
                 </dl>
-                {c.payment_status !== 'QUITADA' && c.amount_due > c.amount_paid && (
+                {c.payment_status !== 'QUITADA' && c.due_cents > c.paid_cents && (
                   <button type="button"
                     disabled={!pixEnabled || pixBusyId !== null}
                     onClick={() => generateMonthlyPix(c.id)}
@@ -306,7 +300,7 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
             ))}
           </div>
         )}
-      </div>}
+      </div>
       {checkout && state.currentTenantId && (
         <RealPixCheckout checkout={checkout} tenantId={state.currentTenantId}
                          onClose={() => setCheckout(null)} />

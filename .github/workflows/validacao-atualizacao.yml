@@ -186,6 +186,8 @@ jobs:
         run: npm run lint
       - name: Testes TypeScript
         run: npm run test:audit
+      - name: V2.3 contribution boundary tests
+        run: npx tsx src/tests/contributions_v23.test.ts
       - name: Testes de integração do estado financeiro
         run: npx tsx src/tests/server_integration.test.ts
       - name: M40965 — Capital-Dias V2, janelas anual e explícita

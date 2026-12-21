@@ -7,8 +7,8 @@ import pytest
 from fastapi import HTTPException, Response, Request
 
 from app.dependencies import AuthenticatedSession
-from app.routers.contributions import get_member_annual_preview
-from app.v23_contribution_read import annual_contribution_totals
+from app.routers.contributions import get_member_annual_preview, list_v23_contributions
+from app.v23_contribution_read import annual_contribution_totals, v23_contribution_list
 
 
 def request():
@@ -131,7 +131,7 @@ async def test_non_member_cannot_use_member_annual_preview():
 
 def test_annual_preview_route_is_bound_to_attested_read_transaction():
     import inspect
-    from app.routers.contributions import get_member_annual_preview, get_admin_annual_preview
+    from app.routers.contributions import get_member_annual_preview, list_v23_contributions, get_admin_annual_preview
     from app.routers.product_v23 import read_only_transaction
 
     for route in (get_member_annual_preview, get_admin_annual_preview):
@@ -180,3 +180,79 @@ async def test_admin_annual_summary_uses_admin_workspace_and_does_not_expose_oth
     assert result.amount_paid_recorded == Decimal("50.00")
     assert response.headers["cache-control"] == "no-store"
     assert len(conn.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_v23_contribution_list_returns_only_attested_workspace_fields_for_member():
+    tenant, user, cycle, member, contribution = (uuid.uuid4() for _ in range(5))
+    conn = ReadConnection([directory(tenant, user, cycle),
+                           workspace(tenant, user, cycle, member, contribution)])
+    result = await v23_contribution_list(conn, request(), tenant, session(user, tenant))
+    assert result == {"source": "POSTGRESQL_V23_ATTESTED", "consistency": "PER_ATTESTED_READ",
+                      "tenant_id": str(tenant), "user_id": str(user),
+                      "role": "TENANT_MEMBER", "items": [{
+        "tenant_id": str(tenant), "cycle_id": str(cycle),
+        "contribution_id": str(contribution), "membership_id": str(member),
+        "competence": "2026-12", "due_date": "2026-12-31",
+        "due_cents": 15000, "paid_cents": 5000, "payment_status": "PARCIAL"}]}
+    assert len(conn.calls) == 2 and all("fr_v23_" in sql for sql, _ in conn.calls)
+    assert all(args[0] == "x" * 40 for _, args in conn.calls)
+
+
+@pytest.mark.asyncio
+async def test_v23_contribution_list_rejects_tenant_or_role_mismatch_before_sql():
+    tenant, other, user = (uuid.uuid4() for _ in range(3))
+    conn = ReadConnection([])
+    with pytest.raises(HTTPException) as exc:
+        await v23_contribution_list(conn, request(), tenant,
+                                    session(user, other, "TENANT_MEMBER"))
+    assert exc.value.status_code == 403 and conn.calls == []
+
+
+@pytest.mark.asyncio
+async def test_v23_contribution_list_rejects_duplicate_across_workspace_pages():
+    tenant, user, cycle, member, contribution = (uuid.uuid4() for _ in range(5))
+    first_items = [{"contribution_id": str(contribution if n == 0 else uuid.uuid4()),
+                    "membership_id": str(member), "competence": f"2026-{n % 12 + 1:02d}",
+                    "due_date": "2026-12-31", "due_cents": 15000,
+                    "paid_cents": 5000, "payment_status": "PARCIAL",
+                    "pending_manual_cents": 0} for n in range(50)]
+    first = workspace(tenant, user, cycle, member, contribution,
+                      has_more=True, items=first_items)
+    second = workspace(tenant, user, cycle, member, contribution, offset=50,
+                       items=[first_items[0]])
+    conn = ReadConnection([directory(tenant, user, cycle), first, second])
+    with pytest.raises(HTTPException) as exc:
+        await v23_contribution_list(conn, request(), tenant, session(user, tenant))
+    assert exc.value.status_code == 503 and len(conn.calls) == 3
+
+
+def test_v23_contribution_route_uses_attested_read_transaction():
+    import inspect
+    from app.routers.product_v23 import read_only_transaction
+    assert inspect.signature(list_v23_contributions).parameters["conn"].default.dependency is read_only_transaction
+
+
+@pytest.mark.asyncio
+async def test_v23_contribution_route_rejects_master_before_database_and_no_store():
+    tenant, user = uuid.uuid4(), uuid.uuid4()
+    conn, response = ReadConnection([]), Response()
+    with pytest.raises(HTTPException) as exc:
+        await list_v23_contributions(tenant, request(), response,
+            AuthenticatedSession(str(user), "MASTER", None, "m@example.invalid", "Master", True), conn)
+    assert exc.value.status_code == 403
+    assert exc.value.headers["Cache-Control"] == "no-store"
+    assert conn.calls == []
+
+
+@pytest.mark.asyncio
+async def test_v23_contribution_route_is_no_store_and_returns_scoped_projection():
+    tenant, user, cycle, member, contribution = (uuid.uuid4() for _ in range(5))
+    conn = ReadConnection([directory(tenant, user, cycle),
+                           workspace(tenant, user, cycle, member, contribution)])
+    response = Response()
+    result = await list_v23_contributions(tenant, request(), response,
+                                          session(user, tenant), conn)
+    assert response.headers["cache-control"] == "no-store"
+    assert result["tenant_id"] == str(tenant)
+    assert result["items"][0]["membership_id"] == str(member)

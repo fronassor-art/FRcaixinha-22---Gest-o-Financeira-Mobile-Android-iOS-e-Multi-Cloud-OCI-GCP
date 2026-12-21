@@ -27,6 +27,45 @@ const sensitive=['cpf','email','phone','token','password','password_hash',
 const noSensitive=(v:Record<string,unknown>)=>
   !sensitive.some(key=>Object.prototype.hasOwnProperty.call(v,key));
 
+/** Exact contribution shape returned by the authenticated V2.3 workspace. */
+export interface V23DisplayContribution {
+  id:string;tenant_id:string;cycle_id:string;membership_id:string;
+  competence:string;due_date:string;due_cents:number;paid_cents:number;
+  payment_status:'PENDENTE'|'PARCIAL'|'QUITADA';
+}
+
+export function normalizeV23Contributions(value:unknown,tenantId:string,userId:string,role:string):V23DisplayContribution[] {
+  if(!identifier(tenantId)||!identifier(userId)||!['TENANT_ADMIN','TENANT_MEMBER'].includes(role)||
+     !record(value)||Object.keys(value).length!==6||value.source!=='POSTGRESQL_V23_ATTESTED'||value.consistency!=='PER_ATTESTED_READ'||value.tenant_id!==tenantId||
+     value.user_id!==userId||value.role!==role||!Array.isArray(value.items)||value.items.length>10000)
+    throw new Error('Resposta V2.3 de contribuições inválida.');
+  const seen=new Set<string>();
+  return value.items.map((item:unknown)=>{
+    if(!record(item)||!noSensitive(item)||Object.keys(item).length!==9||
+       !['tenant_id','cycle_id','contribution_id','membership_id','competence','due_date','due_cents','paid_cents','payment_status'].every(k=>Object.hasOwn(item,k))||
+       item.tenant_id!==tenantId||!identifier(item.contribution_id)||!identifier(item.cycle_id)||
+       !identifier(item.membership_id)||typeof item.competence!=='string'||
+       !/^\d{4}-(?:0[1-9]|1[0-2])$/.test(item.competence)||!isoDate(item.due_date)||
+       typeof item.due_cents!=='number'||!Number.isSafeInteger(item.due_cents)||
+       typeof item.paid_cents!=='number'||!Number.isSafeInteger(item.paid_cents)||
+       item.due_cents<=0||item.paid_cents<0||item.paid_cents>item.due_cents||
+       !['PENDENTE','PARCIAL','QUITADA'].includes(String(item.payment_status)))
+      throw new Error('Dados V2.3 de contribuição inconsistentes.');
+    const id=(item.contribution_id as string).toLowerCase();
+    if(seen.has(id))throw new Error('Contribuição V2.3 duplicada.');
+    seen.add(id);
+    if((item.payment_status==='QUITADA')!==(item.paid_cents===item.due_cents)||
+       (item.payment_status==='PENDENTE'&&item.paid_cents!==0)||
+       (item.payment_status==='PARCIAL'&&(item.paid_cents===0||item.paid_cents>=item.due_cents)))
+      throw new Error('Estado V2.3 de contribuição inconsistente.');
+    return {id:item.contribution_id as string,tenant_id:tenantId,
+      cycle_id:item.cycle_id as string,membership_id:item.membership_id as string,
+      competence:item.competence as string,due_date:item.due_date as string,
+      due_cents:item.due_cents as number,paid_cents:item.paid_cents as number,
+      payment_status:item.payment_status as V23DisplayContribution['payment_status']};
+  });
+}
+
 /** Rejeita fração de centavo, NaN, negativos e overflow. Sem arredondar o pagamento. */
 function centValue(v:unknown):number {
   if(typeof v==='string'){
