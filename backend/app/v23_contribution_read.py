@@ -8,7 +8,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from .dependencies import AuthenticatedSession, bearer_token
-from .routers.product_v23 import _financial_workspace, readback_payload
+from .routers.product_v23 import V23ReadTransaction, _financial_workspace, readback_payload
 
 _DIRECTORY = "SELECT public.fr_v23_cycle_directory($1,$2,$3)::text AS payload"
 _WORKSPACE = "SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload"
@@ -19,6 +19,11 @@ _MAX_CONTRIBUTIONS = 10_000
 def _blocked():
     raise HTTPException(503, "Consulta V2.3 indisponível ou inconsistente.",
                         headers={"Cache-Control": "no-store"})
+
+
+def _read_executor(conn):
+    """Use a fresh one-call V23ReadTransaction for each SQL projection."""
+    return V23ReadTransaction() if isinstance(conn, V23ReadTransaction) else conn
 
 
 def _directory_page(value, tenant_id, session, offset):
@@ -51,7 +56,7 @@ async def v23_contribution_list(conn, request, tenant_id: UUID,
     offset = 0
     while True:
         try:
-            raw = await conn.fetchrow(_DIRECTORY, token, tenant_id, offset)
+            raw = await _read_executor(conn).fetchrow(_DIRECTORY, token, tenant_id, offset)
             page = _directory_page(readback_payload(raw), tenant_id, session, offset)
             for item in page["items"]:
                 if type(item) is not dict or type(item.get("cycle_id")) is not str:
@@ -81,7 +86,7 @@ async def v23_contribution_list(conn, request, tenant_id: UUID,
         offset = 0
         while True:
             try:
-                raw = await conn.fetchrow(_WORKSPACE, token, tenant_id, cycle, offset)
+                raw = await _read_executor(conn).fetchrow(_WORKSPACE, token, tenant_id, cycle, offset)
                 workspace = _financial_workspace(readback_payload(raw), tenant_id,
                                                   cycle, offset)
                 if (workspace.get("user_id") != session.user_id
@@ -131,7 +136,7 @@ async def annual_contribution_totals(conn, request, tenant_id: UUID, year: int,
     offset = 0
     while True:
         try:
-            raw = await conn.fetchrow(_DIRECTORY, token, tenant_id, offset)
+            raw = await _read_executor(conn).fetchrow(_DIRECTORY, token, tenant_id, offset)
             page = _directory_page(readback_payload(raw), tenant_id, session, offset)
             for item in page["items"]:
                 if type(item) is not dict or type(item.get("cycle_id")) is not str:
@@ -159,7 +164,7 @@ async def annual_contribution_totals(conn, request, tenant_id: UUID, year: int,
         offset = 0
         while True:
             try:
-                raw = await conn.fetchrow(_WORKSPACE, token, tenant_id, cycle, offset)
+                raw = await _read_executor(conn).fetchrow(_WORKSPACE, token, tenant_id, cycle, offset)
                 workspace = _financial_workspace(readback_payload(raw), tenant_id,
                                                   cycle, offset)
                 if (workspace.get("user_id") != session.user_id

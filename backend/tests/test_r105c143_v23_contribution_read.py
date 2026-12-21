@@ -183,6 +183,26 @@ async def test_admin_annual_summary_uses_admin_workspace_and_does_not_expose_oth
 
 
 @pytest.mark.asyncio
+async def test_annual_preview_uses_one_executor_per_read_call(monkeypatch):
+    from app.routers.product_v23 import V23ReadTransaction
+    tenant, user, cycle, member, contribution = (uuid.uuid4() for _ in range(5))
+    queued = [directory(tenant, user, cycle),
+              workspace(tenant, user, cycle, member, contribution)]
+    executors = []
+    async def single_use(self, sql, *args):
+        if self._used:
+            raise AssertionError("read executor reused")
+        self._used = True
+        executors.append(self)
+        return {"payload": json.dumps(queued.pop(0))}
+    monkeypatch.setattr(V23ReadTransaction, "fetchrow", single_use)
+    result = await annual_contribution_totals(V23ReadTransaction(), request(), tenant,
+                                              2026, session(user, tenant))
+    assert result["contribution_count"] == 1
+    assert len(executors) == 2 and len({id(item) for item in executors}) == 2
+
+
+@pytest.mark.asyncio
 async def test_v23_contribution_list_returns_only_attested_workspace_fields_for_member():
     tenant, user, cycle, member, contribution = (uuid.uuid4() for _ in range(5))
     conn = ReadConnection([directory(tenant, user, cycle),
@@ -197,6 +217,26 @@ async def test_v23_contribution_list_returns_only_attested_workspace_fields_for_
         "due_cents": 15000, "paid_cents": 5000, "payment_status": "PARCIAL"}]}
     assert len(conn.calls) == 2 and all("fr_v23_" in sql for sql, _ in conn.calls)
     assert all(args[0] == "x" * 40 for _, args in conn.calls)
+
+
+@pytest.mark.asyncio
+async def test_v23_contribution_list_uses_one_executor_per_read_call(monkeypatch):
+    from app.routers.product_v23 import V23ReadTransaction
+    tenant, user, cycle, member, contribution = (uuid.uuid4() for _ in range(5))
+    queued = [directory(tenant, user, cycle),
+              workspace(tenant, user, cycle, member, contribution)]
+    executors = []
+    async def single_use(self, sql, *args):
+        if self._used:
+            raise AssertionError("read executor reused")
+        self._used = True
+        executors.append(self)
+        return {"payload": json.dumps(queued.pop(0))}
+    monkeypatch.setattr(V23ReadTransaction, "fetchrow", single_use)
+    result = await v23_contribution_list(V23ReadTransaction(), request(), tenant,
+                                         session(user, tenant))
+    assert len(result["items"]) == 1
+    assert len(executors) == 2 and len({id(item) for item in executors}) == 2
 
 
 @pytest.mark.asyncio
