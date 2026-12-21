@@ -176,7 +176,15 @@ async def list_v23_contributions(
     if session.role not in ("TENANT_ADMIN", "TENANT_MEMBER"):
         raise HTTPException(status_code=403, detail="Consulta fora do escopo autorizado.",
                             headers={"Cache-Control": "no-store"})
-    return await v23_contribution_list(conn, request, tenant_id, session)
+    try:
+        return await v23_contribution_list(conn, request, tenant_id, session)
+    except HTTPException as exc:
+        # The projection logs SQL/readback stages itself. This outer marker
+        # identifies failures at the authenticated route boundary without
+        # logging request data, response content, or credentials.
+        from ..v23_contribution_read import _ci_stage
+        _ci_stage("route_boundary", exc)
+        raise
 
 
 @router.get("/contributions/annual-preview/me", response_model=MemberAnnualPreviewResponse)

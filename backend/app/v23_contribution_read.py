@@ -26,7 +26,8 @@ def _ci_stage(stage, exc=None):
     if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("FRCAIXINHA_CI_ISOLATED") == "1":
         state = getattr(exc, "sqlstate", None) if exc is not None else None
         kind = type(exc).__name__ if exc is not None else None
-        print(f"R105C144_CONTRIBUTION_READ={{\"stage\":{stage!r},\"exception\":{kind!r},\"sqlstate\":{state!r}}}", flush=True)
+        status = getattr(exc, "status_code", None) if exc is not None else None
+        print(f"R105C144_CONTRIBUTION_READ={{\"stage\":{stage!r},\"exception\":{kind!r},\"sqlstate\":{state!r},\"status\":{status!r}}}", flush=True)
 
 
 def _read_executor(conn):

@@ -1049,6 +1049,18 @@ async def main():
                 # the same authenticated V2.3 cycle-directory/workspace contracts.
                 contribution_path=f"{settings.API_V1_STR}/tenants/{t}/contributions/v23"
                 contribution_list=await client.get(contribution_path,headers=ha)
+                if contribution_list.status_code != 200:
+                    try:
+                        failure_detail = contribution_list.json().get("detail")
+                    except (ValueError, AttributeError):
+                        failure_detail = "NON_JSON_RESPONSE"
+                    if type(failure_detail) is not str or len(failure_detail) > 160:
+                        failure_detail = "INVALID_OR_OVERSIZED_DETAIL"
+                    print("R105C144_CONTRIBUTION_HTTP=" + json.dumps(
+                        {"status": contribution_list.status_code,
+                         "detail": failure_detail,
+                         "cache_control": contribution_list.headers.get("cache-control")},
+                        sort_keys=True, separators=(",", ":")), flush=True)
                 assert contribution_list.status_code==200, ("R105C144_MEMBER_CONTRIBUTIONS",contribution_list.status_code)
                 assert contribution_list.headers["cache-control"]=="no-store"
                 contribution_body=contribution_list.json()
