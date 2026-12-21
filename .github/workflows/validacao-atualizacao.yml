@@ -2132,6 +2132,8 @@ jobs:
       - name: M42800 — V2.3 na API principal, pool original e suíte transacional existente
         env:
           ENVIRONMENT: development
+          FRCAIXINHA_TEST_AUTH: '1'
+          AUTH_DATABASE_URL: postgresql://frc_ai_auth:ci-test-only@127.0.0.1:5432/frcaixinha_ci
           DATABASE_URL: postgresql://frcaixinha_pg18_app:ci-test-only@127.0.0.1:5432/frcaixinha_ci
           GITHUB_ACTIONS: 'true'
           FRCAIXINHA_CI_ISOLATED: '1'
