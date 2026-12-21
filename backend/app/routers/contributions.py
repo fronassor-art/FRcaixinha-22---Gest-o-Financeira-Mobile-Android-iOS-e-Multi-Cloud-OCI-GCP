@@ -4,7 +4,7 @@ Contrato Técnico Mestre (Cláusulas 2.3, 2.8, 4.5, 6.3, 6.4, 7.1, 14.1 e 16.4)
 Precisão Monetária: Uso de Decimal com ROUND_HALF_UP e prevenção estrita de saldo fictício.
 """
 
-from fastapi import APIRouter, HTTPException, status, Depends, Query
+from fastapi import APIRouter, HTTPException, status, Depends, Query, Request, Response
 from typing import List, Optional
 import uuid
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
@@ -13,6 +13,8 @@ from ..models import ContributionResponse, ContributionPayRequest, ContributionP
 from ..dependencies import get_current_session, require_tenant_access, AuthenticatedSession
 from ..database import get_rls_db_connection
 from ..config import settings
+from ..v23_contribution_read import annual_contribution_totals
+from .product_v23 import read_only_transaction
 
 router = APIRouter(prefix="/tenants/{tenant_id}", tags=["Contribuições e Cotas"])
 
@@ -158,15 +160,14 @@ def checked_annual_preview(row):
 @router.get("/contributions/annual-preview/me", response_model=MemberAnnualPreviewResponse)
 async def get_member_annual_preview(
     tenant_id: str,
+    request: Request,
+    response: Response,
     year: int = Query(default=2027, ge=2020, le=2100),
     session: AuthenticatedSession = Depends(get_current_session),
-    conn = Depends(get_rls_db_connection),
+    conn = Depends(read_only_transaction),
 ):
-    """Resumo real de registros próprios, jamais apuração de lucro.
-
-    SELECT executado com RLS do usuário e tenant ativos. A soma dos valores
-    pagos é apenas dado cadastral; não presume conciliação bancária.
-    """
+    """Resumo de registros próprios pela projeção atestada V2.3."""
+    response.headers["Cache-Control"] = "no-store"
     require_tenant_access(tenant_id, session)
     if session.role != "TENANT_MEMBER":
         raise HTTPException(
@@ -174,19 +175,8 @@ async def get_member_annual_preview(
             detail="Demonstrativo individual exclusivo do perfil Membro."
         )
 
-    row = await conn.fetchrow("""
-        SELECT count(*)::integer AS contribution_count,
-               count(*) FILTER (WHERE c.payment_status != 'QUITADA')::integer
-                 AS pending_count,
-               COALESCE(sum(c.amount_due),0) AS total_due,
-               COALESCE(sum(c.amount_paid),0) AS amount_paid_recorded
-        FROM public.contributions c
-        JOIN public.memberships m ON m.id=c.membership_id
-        WHERE c.tenant_id=$1
-          AND m.tenant_id=$1 AND m.user_id=$2
-          AND m.role='TENANT_MEMBER' AND m.status='ATIVA'
-          AND c.competence LIKE $3
-    """, uuid.UUID(tenant_id), uuid.UUID(session.user_id), f"{year:04d}-%")
+    response.headers["Cache-Control"] = "no-store"
+    row = await annual_contribution_totals(conn, request, uuid.UUID(tenant_id), year, session)
 
     total_count,pending_count,due,paid=checked_annual_preview(row)
     return MemberAnnualPreviewResponse(
@@ -204,24 +194,19 @@ async def get_member_annual_preview(
 @router.get("/contributions/annual-preview/admin", response_model=MemberAnnualPreviewResponse)
 async def get_admin_annual_preview(
     tenant_id: str,
+    request: Request,
+    response: Response,
     year: int = Query(default=2027, ge=2020, le=2100),
     session: AuthenticatedSession = Depends(get_current_session),
-    conn = Depends(get_rls_db_connection),
+    conn = Depends(read_only_transaction),
 ):
-    """Somente consolidado cadastral, sem fechamento, lucro ou Pix."""
+    """Consolidado cadastral da própria caixinha via V2.3."""
+    response.headers["Cache-Control"] = "no-store"
     require_tenant_access(tenant_id, session)
     if session.role != "TENANT_ADMIN":
         raise HTTPException(status_code=403, detail="Prévia exclusiva do Administrador.")
-    row = await conn.fetchrow("""
-        SELECT count(*)::integer AS contribution_count,
-               count(*) FILTER (WHERE c.payment_status != 'QUITADA')::integer AS pending_count,
-               COALESCE(sum(c.amount_due),0) AS total_due,
-               COALESCE(sum(c.amount_paid),0) AS amount_paid_recorded
-        FROM public.contributions c
-        JOIN public.memberships m ON m.id=c.membership_id
-        WHERE c.tenant_id=$1 AND m.tenant_id=$1
-          AND m.role='TENANT_MEMBER' AND c.competence LIKE $2
-    """, uuid.UUID(tenant_id), f"{year:04d}-%")
+    response.headers["Cache-Control"] = "no-store"
+    row = await annual_contribution_totals(conn, request, uuid.UUID(tenant_id), year, session)
     total_count,pending_count,due,paid=checked_annual_preview(row)
     return MemberAnnualPreviewResponse(
         tenant_id=tenant_id,year=year,

@@ -1,0 +1,113 @@
+"""Authenticated V2.3 contribution summary projection."""
+from __future__ import annotations
+
+from decimal import Decimal
+import re
+from uuid import UUID
+
+from fastapi import HTTPException
+
+from .dependencies import AuthenticatedSession, bearer_token
+from .routers.product_v23 import _financial_workspace, readback_payload
+
+_DIRECTORY = "SELECT public.fr_v23_cycle_directory($1,$2,$3)::text AS payload"
+_WORKSPACE = "SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload"
+_PAGE = 50
+
+
+def _blocked():
+    raise HTTPException(503, "Resumo anual indisponível.",
+                        headers={"Cache-Control": "no-store"})
+
+
+def _directory_page(value, tenant_id, session, offset):
+    if (type(value) is not dict or value.get("tenant_id") != str(tenant_id)
+            or value.get("user_id") != session.user_id
+            or value.get("role") != session.role
+            or type(value.get("offset")) is not int or value["offset"] != offset
+            or type(value.get("has_more")) is not bool
+            or type(value.get("items")) is not list
+            or len(value["items"]) > _PAGE
+            or value["has_more"] and len(value["items"]) != _PAGE):
+        _blocked()
+    return value
+
+
+async def annual_contribution_totals(conn, request, tenant_id: UUID, year: int,
+                                     session: AuthenticatedSession):
+    if (type(tenant_id) is not UUID or type(year) is not int
+            or not 2020 <= year <= 2100
+            or type(session) is not AuthenticatedSession):
+        raise HTTPException(422, "Consulta anual inválida.",
+                            headers={"Cache-Control": "no-store"})
+    token = bearer_token(request)
+    cycles, seen = [], set()
+    offset = 0
+    while True:
+        try:
+            raw = await conn.fetchrow(_DIRECTORY, token, tenant_id, offset)
+            page = _directory_page(readback_payload(raw), tenant_id, session, offset)
+            for item in page["items"]:
+                if type(item) is not dict or type(item.get("cycle_id")) is not str:
+                    _blocked()
+                cycle = UUID(item["cycle_id"])
+                if cycle in seen:
+                    _blocked()
+                seen.add(cycle)
+                cycles.append(cycle)
+            if len(cycles) > 200:
+                _blocked()
+            if not page["has_more"]:
+                break
+            offset += _PAGE
+            if offset > 10_000:
+                _blocked()
+        except HTTPException:
+            raise
+        except Exception:
+            _blocked()
+
+    seen_items = set()
+    count = pending = due = paid = rows_seen = 0
+    for cycle in cycles:
+        offset = 0
+        while True:
+            try:
+                raw = await conn.fetchrow(_WORKSPACE, token, tenant_id, cycle, offset)
+                workspace = _financial_workspace(readback_payload(raw), tenant_id,
+                                                  cycle, offset)
+                if (workspace.get("user_id") != session.user_id
+                        or workspace.get("role") != session.role):
+                    _blocked()
+                for item in workspace["items"]:
+                    competence = item["competence"]
+                    if (type(competence) is not str
+                            or re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", competence) is None):
+                        _blocked()
+                    if not competence.startswith(f"{year:04d}-"):
+                        continue
+                    ident = item["contribution_id"]
+                    if ident in seen_items:
+                        _blocked()
+                    seen_items.add(ident)
+                    count += 1
+                    pending += int(item["payment_status"] != "QUITADA")
+                    due += item["due_cents"]
+                    paid += item["paid_cents"]
+                    rows_seen += 1
+                    if rows_seen > 100_000:
+                        _blocked()
+                if not workspace["has_more"]:
+                    break
+                offset += _PAGE
+                if offset > 10_000:
+                    _blocked()
+            except HTTPException:
+                raise
+            except Exception:
+                _blocked()
+    if not 0 <= pending <= count <= 100_000 or paid > due:
+        _blocked()
+    return {"contribution_count": count, "pending_count": pending,
+            "total_due": Decimal(due) / Decimal(100),
+            "amount_paid_recorded": Decimal(paid) / Decimal(100)}

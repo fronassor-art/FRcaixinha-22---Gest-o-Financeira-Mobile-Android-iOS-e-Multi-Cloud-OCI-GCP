@@ -1,0 +1,182 @@
+from decimal import Decimal
+import json
+import uuid
+from datetime import date
+
+import pytest
+from fastapi import HTTPException, Response, Request
+
+from app.dependencies import AuthenticatedSession
+from app.routers.contributions import get_member_annual_preview
+from app.v23_contribution_read import annual_contribution_totals
+
+
+def request():
+    return Request({
+        "type": "http", "method": "GET", "path": "/annual-preview/me",
+        "headers": [(b"authorization", b"Bearer " + b"x" * 40)],
+        "query_string": b"", "server": ("test", 443), "scheme": "https",
+        "client": ("127.0.0.1", 1),
+    })
+
+
+def session(user, tenant, role="TENANT_MEMBER"):
+    return AuthenticatedSession(str(user), role, str(tenant),
+                                "m@example.invalid", "Membro", False)
+
+
+def directory(tenant, user, cycle, *, role="TENANT_MEMBER", offset=0,
+              has_more=False, items=None):
+    return {"tenant_id": str(tenant), "user_id": str(user), "role": role,
+            "offset": offset, "has_more": has_more,
+            "items": items if items is not None else [{"cycle_id": str(cycle)}]}
+
+
+def workspace(tenant, user, cycle, member, contribution, *, role="TENANT_MEMBER",
+              offset=0, has_more=False, items=None):
+    if items is None:
+        items = [{"contribution_id": str(contribution),
+                  "membership_id": str(member), "competence": "2026-12",
+                  "due_date": "2026-12-31", "due_cents": 15000,
+                  "paid_cents": 5000, "payment_status": "PARCIAL",
+                  "pending_manual_cents": 0}]
+    return {"tenant_id": str(tenant), "user_id": str(user), "role": role,
+            "cycle_id": str(cycle), "membership_id": str(member),
+            "offset": offset, "has_more": has_more, "items": items,
+            "summary": {"cycle_id": str(cycle), "membership_id": str(member),
+                        "obligation_cents": 15000, "paid_cents": 5000,
+                        "manual_pending_cents": 0, "contested_receipts": 0,
+                        "bank_reconciled": False}, "reserves": None}
+
+
+class ReadConnection:
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+
+    async def fetchrow(self, sql, *args):
+        self.calls.append((sql, args))
+        value = self.rows.pop(0)
+        return {"payload": json.dumps(value)}
+
+
+@pytest.mark.asyncio
+async def test_member_annual_preview_uses_v23_and_returns_exact_totals_no_store():
+    tenant, user, cycle, member, contribution = (uuid.uuid4() for _ in range(5))
+    s = session(user, tenant)
+    conn = ReadConnection([directory(tenant, user, cycle),
+                           workspace(tenant, user, cycle, member, contribution)])
+    response = Response()
+    result = await get_member_annual_preview(str(tenant), request(), response,
+                                             2026, s, conn)
+    assert result.contribution_count == 1
+    assert result.pending_count == 1
+    assert str(result.total_due) == "150.00"
+    assert str(result.amount_paid_recorded) == "50.00"
+    assert response.headers["cache-control"] == "no-store"
+    assert len(conn.calls) == 2
+    assert all("fr_v23_" in sql for sql, _ in conn.calls)
+    assert all(args[0] == "x" * 40 and args[1] == tenant for _, args in conn.calls)
+
+
+@pytest.mark.asyncio
+async def test_v23_annual_summary_rejects_directory_identity_drift_before_workspace():
+    tenant, other, user, cycle = (uuid.uuid4() for _ in range(4))
+    conn = ReadConnection([directory(other, user, cycle)])
+    with pytest.raises(HTTPException) as exc:
+        await annual_contribution_totals(conn, request(), tenant, 2026,
+                                         session(user, tenant))
+    assert exc.value.status_code == 503
+    assert len(conn.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_v23_annual_summary_rejects_workspace_identity_drift():
+    tenant, user, cycle, member, contribution = (uuid.uuid4() for _ in range(5))
+    altered = workspace(tenant, uuid.uuid4(), cycle, member, contribution)
+    conn = ReadConnection([directory(tenant, user, cycle), altered])
+    with pytest.raises(HTTPException) as exc:
+        await annual_contribution_totals(conn, request(), tenant, 2026,
+                                         session(user, tenant))
+    assert exc.value.status_code == 503
+    assert len(conn.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_v23_annual_summary_rejects_duplicate_cycle_without_double_counting():
+    tenant, user, cycle = (uuid.uuid4() for _ in range(3))
+    first_ids = [uuid.uuid4() for _ in range(50)]
+    page = directory(tenant, user, cycle, has_more=True,
+                     items=[{"cycle_id": str(value)} for value in first_ids])
+    second = directory(tenant, user, cycle, offset=50)
+    second["items"] = [{"cycle_id": str(first_ids[0])}]
+    conn = ReadConnection([page, second])
+    with pytest.raises(HTTPException) as exc:
+        await annual_contribution_totals(conn, request(), tenant, 2026,
+                                         session(user, tenant))
+    assert exc.value.status_code == 503
+    assert len(conn.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_non_member_cannot_use_member_annual_preview():
+    tenant, user, cycle = (uuid.uuid4() for _ in range(3))
+    conn = ReadConnection([])
+    with pytest.raises(HTTPException) as exc:
+        await get_member_annual_preview(str(tenant), request(), Response(), 2026,
+                                        session(user, tenant, "TENANT_ADMIN"), conn)
+    assert exc.value.status_code == 403
+    assert conn.calls == []
+
+
+def test_annual_preview_route_is_bound_to_attested_read_transaction():
+    import inspect
+    from app.routers.contributions import get_member_annual_preview, get_admin_annual_preview
+    from app.routers.product_v23 import read_only_transaction
+
+    for route in (get_member_annual_preview, get_admin_annual_preview):
+        parameter = inspect.signature(route).parameters["conn"]
+        assert parameter.default.dependency is read_only_transaction
+
+
+def test_projection_sql_is_limited_to_v23_projections():
+    from app.v23_contribution_read import _DIRECTORY, _WORKSPACE
+
+    assert _DIRECTORY == "SELECT public.fr_v23_cycle_directory($1,$2,$3)::text AS payload"
+    assert _WORKSPACE == "SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload"
+    for statement in (_DIRECTORY, _WORKSPACE):
+        assert "contributions " not in statement.lower()
+        assert "memberships " not in statement.lower()
+
+
+@pytest.mark.asyncio
+async def test_admin_annual_summary_uses_admin_workspace_and_does_not_expose_other_tenant():
+    from app.routers.contributions import get_admin_annual_preview
+
+    tenant, user, cycle, member, contribution = (uuid.uuid4() for _ in range(5))
+    admin_session = session(user, tenant, "TENANT_ADMIN")
+    admin_workspace = workspace(tenant, user, cycle, member, contribution,
+                                role="TENANT_ADMIN")
+    admin_workspace["membership_id"] = None
+    admin_workspace["summary"] = {
+        "cycle_id": str(cycle), "obligation_cents": 15000, "paid_cents": 5000,
+        "manual_pending_cents": 0, "contested_receipts": 0,
+        "bank_reconciled": False, "manual_documented_cents": 5000,
+        "member_capital_documented_cents": 5000,
+    }
+    admin_workspace["reserves"] = {
+        "documented_cents": 5000, "contested_cents": 0, "reserved_cents": 0,
+        "unreserved_documented_cents": 5000, "reserve_deficit_cents": 0,
+        "bank_available_cents": 0, "bank_reconciled": False,
+        "payout_authorized": False,
+    }
+    conn = ReadConnection([directory(tenant, user, cycle, role="TENANT_ADMIN"),
+                           admin_workspace])
+    response = Response()
+    result = await get_admin_annual_preview(str(tenant), request(), response,
+                                            2026, admin_session, conn)
+    assert result.contribution_count == 1
+    assert result.total_due == Decimal("150.00")
+    assert result.amount_paid_recorded == Decimal("50.00")
+    assert response.headers["cache-control"] == "no-store"
+    assert len(conn.calls) == 2

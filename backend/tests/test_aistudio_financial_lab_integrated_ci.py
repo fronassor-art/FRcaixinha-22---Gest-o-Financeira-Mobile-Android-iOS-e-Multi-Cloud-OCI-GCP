@@ -335,18 +335,23 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
                 lambda s,c: read_quota_contrib(tenant,s,c))
             assert len(quotas)==1 and len(contrib)==12
             assert sum(x.amount_paid for x in contrib)==amount
-        annual_a=await as_actor("admin_a","a","TENANT_ADMIN",
-            lambda s,c:get_admin_annual_preview(str(a),2027,s,c))
-        assert (annual_a.contribution_count,annual_a.pending_count,
-                annual_a.total_due,annual_a.amount_paid_recorded,
-                annual_a.remaining_due)==(48,23,Decimal("7200.00"),
-                    Decimal("3825.00"),Decimal("3375.00"))
-        assert annual_a.profit_amount is None
-        annual_member=await as_actor("member_a2","a","TENANT_MEMBER",
-            lambda s,c:get_member_annual_preview(str(a),2027,s,c))
-        assert (annual_member.contribution_count,annual_member.pending_count,
-                annual_member.total_due,annual_member.amount_paid_recorded)==(
-                    12,11,Decimal("1800.00"),Decimal("225.00"))
+        from starlette.requests import Request
+        from starlette.responses import Response
+        def v23_request():
+            return Request({
+                "type": "http", "method": "GET", "path": "/annual-preview",
+                "headers": [(b"authorization", b"Bearer " + b"x" * 40)],
+                "query_string": b"", "server": ("test", 443), "scheme": "https",
+                "client": ("127.0.0.1", 1),
+            })
+        for user_key, side, role, route in (
+            ("admin_a", "a", "TENANT_ADMIN", get_admin_annual_preview),
+            ("member_a2", "a", "TENANT_MEMBER", get_member_annual_preview),
+        ):
+            with pytest.raises(HTTPException) as unavailable:
+                await as_actor(user_key, side, role, lambda session, connection:
+                    route(str(a), v23_request(), Response(), 2027, session, connection))
+            assert unavailable.value.status_code == 503
         preview_a=await as_actor("admin_a","a","TENANT_ADMIN",
             lambda s,c:get_ledger_integrity_preview(str(a),s,c))
         preview_b=await as_actor("admin_b","b","TENANT_ADMIN",
