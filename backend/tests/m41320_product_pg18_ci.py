@@ -1047,7 +1047,8 @@ async def main():
                 assert responses15[cy+"/policy"]["policy_hash"]==payload2["policy_hash"]
                 # R105C144: original contributions screen now reads only through
                 # the same authenticated V2.3 cycle-directory/workspace contracts.
-                contribution_list=await client.get(prefix+"/contributions/v23",headers=ha)
+                contribution_path=f"{settings.API_V1_STR}/tenants/{t}/contributions/v23"
+                contribution_list=await client.get(contribution_path,headers=ha)
                 assert contribution_list.status_code==200, ("R105C144_MEMBER_CONTRIBUTIONS",contribution_list.status_code)
                 assert contribution_list.headers["cache-control"]=="no-store"
                 contribution_body=contribution_list.json()
@@ -1057,15 +1058,15 @@ async def main():
                 assert contribution_body["role"]=="TENANT_MEMBER"
                 assert all(row["tenant_id"]==str(t) and row["membership_id"]==str(ma)
                            for row in contribution_body["items"])
-                same_tenant_contribution_list=await client.get(prefix+"/contributions/v23",headers=hb)
+                same_tenant_contribution_list=await client.get(contribution_path,headers=hb)
                 assert same_tenant_contribution_list.status_code==200
                 assert all(row["tenant_id"]==str(t) and row["membership_id"]==str(mb)
                            for row in same_tenant_contribution_list.json()["items"])
-                admin_contribution_list=await client.get(prefix+"/contributions/v23",headers=h)
+                admin_contribution_list=await client.get(contribution_path,headers=h)
                 assert admin_contribution_list.status_code==200
                 assert all(row["tenant_id"]==str(t) and row["membership_id"] in {str(ma),str(mb)}
                            for row in admin_contribution_list.json()["items"])
-                denied_contribution_list=await client.get(prefix+"/contributions/v23",headers=ho)
+                denied_contribution_list=await client.get(contribution_path,headers=ho)
                 assert denied_contribution_list.status_code==403
                 assert denied_contribution_list.headers["cache-control"]=="no-store"
                 print("R105C144_V23_CONTRIBUTIONS_MEMBER_ADMIN_ISOLATION=PASS")
