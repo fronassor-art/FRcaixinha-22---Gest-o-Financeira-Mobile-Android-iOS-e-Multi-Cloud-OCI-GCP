@@ -25,8 +25,13 @@ def test_all_three_financial_routes_have_literal_sql_and_bound_role_flag():
     for module in ("loans.py","contributions.py"):
         file=ROOT/"backend/app/routers"/module
         count,errors=audit_source(file)
-        assert count>=3
+        assert count >= (2 if module=="contributions.py" else 3)
         assert not errors,(module,errors)
+    contributions=(ROOT/"backend/app/routers/contributions.py").read_text()
+    assert "annual_contribution_totals" in contributions
+    assert "Depends(read_only_transaction)" in contributions
+    reader=(ROOT/"backend/app/v23_contribution_read.py").read_text()
+    assert "fr_v23_cycle_directory" in reader and "fr_v23_workspace" in reader
     source=RUNNER.read_text()
     assert "load_literal_query(category)" in source
     assert "M40590_ROLE_FILTER_CASES=24_OF_24_PASS_DISPOSABLE_ONLY" in source

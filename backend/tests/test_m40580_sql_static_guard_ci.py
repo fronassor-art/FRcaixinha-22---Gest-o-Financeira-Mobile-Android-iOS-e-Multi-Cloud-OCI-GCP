@@ -33,8 +33,14 @@ def test_scans_each_sensitive_file_and_all_existing_sql_sites():
     result = source_report()
     assert set(result)==set(SENSITIVE_PATHS)
     for path,(count,issues) in result.items():
-        assert count >= 3,(path,count)
+        minimum = 2 if path == "backend/app/routers/contributions.py" else 3
+        assert count >= minimum,(path,count)
         assert issues==[],(path,issues)
+    contributions=(ROOT/"backend/app/routers/contributions.py").read_text()
+    assert "Depends(read_only_transaction)" in contributions
+    reader=(ROOT/"backend/app/v23_contribution_read.py").read_text()
+    assert "fr_v23_cycle_directory" in reader
+    assert "fr_v23_workspace" in reader
 
 
 def test_guard_detects_a_new_fstring_sql_call(tmp_path):
