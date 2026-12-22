@@ -59,6 +59,9 @@ BEGIN
     OR pg_catalog.has_table_privilege(app_name,'public.quotas','TRUNCATE')
     OR pg_catalog.has_table_privilege(app_name,'public.quotas','REFERENCES')
     OR pg_catalog.has_table_privilege(app_name,'public.quotas','TRIGGER')
+    OR pg_catalog.has_any_column_privilege(app_name,'public.quotas','INSERT')
+    OR pg_catalog.has_any_column_privilege(app_name,'public.quotas','UPDATE')
+    OR pg_catalog.has_any_column_privilege(app_name,'public.quotas','REFERENCES')
  THEN RAISE EXCEPTION 'R105C173_QUOTA_APP_WRITE_REMAINS'; END IF;
  EXECUTE format('GRANT SELECT ON public.quotas TO %I',v23_name);
  EXECUTE format('CREATE POLICY fr_v23_dashboard_quota_read ON public.quotas FOR SELECT TO %I USING (true)',v23_name);
