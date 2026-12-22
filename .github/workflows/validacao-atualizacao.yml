@@ -2296,7 +2296,8 @@ jobs:
           RESET ROLE;
           R105C157_SQL
           PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -c "REVOKE CREATE ON SCHEMA public FROM frcaixinha_pg18_v23_owner_ci"
-          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -c "DO \$block\$ BEGIN IF has_schema_privilege('frcaixinha_pg18_v23_owner_ci','public','CREATE') THEN RAISE EXCEPTION 'R105C157_TEMP_CREATE_REVOKE_FAILED'; END IF; END \$block\$"
+          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -At -v ON_ERROR_STOP=1 -c "SELECT NOT has_schema_privilege('frcaixinha_pg18_v23_owner_ci','public','CREATE')" | grep -qx t
+          echo 'R105C157_TEMP_CREATE_REVOKED=PASS'
           PYTHONPATH=backend python -B backend/tests/m41320_product_pg18_ci.py
           echo 'M42876_EXISTING_HTTP_SUITE_NON_SUPER_OWNER=PASS'
 

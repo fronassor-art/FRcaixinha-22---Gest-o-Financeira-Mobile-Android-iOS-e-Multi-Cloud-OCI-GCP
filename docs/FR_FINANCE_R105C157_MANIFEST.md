@@ -14,12 +14,12 @@ The read branch avoids row locks only when the SQL transaction is already READ O
 
 | File | SHA-256 |
 |---|---|
-| .github/workflows/validacao-atualizacao.yml | 339db4dcd89a5a156d8c07b8c832224cc5d3fd2c8594aa3d4e5939e2afbb9f9f |
+| .github/workflows/validacao-atualizacao.yml | 20c71956bc0070f19687a3e01f1e4c1c68857b4cebc6bef765026845d3d4d860 |
 | backend/app/v23_read_boundary.py | 5c74cadc39249f8e0d19f5f4b1a18b181cb26ba7fdc77a782afd9dba34811fb1 |
 | backend/scripts/frfinance_m42540_release_schema_plan.py | 3fcab0598a29d7c36dd121037b9efb182fe3bf4f66674b6f3c7043e7888c9b95 |
 | backend/tests/sql/r105c129_v23_readonly_ci_only.sql | d3555ef8de18a500e373911808a53b8f3f5fe38b020c3da75be7d16bee563d3f |
 | backend/tests/test_r105c98_v23_read_boundary.py | 0910d5bb3e6f365d31fd9d94468d439ce54cb4a46565b165c253df70996f69c1 |
-| backend/tests/test_r105c129_readonly_sql.py | b24b84b7e3a6ea238e44e6d418d06ec28b50f19adc6f0ddae78b027a033d82b4 |
+| backend/tests/test_r105c129_readonly_sql.py | 5fa1006707a8a2d6f2e8ef3f99bac3bbef12894809fa50b02a50448108cae528 |
 | backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql | 3c32ce6627534986cd54d586ddbdbd6ced6369a4284724b907b728a1f0ee806f |
 | backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql | ee91197797d23ad102ba14ed923b7bc166a868bd080c9bca64a26c9c0d4b5cab |
 

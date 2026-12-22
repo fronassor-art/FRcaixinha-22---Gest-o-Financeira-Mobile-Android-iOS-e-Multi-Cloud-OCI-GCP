@@ -86,7 +86,7 @@ def test_r105c157_workflow_limits_schema_create_to_candidate_apply_and_revokes_b
     segment = workflow[workflow.index(marker):]
     grant = "GRANT CREATE ON SCHEMA public TO frcaixinha_pg18_v23_owner_ci"
     revoke = "REVOKE CREATE ON SCHEMA public FROM frcaixinha_pg18_v23_owner_ci"
-    assert "R105C157_TEMP_CREATE_REVOKE_FAILED" in segment
+    assert "R105C157_TEMP_CREATE_REVOKED=PASS" in segment
     apply = r"\i backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql"
     rollback = r"\i backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql"
     assert segment.index(grant) < segment.index("SET ROLE frcaixinha_pg18_v23_owner_ci")
