@@ -1,0 +1,54 @@
+# FR Finance - R105C157 source-only checkpoint
+
+Baseline: 7303923f8b6365c0c921ef9412e811e457486012
+Branch: atualizacao-ai-studio-9b46a63187
+PR #2: Draft. Issue #5: open.
+
+## Scope
+
+This source-only package prepares the V2.3 authenticated read actor successor for Oracle and wires apply, inverse, and reapply into the existing disposable PostgreSQL 18 CI job. The SQL changes only fr_v23_actor(text,uuid,boolean). They do not create schema objects, modify table data, grant or revoke privileges, transfer ownership, or enable financial writes.
+
+The read branch avoids row locks only when the SQL transaction is already READ ONLY. The write branch keeps FOR SHARE OF s,u,t,m. Both candidates require exact DB, role, server version, port, local socket/loopback, catalog digest, owner, SECURITY DEFINER, search_path, effective ACL and postcondition checks. Raw proacl, owner, config and definer status must remain identical. The operational profile requires the existing frc_ai_owner session to assume frc_ai_v23_owner. The migration creates no role membership.
+
+## Files and SHA-256
+
+| File | SHA-256 |
+|---|---|
+| .github/workflows/validacao-atualizacao.yml | 22ad7605314d83ef7958e0555c13299521bfc5dcb8125d15d4c1b1e611dca3e6 |
+| backend/app/v23_read_boundary.py | 5c74cadc39249f8e0d19f5f4b1a18b181cb26ba7fdc77a782afd9dba34811fb1 |
+| backend/scripts/frfinance_m42540_release_schema_plan.py | 21f32118e564b9aee892a09b2efdc1d81149560ad24f3c45a901e8df6aaa4bc5 |
+| backend/tests/sql/r105c129_v23_readonly_ci_only.sql | d3555ef8de18a500e373911808a53b8f3f5fe38b020c3da75be7d16bee563d3f |
+| backend/tests/test_r105c98_v23_read_boundary.py | 0910d5bb3e6f365d31fd9d94468d439ce54cb4a46565b165c253df70996f69c1 |
+| backend/tests/test_r105c129_readonly_sql.py | 4687c67071a6429ebb6f1a57a8c2a322f8e8645887b8e6a158aaa4c56763b1b8 |
+| backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql | 15bcc8b415d308b4cab72f1605fb2dee7cf9f31f9dbb89af7fa706cc59860738 |
+| backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql | 27ec4b32371961cd541adb9b4384b2eef95742798076bba1c0f138d6c8211525 |
+
+This manifest intentionally does not contain its own hash.
+
+## Validation actually run
+
+- Focused local regressions: 51 passed across V2.3 read-boundary, R105C129 candidate, and M42540 compatibility tests.
+- Python compilation: PASS for modified Python modules/tests.
+- git diff --check: PASS.
+- PostgreSQL 18 apply/inverse/reapply: not run here. No disposable PostgreSQL 18 service was available.
+- Workflow YAML parser: not run; PyYAML is absent. Workflow changes were reviewed but not parser-validated.
+- Oracle reads, SQL, ACL updates, deployment, restart, backup/restore: not run.
+
+## Operational status
+
+The Oracle facts here are the operator-provided R105C156.1 evidence, not fresh queries from this session. OCI CLI is inside Debian PRoot and this Codex process is itself inside PRoot; nested proot-distro login cannot be used here. No remote command was issued.
+
+R105C102 legacy ACL revocation remains pending. This package does not claim all active consumers have migrated. backend/app/v23_transaction.py still returns HTTP 503 unconditionally for writes. Manual record, review, settlement, ledger update and receipt flows therefore are not ready to enable. M41180, M40840 and financial flags remain in force.
+
+The public checkpoint-route 404 is not explained by main.py matching on disk. Running FastAPI process imports and Caddy routing were not attested. The next read-only check must compare systemd MainPID, ExecStart and WorkingDirectory; that PID's cmdline/cwd; hashes of imported files; API routes on loopback; and the same paths through public HTTPS. No restart is part of that check.
+
+## Cut and rollback outline (not authorization to execute)
+
+1. Obtain an encrypted backup and prove restoration in an authorized disposable target; this evidence is still absent.
+2. Re-attest the DB, PG18, predecessor function digest f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c, ACL, owner, config and existing role assumption.
+3. Apply the guarded actor candidate, then rerun full V2.3 catalog attestation and the 15 authorized reads.
+4. Deploy the separately CI-approved backend SHA. Verify active process hashes, private sockets, HTTPS route set and no-store responses.
+5. Keep financial writes blocked until the runtime release contract, consumer cutover, isolation tests and manual register/review reconciliation are accepted.
+6. Roll back the actor only when the inverse candidate confirms the exact successor digest and metadata. Restore backend code separately to the previous immutable release. Neither operation is authorized here.
+
+Decision: SOURCE_PACKAGE_PREPARED. Not PG18-homologated, Oracle-applied, deployed, or GO for manual writes. Next step is owner approval to publish this exact package to the existing branch so CI can run apply/inverse/reapply on PG18. Backup, Oracle migration, backend deployment, release-gate change and financial activation each need separate specific authorization. PIX_REAL=OFF, PAGAMENTOS_REAIS=OFF, ATIVACAO_REAL=OFF, PRODUCTION=BLOCKED.

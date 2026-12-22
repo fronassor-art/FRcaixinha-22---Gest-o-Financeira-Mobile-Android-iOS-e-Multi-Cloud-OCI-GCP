@@ -55,6 +55,10 @@ MEMBER_CONTRACT_CANDIDATES = {
 }
 READONLY_AUTH_CANDIDATE = "backend/migrations/candidates/r105c129_v23_readonly_auth.sql"
 READONLY_AUTH_CANDIDATE_SHA256 = "cef1ea86544c9cbea21887e2107ceb36f24cf2b94457fe5600d82c99f9ed5da0"
+READONLY_AUTH_OPERATIONAL_CANDIDATES = {
+    "backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql": "15bcc8b415d308b4cab72f1605fb2dee7cf9f31f9dbb89af7fa706cc59860738",
+    "backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql": "27ec4b32371961cd541adb9b4384b2eef95742798076bba1c0f138d6c8211525",
+}
 
 
 def member_contract_inventory(root=ROOT, tracked=None):
@@ -83,6 +87,30 @@ def readonly_auth_inventory(root=ROOT, tracked=None):
     if sha256(raw).hexdigest() != READONLY_AUTH_CANDIDATE_SHA256:
         raise PlanDenied("M42540_READONLY_AUTH_HASH")
     return {"version": "R105C129", "path": READONLY_AUTH_CANDIDATE, "git_blob": tracked.get(READONLY_AUTH_CANDIDATE) if tracked else None, "sha256": READONLY_AUTH_CANDIDATE_SHA256, "classification": CANDIDATE_CLASSIFICATION[0], "application": CANDIDATE_CLASSIFICATION[1], "prerequisite": CANDIDATE_CLASSIFICATION[2], "apply_authorized": False}
+
+def readonly_auth_operational_inventory(root=ROOT, tracked=None):
+    rows = []
+    expected_paths = set(READONLY_AUTH_OPERATIONAL_CANDIDATES)
+    present = expected_paths.intersection(tracked) if tracked is not None else expected_paths
+    if tracked is not None and present and present != expected_paths:
+        raise PlanDenied("M42540_R105C157_CANDIDATE_SET")
+    for path, expected in sorted(READONLY_AUTH_OPERATIONAL_CANDIDATES.items()):
+        if tracked is not None and path not in tracked:
+            continue  # The candidate package is not part of this immutable HEAD.
+        file = Path(root) / path
+        raw = file.read_bytes()
+        if sha256(raw).hexdigest() != expected:
+            raise PlanDenied("M42540_R105C157_HASH")
+        if tracked is not None and tracked[path] != blob_sha(raw):
+            raise PlanDenied("M42540_R105C157_UNTRACKED")
+        rows.append({"version": "R105C157", "path": path,
+                     "git_blob": tracked.get(path) if tracked is not None else None,
+                     "sha256": expected,
+                     "classification": CANDIDATE_CLASSIFICATION[0],
+                     "application": CANDIDATE_CLASSIFICATION[1],
+                     "prerequisite": CANDIDATE_CLASSIFICATION[2],
+                     "apply_authorized": False})
+    return rows
 
 class PlanDenied(ValueError):
     pass
@@ -137,7 +165,7 @@ def tracked_blobs(root, target):
         if path not in (CATALOG, CANDIDATE_MANIFEST) and not path.endswith(".sql"):
             continue
         allowed = (path in (CATALOG, CANDIDATE_MANIFEST)
-                   or SQL_PATH.fullmatch(path) is not None or path in CANDIDATE_SQL or path in MEMBER_CONTRACT_CANDIDATES or path == READONLY_AUTH_CANDIDATE)
+                   or SQL_PATH.fullmatch(path) is not None or path in CANDIDATE_SQL or path in MEMBER_CONTRACT_CANDIDATES or path == READONLY_AUTH_CANDIDATE or path in READONLY_AUTH_OPERATIONAL_CANDIDATES)
         if (mode != "100644" or kind != "blob" or not SHA.fullmatch(digest)
                 or path in result or not allowed):
             raise PlanDenied("M42540_TREE")
@@ -157,7 +185,7 @@ def source_bytes(root, path, expected):
 
 def candidate_inventory(root, tracked):
     """Attest only the three reviewed candidate blobs and their frozen manifest."""
-    paths = {path for path in tracked if path.startswith("backend/migrations/candidates/") and path not in MEMBER_CONTRACT_CANDIDATES and path != READONLY_AUTH_CANDIDATE}
+    paths = {path for path in tracked if path.startswith("backend/migrations/candidates/") and path not in MEMBER_CONTRACT_CANDIDATES and path != READONLY_AUTH_CANDIDATE and path not in READONLY_AUTH_OPERATIONAL_CANDIDATES}
     if paths != set(CANDIDATE_SQL) :
         raise PlanDenied("M42540_CANDIDATE_SET")
     manifest = source_bytes(root, CANDIDATE_MANIFEST, tracked[CANDIDATE_MANIFEST])
@@ -212,7 +240,7 @@ def build_plan(target, root=ROOT):
                      "inspection_object": entry["inspect_object"],
                      "local_application_verified_now": False,
                      "apply_authorized": False})
-    historical_paths = set(tracked) - {CATALOG, CANDIDATE_MANIFEST} - set(CANDIDATE_SQL) - set(MEMBER_CONTRACT_CANDIDATES) - {READONLY_AUTH_CANDIDATE}
+    historical_paths = set(tracked) - {CATALOG, CANDIDATE_MANIFEST} - set(CANDIDATE_SQL) - set(MEMBER_CONTRACT_CANDIDATES) - {READONLY_AUTH_CANDIDATE} - set(READONLY_AUTH_OPERATIONAL_CANDIDATES)
     if paths != historical_paths or not (set(PAIR) | HISTORICAL) <= ids:
         raise PlanDenied("M42540_INVENTORY")
     if git(root, "rev-parse", "HEAD").decode().strip() != target:
@@ -227,6 +255,7 @@ def build_plan(target, root=ROOT):
         "candidate_sql": candidates,
         "member_contract_candidates": member_contract_inventory(root, tracked),
         "readonly_auth_candidate": readonly_auth_inventory(root, tracked),
+        "readonly_auth_operational_candidates": readonly_auth_operational_inventory(root, tracked),
         "candidate_version": CANDIDATE_VERSION,
         "candidate_manifest_sha256": CANDIDATE_MANIFEST_SHA256,
         "sql112_113": {

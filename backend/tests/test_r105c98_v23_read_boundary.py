@@ -272,3 +272,59 @@ def test_relation_boundary_rejects_expected_relation_with_missing_rls():
     rows[0]["rls"] = False
     with pytest.raises(boundary.V23ReadAttestationError):
         boundary.verify_v23_relation_rows(rows, boundary.EXPECTED_V23_READ_RELATIONS)
+
+
+def test_r105c129_operational_digest_is_exactly_pinned():
+    assert boundary.EXPECTED_R105C129_ACTOR_OPERATIONAL_SHA256 == "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695"
+    assert boundary.EXPECTED_R105C129_ACTOR_SOURCE_SHA256 == boundary.EXPECTED_R105C129_ACTOR_OPERATIONAL_SHA256
+
+
+def test_r105c129_exact_successor_is_accepted_for_operational_owner(monkeypatch):
+    body = _r105c129_actor_body_from_fixture()
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    definitions = {
+        "fr_v23_read_policy(text,uuid,uuid)": "reviewed read body",
+        boundary._R105C129_ACTOR_SIGNATURE: body,
+    }
+    monkeypatch.setattr(boundary, "EXPECTED_V23_DEFINITIONS", {
+        signature: hashlib.sha256(("old actor" if signature == boundary._R105C129_ACTOR_SIGNATURE else value).encode()).hexdigest()
+        for signature, value in definitions.items()
+    })
+    monkeypatch.setattr(boundary, "EXPECTED_R105C129_ACTOR_OPERATIONAL_SHA256", digest)
+    monkeypatch.setattr(boundary, "EXPECTED_R105C129_ACTOR_SOURCE_SHA256", digest)
+    monkeypatch.setattr(boundary, "READ_EXECUTE", frozenset({"fr_v23_read_policy(text,uuid,uuid)"}))
+    monkeypatch.setattr(boundary, "_INVOKER_FUNCTIONS", frozenset())
+    rows = _rows(definitions)
+    boundary.verify_v23_catalog_rows(rows, owner_name="frc_ai_v23_owner")
+
+
+def test_r105c129_exact_successor_is_limited_to_expected_disposable_profile(monkeypatch):
+    body = _r105c129_actor_body_from_fixture()
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    definitions = {"fr_v23_read_policy(text,uuid,uuid)": "reviewed read body", boundary._R105C129_ACTOR_SIGNATURE: body}
+    monkeypatch.setattr(boundary, "EXPECTED_V23_DEFINITIONS", {
+        signature: hashlib.sha256(("old actor" if signature == boundary._R105C129_ACTOR_SIGNATURE else value).encode()).hexdigest()
+        for signature, value in definitions.items()
+    })
+    monkeypatch.setattr(boundary, "EXPECTED_R105C129_ACTOR_OPERATIONAL_SHA256", digest)
+    monkeypatch.setattr(boundary, "EXPECTED_R105C129_ACTOR_SOURCE_SHA256", digest)
+    monkeypatch.setattr(boundary, "READ_EXECUTE", frozenset({"fr_v23_read_policy(text,uuid,uuid)"}))
+    monkeypatch.setattr(boundary, "_INVOKER_FUNCTIONS", frozenset())
+    rows = _rows(definitions)
+    for row in rows:
+        row["owner_name"] = boundary._CI_OWNER_NAME
+    boundary.verify_v23_catalog_rows(rows, owner_name=boundary._CI_OWNER_NAME, disposable_ci=True)
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(rows, owner_name="frc_ai_v23_owner", disposable_ci=True)
+    altered = [dict(row) for row in rows]
+    altered[1]["definition"] += " -- altered"
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(altered, owner_name=boundary._CI_OWNER_NAME, disposable_ci=True)
+
+
+def _r105c129_actor_body_from_fixture():
+    from pathlib import Path
+    text = Path("backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql").read_text()
+    start = text.index("CREATE OR REPLACE FUNCTION public.fr_v23_actor(")
+    end = text.index("$function$;", start) + len("$function$;")
+    return text[start:end]

@@ -71,8 +71,12 @@ EXPECTED_R105C138_DEFINITIONS = {
 }
 R105C138_READ_EXECUTE = "fr_v23_member_loan_simulation_inputs(text,uuid,uuid)"
 
-# R105C129 source-only candidate digest for the disposable fixture.
+# R105C129 pg_get_functiondef() digest of the exact actor successor. The
+# same immutable SQL body is accepted in the disposable PG18 fixture and in
+# Oracle only when the respective, independently pinned owner profile matches.
 EXPECTED_R105C129_ACTOR_SOURCE_SHA256 = "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695"
+EXPECTED_R105C129_ACTOR_OPERATIONAL_SHA256 = "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695"
+_R105C129_ACTOR_SIGNATURE = "fr_v23_actor(text,uuid,boolean)"
 
 
 # pgcrypto is reached transitively by fr_v23_actor. Both public overloads are
@@ -301,13 +305,29 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
             row = observed[signature]
             definition_digest = hashlib.sha256(row["definition"].encode("utf-8")).hexdigest()
             accepted_digests = {digest}
-            candidate_actor = disposable_ci and signature == "fr_v23_actor(text,uuid,boolean)" and _is_r105c129_actor_definition(row["definition"])
-            if candidate_actor:
-                accepted_digests.add(EXPECTED_R105C129_ACTOR_SOURCE_SHA256)
-            if definition_digest not in accepted_digests and not candidate_actor:
+            exact_r105c129_actor = (
+                signature == _R105C129_ACTOR_SIGNATURE
+                and definition_digest == EXPECTED_R105C129_ACTOR_OPERATIONAL_SHA256
+                and _is_r105c129_actor_definition(row["definition"])
+            )
+            candidate_actor = (
+                exact_r105c129_actor and disposable_ci
+                and owner_name == _CI_OWNER_NAME
+                and definition_digest == EXPECTED_R105C129_ACTOR_SOURCE_SHA256
+            )
+            operational_actor = (
+                exact_r105c129_actor and not disposable_ci
+                and owner_name == "frc_ai_v23_owner"
+            )
+            if candidate_actor or operational_actor:
+                accepted_digests.add(definition_digest)
+            if definition_digest not in accepted_digests:
                 raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
             expected_definer = signature not in _INVOKER_FUNCTIONS
-            _validate_attested_transaction_mode(row["definition"], allow_read_only_actor=candidate_actor)
+            _validate_attested_transaction_mode(
+                row["definition"],
+                allow_read_only_actor=(candidate_actor or operational_actor),
+            )
             expected_owner = "frc_ai_owner" if signature in _INVOKER_FUNCTIONS else owner_name
             expected_execute = signature in READ_EXECUTE or (set(observed) == successor and signature == R105C138_READ_EXECUTE)
             expected_owner_execute = expected_definer or (disposable_ci and signature in _CI_OWNER_EXECUTE)

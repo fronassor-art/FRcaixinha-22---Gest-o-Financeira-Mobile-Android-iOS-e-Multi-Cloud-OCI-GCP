@@ -1,23 +1,79 @@
+import pytest
 from pathlib import Path
-ROOT = Path(__file__).parents[1]
-HISTORICAL = ROOT / "tests/sql/r105c102_v23_attested_ci_only.sql"
-UPDATED = ROOT / "tests/sql/r105c129_v23_readonly_ci_only.sql"
-CANDIDATE = ROOT / "migrations/candidates/r105c129_v23_readonly_auth.sql"
+
+from backend.app import v23_read_boundary as boundary
+
+
+HISTORICAL = Path("backend/tests/sql/r105c102_v23_attested_ci_only.sql")
+CI_FIXTURE = Path("backend/tests/sql/r105c129_v23_readonly_ci_only.sql")
+LEGACY_CANDIDATE = Path("backend/migrations/candidates/r105c129_v23_readonly_auth.sql")
+OPERATIONAL_APPLY = Path("backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql")
+OPERATIONAL_ROLLBACK = Path("backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql")
+
+
 def _actor_block(sql):
-    marker = "CREATE FUNCTION public.fr_v23_actor(" if "CREATE FUNCTION public.fr_v23_actor(" in sql else "CREATE OR REPLACE FUNCTION public.fr_v23_actor("
-    start = sql.index(marker); end = sql.index("END $$;", start) + len("END $$;")
+    marker = "CREATE OR REPLACE FUNCTION public.fr_v23_actor("
+    if marker not in sql:
+        marker = "CREATE FUNCTION public.fr_v23_actor("
+    start = sql.index(marker)
+    markers = [x for x in ("END $$;", "$function$;") if x in sql[start:]]
+    marker_end = min(sql.index(x, start) for x in markers)
+    end = marker_end + len(next(x for x in ("END $$;", "$function$;") if sql.startswith(x, marker_end)))
     return sql[start:end]
-def test_r105c129_preserves_historical_lock_and_adds_readonly_branch():
-    old, new = HISTORICAL.read_text(), UPDATED.read_text()
-    assert "FOR SHARE OF s,u,t,m;" in _actor_block(old)
-    block = _actor_block(new)
+
+
+def test_r105c129_disposable_schema_starts_from_exact_predecessor_actor():
+    old = _actor_block(HISTORICAL.read_text())
+    ci = _actor_block(CI_FIXTURE.read_text())
+    assert "FOR SHARE OF s,u,t,m;" in old
+    assert "current_setting('transaction_read_only')" not in old
+    assert ci == old
+
+
+def test_r105c129_legacy_candidate_preserves_locks_for_write():
+    sql = LEGACY_CANDIDATE.read_text()
+    block = _actor_block(sql)
+    assert all(x in sql for x in ("CANDIDATE_ONLY", "DO_NOT_APPLY", "OPERATIONAL_AUTHORIZATION_REQUIRED"))
     assert "current_setting('transaction_read_only')='on'" in block
     assert "FOR SHARE OF s,u,t,m;" in block
-    assert old != new
-def test_r105c129_candidate_is_strictly_classified_and_replaces_actor():
-    sql = CANDIDATE.read_text()
-    assert all(x in sql for x in ("CANDIDATE_ONLY", "DO_NOT_APPLY", "OPERATIONAL_AUTHORIZATION_REQUIRED"))
-    assert "CREATE OR REPLACE FUNCTION public.fr_v23_actor" in sql
-    assert "SECURITY DEFINER SET search_path=pg_catalog,pg_temp" in sql
-    assert "current_setting('transaction_read_only')='on'" in sql
-    assert "FOR SHARE OF s,u,t,m;" in sql
+
+
+def test_r105c157_operational_apply_and_rollback_are_digest_and_identity_gated():
+    apply = OPERATIONAL_APPLY.read_text()
+    rollback = OPERATIONAL_ROLLBACK.read_text()
+    for sql in (apply, rollback):
+        assert all(x in sql for x in (
+            "CANDIDATE_ONLY", "DO_NOT_APPLY", "OPERATIONAL_AUTHORIZATION_REQUIRED",
+            "frcaixinha_aistudio_dev", "frc_ai_owner", "frc_ai_v23_owner",
+            "server_version_num", "current_setting('port')='5433'",
+            "proacl", "proconfig", "prosecdef", "IS DISTINCT FROM",
+            "search_path=pg_catalog, pg_temp",
+        ))
+    assert "f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c" in apply
+    assert "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695" in apply
+    assert "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695" in rollback
+    assert "f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c" in rollback
+    assert "FOR SHARE OF s,u,t,m;" in apply
+    assert "FOR SHARE OF s,u,t,m;" in rollback
+
+
+def test_r105c157_candidates_do_not_change_acl_or_create_parallel_financial_objects():
+    for path in (OPERATIONAL_APPLY, OPERATIONAL_ROLLBACK):
+        sql = path.read_text().upper()
+        assert "GRANT " not in sql and "REVOKE " not in sql
+        assert "ALTER OWNER" not in sql
+        assert "CREATE TABLE" not in sql
+        assert "DROP " not in sql
+
+
+def test_r105c157_inventory_pins_both_candidates_as_non_applicable():
+    from backend.scripts import frfinance_m42540_release_schema_plan as plan
+    rows = plan.readonly_auth_operational_inventory()
+    assert {row["path"] for row in rows} == set(plan.READONLY_AUTH_OPERATIONAL_CANDIDATES)
+    assert all(row["classification"] == "CANDIDATE_ONLY" for row in rows)
+    assert all(row["application"] == "DO_NOT_APPLY" for row in rows)
+    assert all(row["prerequisite"] == "OPERATIONAL_AUTHORIZATION_REQUIRED" for row in rows)
+    assert all(row["apply_authorized"] is False for row in rows)
+    assert plan.readonly_auth_operational_inventory(tracked={}) == []
+    with pytest.raises(plan.PlanDenied, match="M42540_R105C157_CANDIDATE_SET"):
+        plan.readonly_auth_operational_inventory(tracked={next(iter(plan.READONLY_AUTH_OPERATIONAL_CANDIDATES)): "partial"})
