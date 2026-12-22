@@ -2312,6 +2312,7 @@ jobs:
             backend/tests/test_r105c98_v23_read_boundary.py \
             backend/tests/test_r105c98_v23_read_transaction.py \
             backend/tests/test_r105c173_tenant_dashboard.py \
+            backend/tests/test_r105c174_quota_contract_reads.py \
             backend/tests/test_r105c105_ci_compatibility.py
 
       - name: M42710 — consentimento coletivo transacional, locks e revogacao PG18 descartavel

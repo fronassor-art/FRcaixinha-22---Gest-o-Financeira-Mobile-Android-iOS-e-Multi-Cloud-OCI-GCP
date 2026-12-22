@@ -107,6 +107,63 @@ BEGIN
 END"""
 EXPECTED_R105C173_DASHBOARD_SOURCE_SHA256 = hashlib.sha256(DASHBOARD_PROSRC.encode("utf-8")).hexdigest()
 DASHBOARD_DEFINITIONS = frozenset({DASHBOARD_SIGNATURE})
+QUOTA_DIRECTORY_SIGNATURE = "fr_v23_quota_directory(text,uuid)"
+QUOTA_DIRECTORY_PROSRC = """DECLARE a uuid; r text; result jsonb; item_count bigint;
+BEGIN
+ a:=public.fr_v23_actor(p_token,p_tenant,false);
+ SELECT s.active_role INTO r FROM public.sessions s
+ WHERE s.token_hash=encode(public.digest(p_token,'sha256'),'hex')
+   AND s.active_tenant_id=p_tenant AND s.user_id=a AND s.revoked_at IS NULL
+   AND s.expires_at>clock_timestamp();
+ IF r IS NULL OR r NOT IN ('TENANT_ADMIN','TENANT_MEMBER') THEN
+  RAISE EXCEPTION 'denied' USING ERRCODE='42501';
+ END IF;
+ SELECT count(*) INTO item_count FROM public.quotas q
+ JOIN public.memberships m ON m.id=q.membership_id AND m.tenant_id=q.tenant_id
+ WHERE q.tenant_id=p_tenant AND (r='TENANT_ADMIN' OR
+  (m.user_id=a AND m.role='TENANT_MEMBER' AND m.status='ATIVA'));
+ IF item_count>400 THEN RAISE EXCEPTION 'quota ceiling' USING ERRCODE='22023'; END IF;
+ SELECT coalesce(jsonb_agg(jsonb_build_object(
+  'id',q.id,'tenant_id',q.tenant_id,'membership_id',q.membership_id,
+  'quota_number',q.quota_number,'value_brl',q.value_brl,'status',q.status,
+  'created_at',q.created_at) ORDER BY q.quota_number),'[]'::jsonb)
+ INTO result FROM public.quotas q
+ JOIN public.memberships m ON m.id=q.membership_id AND m.tenant_id=q.tenant_id
+ WHERE q.tenant_id=p_tenant AND (r='TENANT_ADMIN' OR
+  (m.user_id=a AND m.role='TENANT_MEMBER' AND m.status='ATIVA'));
+ RETURN jsonb_build_object('source','POSTGRESQL_RLS','tenant_id',p_tenant,
+  'role',r,'items',result);
+END"""
+EXPECTED_R105C174_QUOTA_SOURCE_SHA256 = hashlib.sha256(QUOTA_DIRECTORY_PROSRC.encode("utf-8")).hexdigest()
+OWN_CONTRACTS_SIGNATURE = "fr_v23_own_contracts(text,uuid)"
+OWN_CONTRACTS_PROSRC = """DECLARE a uuid; r text; result jsonb;
+BEGIN
+ a:=public.fr_v23_actor(p_token,p_tenant,false);
+ SELECT s.active_role INTO r FROM public.sessions s
+ WHERE s.token_hash=encode(public.digest(p_token,'sha256'),'hex')
+   AND s.active_tenant_id=p_tenant AND s.user_id=a AND s.revoked_at IS NULL
+   AND s.expires_at>clock_timestamp();
+ IF r IS NULL OR r NOT IN ('TENANT_ADMIN','TENANT_MEMBER') THEN
+  RAISE EXCEPTION 'denied' USING ERRCODE='42501';
+ END IF;
+ SELECT coalesce(jsonb_agg(jsonb_build_object(
+   'id',x.id,'document_id',x.document_id,'kind',x.document_kind,
+   'version',x.version_label,'sha256',x.sha256,'source_reference',x.source_reference,
+   'accepted_at',x.accepted_at) ORDER BY x.accepted_at DESC,x.id DESC),'[]'::jsonb)
+ INTO result
+ FROM (
+  SELECT a1.id,a1.document_id,a1.document_kind,d.version_label,d.sha256,d.source_reference,a1.accepted_at
+  FROM public.contract_acceptances a1
+  JOIN public.contract_documents d ON d.id=a1.document_id AND d.document_kind=a1.document_kind
+  WHERE a1.user_id=a AND d.published_at IS NOT NULL AND a1.accepted_at>=d.published_at
+   AND ((a1.tenant_id=p_tenant AND a1.document_kind='TENANT_MEMBERSHIP')
+    OR (r='TENANT_ADMIN' AND a1.tenant_id IS NULL AND a1.document_kind='PLATFORM_LICENSE'))
+  ORDER BY a1.accepted_at DESC,a1.id DESC LIMIT 100
+ ) x;
+ RETURN jsonb_build_object('source','POSTGRESQL_RLS','tenant_id',p_tenant,'contracts',result);
+END"""
+EXPECTED_R105C174_CONTRACTS_SOURCE_SHA256 = hashlib.sha256(OWN_CONTRACTS_PROSRC.encode("utf-8")).hexdigest()
+R105C174_READ_EXECUTE = frozenset({QUOTA_DIRECTORY_SIGNATURE, OWN_CONTRACTS_SIGNATURE})
 
 # R105C129 pg_get_functiondef() digest of the exact actor successor. The
 # same immutable SQL body is accepted in the disposable PG18 fixture and in
@@ -175,7 +232,7 @@ SELECT n.nspname::text AS schema_name,c.relname::text AS relation_name,c.relkind
  ARRAY(SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) p
        WHERE pg_catalog.has_table_privilege(session_user,c.oid,p)) AS app_table_privileges,
  EXISTS(SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
-   AND EXISTS(SELECT 1 FROM unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) p
+   AND EXISTS(SELECT 1 FROM unnest(ARRAY['INSERT','UPDATE','REFERENCES']) p
               WHERE pg_catalog.has_column_privilege(session_user,c.oid,a.attnum,p))) AS app_column_privilege,
  EXISTS(SELECT 1 FROM pg_catalog.aclexplode(CASE WHEN c.relacl IS NULL THEN pg_catalog.acldefault('r',c.relowner) WHEN pg_catalog.cardinality(c.relacl)>0 THEN c.relacl END) a
    WHERE a.grantee=0 AND a.privilege_type IN ('SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER'))
@@ -208,7 +265,8 @@ def _read_relation_references(function_rows, relation_names, expected_relations=
         closure.discard(DASHBOARD_SIGNATURE)
     if R105C138_READ_EXECUTE in observed:
         closure.add(R105C138_READ_EXECUTE)
-    allowed_names={sig.split("(",1)[0] for sig in (*EXPECTED_V23_DEFINITIONS, *EXPECTED_R105C138_DEFINITIONS, DASHBOARD_SIGNATURE)}
+    closure.update(R105C174_READ_EXECUTE.intersection(observed))
+    allowed_names={sig.split("(",1)[0] for sig in (*EXPECTED_V23_DEFINITIONS, *EXPECTED_R105C138_DEFINITIONS, DASHBOARD_SIGNATURE, *R105C174_READ_EXECUTE)}
     pat=re.compile(r"\b(?:FROM|JOIN|UPDATE|INTO|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?(?:(public)\.)?([a-z_][a-z0-9_]*)",re.I)
     changed=True
     while changed:
@@ -258,11 +316,12 @@ def verify_v23_relation_rows(rows, referenced_relations, *, function_owner="frc_
                 # Unrelated public relations are inventory evidence only.
                 # Dependency closure rejects any function reference to them.
                 continue
-            allowed_app_privileges = (name == "quotas" and tuple(row["app_table_privileges"] or ()) == ("SELECT",)
-                                      and row["app_column_privilege"] is True)
+            quota_select_only_profile = (name == "quotas"
+                                         and tuple(row["app_table_privileges"] or ()) == ("SELECT",)
+                                         and row["app_column_privilege"] is False)
             if (row["rls"] is not True or row["force_rls"] is not True
-                    or (tuple(row["app_table_privileges"] or ()) and not allowed_app_privileges)
-                    or (row["app_column_privilege"] is not False and not allowed_app_privileges)
+                    or (tuple(row["app_table_privileges"] or ()) and not quota_select_only_profile)
+                    or row["app_column_privilege"] is not False
                     or row["public_privilege"] is not False
                     or row["owner_name"]!=relation_owner
                     or row["v23_owner_select"] is not True
@@ -289,8 +348,8 @@ def v23_relation_diagnostics(rows, referenced_relations, *, relation_owner="frc_
         if not isinstance(name, str) or name not in expected_relations:
             continue
         app_privs = tuple(row.get("app_table_privileges") or ())
-        quota_read_profile = name == "quotas" and app_privs == ("SELECT",) and row.get("app_column_privilege") is True
-        checks = {"schema": row.get("schema_name") == "public", "relkind": row.get("relkind") in ("r", "p"), "rls": row.get("rls") is True, "force_rls": row.get("force_rls") is True, "app_table_privileges": not app_privs or quota_read_profile, "app_column_privilege": row.get("app_column_privilege") is False or quota_read_profile, "public_privilege": row.get("public_privilege") is False, "owner": row.get("owner_name") == relation_owner, "owner_select": row.get("v23_owner_select") is True, "owner_select_policy": row.get("v23_owner_select_policy") is True, "owner_no_restrictive_filter": row.get("v23_owner_no_restrictive_filter") is True}
+        quota_select_only_profile = name == "quotas" and app_privs == ("SELECT",) and row.get("app_column_privilege") is False
+        checks = {"schema": row.get("schema_name") == "public", "relkind": row.get("relkind") in ("r", "p"), "rls": row.get("rls") is True, "force_rls": row.get("force_rls") is True, "app_table_privileges": not app_privs or quota_select_only_profile, "app_column_privilege": row.get("app_column_privilege") is False, "public_privilege": row.get("public_privilege") is False, "owner": row.get("owner_name") == relation_owner, "owner_select": row.get("v23_owner_select") is True, "owner_select_policy": row.get("v23_owner_select_policy") is True, "owner_no_restrictive_filter": row.get("v23_owner_no_restrictive_filter") is True}
         failed = [key for key, value in checks.items() if not value]
         if failed:
             problems.append({"relation": name, "failed": failed})
@@ -343,13 +402,20 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
         successor = baseline | set(EXPECTED_R105C138_DEFINITIONS)
         dashboard = baseline | set(DASHBOARD_DEFINITIONS)
         combined = baseline | set(EXPECTED_R105C138_DEFINITIONS) | set(DASHBOARD_DEFINITIONS)
-        if set(observed) not in (baseline, successor, dashboard, combined):
+        bases = (baseline, successor, dashboard, combined)
+        from itertools import combinations
+        optional_sets = [frozenset(combo) for size in range(len(R105C174_READ_EXECUTE)+1)
+                         for combo in combinations(R105C174_READ_EXECUTE, size)]
+        possible = tuple(base | optional for base in bases for optional in optional_sets)
+        if set(observed) not in possible:
             raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
         expected = dict(EXPECTED_V23_DEFINITIONS)
         if R105C138_READ_EXECUTE in observed:
             expected.update(EXPECTED_R105C138_DEFINITIONS)
         if DASHBOARD_SIGNATURE in observed:
             expected[DASHBOARD_SIGNATURE] = "SOURCE_PINNED"
+        for signature in R105C174_READ_EXECUTE.intersection(observed):
+            expected[signature] = "SOURCE_PINNED"
         for signature, digest in expected.items():
             row = observed[signature]
             definition_digest = hashlib.sha256(row["definition"].encode("utf-8")).hexdigest()
@@ -358,6 +424,15 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
                 if (type(source) is not str or row.get("language_name") != "plpgsql"
                         or hashlib.sha256(source.encode("utf-8")).hexdigest()
                         != EXPECTED_R105C173_DASHBOARD_SOURCE_SHA256):
+                    raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
+                digest = definition_digest
+            if signature in R105C174_READ_EXECUTE:
+                source = row.get("source")
+                expected_source = (EXPECTED_R105C174_QUOTA_SOURCE_SHA256
+                                   if signature == QUOTA_DIRECTORY_SIGNATURE
+                                   else EXPECTED_R105C174_CONTRACTS_SOURCE_SHA256)
+                if (type(source) is not str or row.get("language_name") != "plpgsql"
+                        or hashlib.sha256(source.encode("utf-8")).hexdigest() != expected_source):
                     raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
                 digest = definition_digest
             accepted_digests = {digest}
@@ -385,7 +460,7 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
                 allow_read_only_actor=(candidate_actor or operational_actor),
             )
             expected_owner = "frc_ai_owner" if signature in _INVOKER_FUNCTIONS else owner_name
-            expected_execute = signature in READ_EXECUTE or signature == R105C138_READ_EXECUTE
+            expected_execute = signature in READ_EXECUTE or signature == R105C138_READ_EXECUTE or signature in R105C174_READ_EXECUTE
             expected_owner_execute = expected_definer or (disposable_ci and signature in _CI_OWNER_EXECUTE)
             if (row["owner_name"] != expected_owner
                     or row["security_definer"] is not expected_definer
@@ -481,7 +556,7 @@ async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", 
     verify_v23_catalog_rows(rows, owner_name=owner_name, disposable_ci=disposable_ci)
     successor_installed = any(normalize_signature(row["signature"]) in EXPECTED_R105C138_DEFINITIONS for row in rows)
     expected_relations = R105C138_READ_RELATIONS if successor_installed else EXPECTED_V23_READ_RELATIONS
-    if any(normalize_signature(row["signature"]) == DASHBOARD_SIGNATURE for row in rows):
+    if any(normalize_signature(row["signature"]) in (DASHBOARD_SIGNATURE, *R105C174_READ_EXECUTE) for row in rows):
         expected_relations = expected_relations | {"quotas"}
     helper_rows = await connection.fetch(_PGCRYPTO_DIGEST_SQL)
     verify_pgcrypto_digest_rows(helper_rows, relation_owner=relation_owner)

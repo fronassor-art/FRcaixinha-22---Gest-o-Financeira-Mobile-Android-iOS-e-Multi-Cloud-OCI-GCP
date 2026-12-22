@@ -115,33 +115,27 @@ async def tenant_license_preparation(
 @router.get("/{tenant_id}/my-contracts")
 async def own_contracts_in_tenant(
     tenant_id: str,
+    request: Request,
+    response: Response,
     session: AuthenticatedSession = Depends(get_current_session),
-    conn=Depends(get_rls_db_connection),
 ):
     """Aceites documentais próprios no tenant ativo; não revela outros membros."""
-    require_tenant_access(tenant_id,session)
-    tenant=_tenant_uuid(tenant_id)
-    rows=await conn.fetch(
-        "SELECT a.id,a.document_id,a.document_kind,a.accepted_at,"
-        "d.version_label,d.sha256,d.source_reference "
-        "FROM public.contract_acceptances a "
-        "JOIN public.contract_documents d ON d.id=a.document_id "
-        "WHERE a.user_id=$1 AND d.document_kind=a.document_kind "
-        "AND d.published_at IS NOT NULL AND a.accepted_at>=d.published_at "
-        "AND ((a.tenant_id=$2 AND a.document_kind='TENANT_MEMBERSHIP') OR "
-        "($3::text='TENANT_ADMIN' AND a.tenant_id IS NULL "
-        "AND a.document_kind='PLATFORM_LICENSE')) "
-        "ORDER BY a.accepted_at DESC,a.id DESC LIMIT 100",
-        uuid.UUID(session.user_id),tenant,session.role,
+    require_tenant_access(tenant_id, session)
+    tenant = _tenant_uuid(tenant_id)
+    response.headers["Cache-Control"] = "no-store"
+    from .product_v23 import read_only_transaction
+    from ..v23_own_contracts_read import read_own_tenant_contracts
+    contracts = await read_own_tenant_contracts(
+        await read_only_transaction(), request, tenant, session,
     )
     return {
-        "source":"POSTGRESQL_RLS","tenant_id":str(tenant),
-        "contracts":[
-            {"id":str(r["id"]),"document_id":str(r["document_id"]),
-             "kind":r["document_kind"],"version":r["version_label"],
-             "sha256":r["sha256"],"source_reference":r["source_reference"],
-             "accepted_at":r["accepted_at"].isoformat()}
-            for r in rows
+        "source": "POSTGRESQL_RLS", "tenant_id": str(tenant),
+        "contracts": [
+            {"id": item["id"], "document_id": item["document_id"],
+             "kind": item["kind"], "version": item["version"],
+             "sha256": item["sha256"], "source_reference": item["source_reference"],
+             "accepted_at": item["accepted_at"]}
+            for item in contracts
         ],
     }
 

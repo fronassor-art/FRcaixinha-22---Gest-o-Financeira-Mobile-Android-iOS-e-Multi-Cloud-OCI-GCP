@@ -15,6 +15,7 @@ from ..database import get_rls_db_connection
 from ..config import settings
 from ..v23_contribution_read import annual_contribution_totals, v23_contribution_list
 from .product_v23 import read_only_transaction
+from ..v23_quota_read import read_tenant_quotas
 
 router = APIRouter(prefix="/tenants/{tenant_id}", tags=["Contribuições e Cotas"])
 
@@ -28,8 +29,9 @@ def to_cents(val) -> Decimal:
 @router.get("/quotas", response_model=List[QuotaResponse])
 async def list_tenant_quotas(
     tenant_id: str,
+    request: Request,
+    response: Response,
     session: AuthenticatedSession = Depends(get_current_session),
-    conn = Depends(get_rls_db_connection)
 ):
     """
     Lista cotas ativas da caixinha:
@@ -45,33 +47,18 @@ async def list_tenant_quotas(
             detail="Acesso Proibido: Master não possui autorização para consultar cotas patrimoniais de caixinhas."
         )
 
-    # M40590: fixed query; member restriction is a bound, server-derived flag.
-    rows = await conn.fetch(
-        """
-        SELECT q.id, q.tenant_id, q.membership_id, q.quota_number, q.value_brl, q.status, q.created_at
-        FROM quotas q
-        JOIN memberships m ON q.membership_id = m.id
-        WHERE q.tenant_id = $1
-          AND ($2::boolean = FALSE OR (
-               m.user_id = $3::uuid AND m.role = 'TENANT_MEMBER'
-               AND m.status = 'ATIVA'))
-        ORDER BY q.quota_number ASC;
-        """,
-        uuid.UUID(tenant_id),
-        session.role == "TENANT_MEMBER",
-        uuid.UUID(session.user_id),
+    tenant = uuid.UUID(tenant_id)
+    response.headers["Cache-Control"] = "no-store"
+    rows = await read_tenant_quotas(
+        await read_only_transaction(), request, tenant, session,
     )
-    if any(to_cents(r['value_brl'])<Decimal('150.00') for r in rows):
-        raise HTTPException(409,'Cotas de desenvolvimento fora do mínimo contratual. Saneamento necessário.')
+    if any(to_cents(r["value_brl"]) < Decimal("150.00") for r in rows):
+        raise HTTPException(409, "Cotas de desenvolvimento fora do mínimo contratual. Saneamento necessário.")
     return [
         QuotaResponse(
-            id=str(r["id"]),
-            tenant_id=str(r["tenant_id"]),
-            membership_id=str(r["membership_id"]),
-            quota_number=r["quota_number"],
-            value_brl=to_cents(r["value_brl"]),
-            status=r["status"],
-            created_at=r["created_at"]
+            id=r["id"], tenant_id=r["tenant_id"], membership_id=r["membership_id"],
+            quota_number=r["quota_number"], value_brl=to_cents(r["value_brl"]),
+            status=r["status"], created_at=r["created_at"],
         )
         for r in rows
     ]

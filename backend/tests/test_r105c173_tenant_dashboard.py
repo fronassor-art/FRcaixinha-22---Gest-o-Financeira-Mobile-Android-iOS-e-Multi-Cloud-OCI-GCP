@@ -82,5 +82,9 @@ def test_dashboard_candidate_prosrc_matches_attested_source_and_is_reversible():
     assert hashlib.sha256(source.encode()).hexdigest() == EXPECTED_R105C173_DASHBOARD_SOURCE_SHA256
     assert "R105C173_IDENTITY_BOUNDARY" in candidate
     assert "R105C173_ROLLBACK_IDENTITY" in rollback
+    assert "R105C173_QUOTA_ACL_PRESTATE" in candidate
+    assert "GRANT INSERT,UPDATE,DELETE ON public.quotas TO frcaixinha_app_role" in rollback
+    assert "acl.grantor<>c.relowner OR acl.is_grantable" in rollback
     assert "DROP FUNCTION public.fr_v23_dashboard(text,uuid)" in rollback
-    assert "GRANT ALL PRIVILEGES ON public.quotas TO frcaixinha_app_role" in rollback
+    assert "GRANT ALL PRIVILEGES" not in rollback
+    assert "R105C173_ROLLBACK_ACL_DRIFT" in rollback

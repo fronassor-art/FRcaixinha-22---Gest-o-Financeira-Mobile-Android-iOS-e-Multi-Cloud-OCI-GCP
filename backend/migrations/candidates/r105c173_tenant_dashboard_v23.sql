@@ -27,7 +27,39 @@ BEGIN
       JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
       WHERE n.nspname='public' AND c.relname='quotas' AND p.polname='fr_v23_dashboard_quota_read')
  THEN RAISE EXCEPTION 'R105C173_ALREADY_INSTALLED'; END IF;
- EXECUTE 'REVOKE INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER ON public.quotas FROM frcaixinha_app_role';
+ IF (SELECT array_agg(acl.privilege_type::text ORDER BY acl.privilege_type)
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+     CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) acl
+     WHERE n.nspname='public' AND c.relname='quotas'
+       AND acl.grantee=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='frcaixinha_app_role'))
+      IS DISTINCT FROM ARRAY['DELETE','INSERT','SELECT','UPDATE']::text[]
+    OR EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+      CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) acl
+      WHERE n.nspname='public' AND c.relname='quotas'
+       AND acl.grantee=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='frcaixinha_app_role')
+       AND (acl.grantor<>c.relowner OR acl.is_grantable))
+    OR EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+      JOIN pg_catalog.pg_attribute ca ON ca.attrelid=c.oid
+      CROSS JOIN LATERAL pg_catalog.aclexplode(ca.attacl) acl
+      WHERE n.nspname='public' AND c.relname='quotas' AND ca.attnum>0 AND NOT ca.attisdropped
+       AND acl.grantee=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='frcaixinha_app_role')
+       AND acl.privilege_type IN ('INSERT','UPDATE','REFERENCES'))
+ THEN RAISE EXCEPTION 'R105C173_QUOTA_ACL_PRESTATE'; END IF;
+ IF EXISTS(SELECT 1 FROM pg_catalog.pg_class c
+   JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+   CROSS JOIN LATERAL pg_catalog.aclexplode(CASE WHEN c.relacl IS NULL THEN pg_catalog.acldefault('r',c.relowner) ELSE c.relacl END) acl
+   WHERE n.nspname='public' AND c.relname='quotas'
+   AND acl.grantee=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=v23_name)
+   AND acl.privilege_type='SELECT')
+ THEN RAISE EXCEPTION 'R105C173_V23_SELECT_ACL_PREEXISTS'; END IF;
+ EXECUTE 'REVOKE INSERT,UPDATE,DELETE ON public.quotas FROM frcaixinha_app_role';
+ IF pg_catalog.has_table_privilege(app_name,'public.quotas','INSERT')
+    OR pg_catalog.has_table_privilege(app_name,'public.quotas','UPDATE')
+    OR pg_catalog.has_table_privilege(app_name,'public.quotas','DELETE')
+    OR pg_catalog.has_table_privilege(app_name,'public.quotas','TRUNCATE')
+    OR pg_catalog.has_table_privilege(app_name,'public.quotas','REFERENCES')
+    OR pg_catalog.has_table_privilege(app_name,'public.quotas','TRIGGER')
+ THEN RAISE EXCEPTION 'R105C173_QUOTA_APP_WRITE_REMAINS'; END IF;
  EXECUTE format('GRANT SELECT ON public.quotas TO %I',v23_name);
  EXECUTE format('CREATE POLICY fr_v23_dashboard_quota_read ON public.quotas FOR SELECT TO %I USING (true)',v23_name);
 END $guard$;

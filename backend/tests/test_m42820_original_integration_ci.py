@@ -15,8 +15,16 @@ def test_exact_product_sql_contract_and_no_internal_calls():
     calls = [n.args[0].value for n in ast.walk(tree)
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
              and n.func.attr == "fetchrow"]
+    dashboard_sql = "SELECT public.fr_v23_dashboard($1,$2)::text AS payload"
     assert len(calls) == len(set(calls)) == 26
-    assert set(calls) == set(PRODUCT_SQL)
+    quota_sql = "SELECT public.fr_v23_quota_directory($1,$2)::text AS payload"
+    contracts_sql = "SELECT public.fr_v23_own_contracts($1,$2)::text AS payload"
+    assert set(calls) == set(PRODUCT_SQL) - {dashboard_sql, quota_sql, contracts_sql}
+    assert all(PRODUCT_SQL[q] == 2 for q in (dashboard_sql, quota_sql, contracts_sql))
+    dashboard_reader = (ROOT / "backend/app/v23_dashboard_read.py").read_text()
+    quota_reader = (ROOT / "backend/app/v23_quota_read.py").read_text()
+    contracts_reader = (ROOT / "backend/app/v23_own_contracts_read.py").read_text()
+    assert dashboard_sql in dashboard_reader and quota_sql in quota_reader and contracts_sql in contracts_reader
     assert all("fr_v23_admit_internal(" not in q and "fr_v23_actor(" not in q
                for q in PRODUCT_SQL)
 
@@ -84,17 +92,19 @@ def test_m42851_catalog_review_preserves_existing_keys_and_orders_replacements()
 
 
 @pytest.mark.asyncio
-async def test_m42852_original_contract_and_saas_readback_scope():
+async def test_m42852_original_contract_and_saas_readback_scope(monkeypatch):
     from app.routers import tenants
     from app.dependencies import AuthenticatedSession
     actor, tenant, other = uuid4(), uuid4(), uuid4()
 
+    from fastapi import Request, Response
     class Readback:
-        def __init__(self):
-            self.calls = []
-        async def fetch(self, query, *args):
+        def __init__(self): self.calls = []
+        async def fetchrow(self, query, *args):
             self.calls.append((query, args))
-            return []
+            return {"payload": '{"source":"POSTGRESQL_RLS","tenant_id":"'+str(tenant)+'","contracts":[]}'}
+        async def fetch(self, query, *args):
+            self.calls.append((query, args)); return []
 
     def principal(role, scope):
         return AuthenticatedSession(str(actor), role, str(scope) if scope else None,
@@ -102,14 +112,15 @@ async def test_m42852_original_contract_and_saas_readback_scope():
 
     for role in ("TENANT_ADMIN", "TENANT_MEMBER"):
         conn = Readback()
-        response = await tenants.own_contracts_in_tenant(str(tenant), principal(role, tenant), conn)
+        async def read_tx(): return conn
+        monkeypatch.setattr(tenants, "read_only_transaction", read_tx, raising=False)
+        monkeypatch.setattr("app.routers.product_v23.read_only_transaction", read_tx)
+        req = Request({"type":"http","method":"GET","headers":[(b"authorization",b"Bearer "+b"a"*48)],"scheme":"https","server":("test",443),"path":"/"})
+        response = await tenants.own_contracts_in_tenant(str(tenant), req, Response(), principal(role, tenant))
         assert response == {"source": "POSTGRESQL_RLS", "tenant_id": str(tenant), "contracts": []}
         query, args = conn.calls[0]
-        assert args == (actor, tenant, role)
-        assert "a.user_id=$1" in query and "a.tenant_id=$2" in query
-        assert "($3::text='TENANT_ADMIN' AND a.tenant_id IS NULL" in query
-        assert "d.document_kind=a.document_kind" in query
-        assert "a.accepted_at>=d.published_at" in query
+        assert args == ("a"*48, tenant)
+        assert "fr_v23_own_contracts" in query
 
     conn = Readback()
     admin = principal("TENANT_ADMIN", tenant)

@@ -395,9 +395,14 @@ def test_r105c173_quota_acl_profile_allows_select_only():
     quota = dict(_relation_rows()[0], relation_name="quotas")
     rows.append(quota)
     quota["app_table_privileges"] = ["SELECT"]
-    quota["app_column_privilege"] = True
+    quota["app_column_privilege"] = False
     expected = boundary.EXPECTED_V23_READ_RELATIONS | {"quotas"}
     assert boundary.verify_v23_relation_rows(rows, expected, expected_relations=expected) is None
+    quota["app_table_privileges"] = ["SELECT"]
+    quota["app_column_privilege"] = True
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_relation_rows(rows, expected, expected_relations=expected)
+    quota["app_column_privilege"] = False
     quota["app_table_privileges"] = ["SELECT", "UPDATE"]
     with pytest.raises(boundary.V23ReadAttestationError):
         boundary.verify_v23_relation_rows(rows, expected, expected_relations=expected)

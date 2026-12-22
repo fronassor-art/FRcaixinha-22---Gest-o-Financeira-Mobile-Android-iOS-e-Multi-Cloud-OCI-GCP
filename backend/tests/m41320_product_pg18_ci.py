@@ -957,6 +957,23 @@ async def main():
             await owner.execute("DROP TABLE pg_temp.r105c111_acl_probe")
             print("R105C111_ACL_NULL_EMPTY_POPULATED_GRANTOR_GRANTEE_OPTION=PASS")
             original_acl = await acl_receipt()
+            async def quota_acl_receipt():
+                rows = await owner.fetch("""
+                    SELECT 'TABLE'::text AS scope,NULL::text AS column_name,
+                           x.grantee,x.grantor,x.privilege_type,x.is_grantable
+                    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                    LEFT JOIN LATERAL pg_catalog.aclexplode(c.relacl) x ON true
+                    WHERE n.nspname='public' AND c.relname='quotas'
+                    UNION ALL
+                    SELECT 'COLUMN'::text,a.attname::text,x.grantee,x.grantor,x.privilege_type,x.is_grantable
+                    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                    JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+                    LEFT JOIN LATERAL pg_catalog.aclexplode(a.attacl) x ON true
+                    WHERE n.nspname='public' AND c.relname='quotas'
+                    ORDER BY 1,2,3,4,5,6
+                """)
+                return tuple(tuple(row.values()) for row in rows)
+            original_quota_acl = await quota_acl_receipt()
             original_security=await security_receipt()
             original_effective_acl=await effective_acl_receipt()
             original_counts=await data_counts()
@@ -968,7 +985,12 @@ async def main():
                      "r105c173_tenant_dashboard_v23.sql").read_text()
             dashboard_reverse=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/
                      "r105c173_tenant_dashboard_v23_rollback.sql").read_text()
+            quota_candidate=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/
+                     "r105c174_quota_directory_v23.sql").read_text()
+            quota_reverse=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/
+                     "r105c174_quota_directory_v23_rollback.sql").read_text()
             dashboard_candidate_applied=False
+            quota_candidate_applied=False
             await owner.execute("RESET frfinance.m41320_ci")
             try:
                 await owner.execute(candidate)
@@ -994,6 +1016,28 @@ async def main():
             await owner.execute(candidate)
             await owner.execute(dashboard_candidate)
             dashboard_candidate_applied=True
+            assert await owner.fetchval("SELECT has_table_privilege('frcaixinha_pg18_app','public.quotas','SELECT')") is True
+            for privilege in ("INSERT","UPDATE","DELETE","TRUNCATE","REFERENCES","TRIGGER"):
+                assert await owner.fetchval(
+                    "SELECT NOT has_table_privilege('frcaixinha_pg18_app','public.quotas',$1)",
+                    privilege) is True
+            await owner.execute(quota_candidate)
+            quota_candidate_applied=True
+            quota_oid=await owner.fetchval(
+                "SELECT 'public.fr_v23_quota_directory(text,uuid)'::regprocedure::oid")
+            contract_oid=await owner.fetchval(
+                "SELECT 'public.fr_v23_own_contracts(text,uuid)'::regprocedure::oid")
+            assert quota_oid is not None and contract_oid is not None
+            expected_read_oids.update((quota_oid, contract_oid))
+            dashboard_definition=await owner.fetchval(
+                "SELECT pg_catalog.pg_get_functiondef('public.fr_v23_dashboard(text,uuid)'::regprocedure)")
+            import hashlib
+            dashboard_definition_sha=hashlib.sha256(dashboard_definition.encode("utf-8")).hexdigest()
+            print("R105C173_PG_GET_FUNCTIONDEF_SHA256="+dashboard_definition_sha)
+            for sig, label in (("public.fr_v23_quota_directory(text,uuid)","R105C174_QUOTA"),
+                               ("public.fr_v23_own_contracts(text,uuid)","R105C174_CONTRACTS")):
+                definition=await owner.fetchval("SELECT pg_catalog.pg_get_functiondef($1::regprocedure)",sig)
+                print(label+"_PG_GET_FUNCTIONDEF_SHA256="+hashlib.sha256(definition.encode("utf-8")).hexdigest())
             dashboard_oid=await owner.fetchval(
                 "SELECT 'public.fr_v23_dashboard(text,uuid)'::regprocedure::oid")
             assert dashboard_oid is not None
@@ -1061,6 +1105,17 @@ async def main():
                 assert admin_dashboard.json()["role"]=="TENANT_ADMIN" and "member_count_visible" in admin_dashboard.json()
                 denied_members=await client.get(f"{settings.API_V1_STR}/tenants/{t}/members",headers=ha)
                 assert denied_members.status_code==403
+                quota_admin=await client.get(f"{settings.API_V1_STR}/tenants/{t}/quotas",headers=h)
+                quota_member=await client.get(f"{settings.API_V1_STR}/tenants/{t}/quotas",headers=ha)
+                assert quota_admin.status_code==200 and quota_member.status_code==200
+                assert quota_admin.headers["cache-control"]=="no-store" and quota_member.headers["cache-control"]=="no-store"
+                assert all(x["tenant_id"]==str(t) for x in quota_admin.json())
+                assert all(x["membership_id"]==str(ma) for x in quota_member.json())
+                own_contracts=await client.get(f"{settings.API_V1_STR}/tenants/{t}/my-contracts",headers=ha)
+                admin_contracts=await client.get(f"{settings.API_V1_STR}/tenants/{t}/my-contracts",headers=h)
+                assert own_contracts.status_code==200 and admin_contracts.status_code==200
+                assert own_contracts.headers["cache-control"]=="no-store"
+                assert all(set(x)=={"id","document_id","kind","version","sha256","source_reference","accepted_at"} for x in own_contracts.json()["contracts"])
                 assert responses15[cy+"/workspace"]["membership_id"]==str(ma)
                 assert responses15[cy+"/workspace"]["reserves"] is None
                 assert responses15[cy+"/policy"]["policy_hash"]==payload2["policy_hash"]
@@ -1155,7 +1210,16 @@ async def main():
                 elif primary_failure is not None:
                     print("R105C116_PRIMARY_FAILURE=" + _cleanup_exception_text(primary_failure))
 
-                dashboard_rollback_ok = True
+                quota_rollback_ok = True
+                if quota_candidate_applied:
+                    quota_rollback_ok = await _run_cleanup_step(
+                        "r105c174_quota_rollback",
+                        lambda: owner.execute(quota_reverse),
+                        cleanup_failures,
+                    )
+                    if quota_rollback_ok:
+                        quota_candidate_applied=False
+                dashboard_rollback_ok = quota_rollback_ok
                 if dashboard_candidate_applied:
                     dashboard_rollback_ok = await _run_cleanup_step(
                         "r105c173_dashboard_rollback",
@@ -1164,6 +1228,8 @@ async def main():
                     )
                     if dashboard_rollback_ok:
                         dashboard_candidate_applied=False
+                        if await quota_acl_receipt() != original_quota_acl:
+                            cleanup_failures.append(("r105c173_quota_acl_exact_restore", "ACL receipt differs"))
                 grant_ok = dashboard_rollback_ok and await _run_cleanup_step(
                     "grant_restore_execute",
                     lambda: owner.execute("GRANT EXECUTE ON FUNCTION " + sigs + " TO frcaixinha_pg18_app"),
