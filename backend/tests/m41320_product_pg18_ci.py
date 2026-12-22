@@ -994,6 +994,10 @@ async def main():
             await owner.execute(candidate)
             await owner.execute(dashboard_candidate)
             dashboard_candidate_applied=True
+            dashboard_oid=await owner.fetchval(
+                "SELECT 'public.fr_v23_dashboard(text,uuid)'::regprocedure::oid")
+            assert dashboard_oid is not None
+            expected_read_oids.add(dashboard_oid)
             assert await data_counts()==original_counts
             async with pool.acquire() as db:
                 try:
