@@ -57,7 +57,7 @@ READONLY_AUTH_CANDIDATE = "backend/migrations/candidates/r105c129_v23_readonly_a
 READONLY_AUTH_CANDIDATE_SHA256 = "cef1ea86544c9cbea21887e2107ceb36f24cf2b94457fe5600d82c99f9ed5da0"
 READONLY_AUTH_OPERATIONAL_CANDIDATES = {
     "backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql": "4415aa3adbe56761fb060af5adb3d2320a7d24b4c3298da7474a66e1786e919e",
-    "backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql": "9ddeb7cd37223bbffa0c2fa548b469ec87c004af5ed10f8d0506b54d967bb4d7",
+    "backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql": "e0ccb05aeff01932b39ea3424bb500a42fe294a673df3087b912334dde6435da",
 }
 
 
