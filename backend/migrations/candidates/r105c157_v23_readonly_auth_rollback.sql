@@ -15,9 +15,7 @@ BEGIN
   AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
   AND current_setting('port')='5432'
   AND current_setting('frfinance.m41320_ci',true)='DISPOSABLE_ONLY'
-  AND (pg_catalog.inet_server_addr() IS NULL
-       OR pg_catalog.inet_server_addr() <<= inet '127.0.0.0/8'
-       OR pg_catalog.inet_server_addr() <<= inet '::1/128');
+  AND pg_catalog.inet_server_addr()=inet '172.18.0.2';
  approved_operational := current_database()='frcaixinha_aistudio_dev'
   AND session_user='frc_ai_owner' AND current_user='frc_ai_v23_owner'
   AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999

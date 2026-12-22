@@ -47,7 +47,7 @@ def test_r105c157_operational_apply_and_rollback_are_digest_and_identity_gated()
             "frcaixinha_aistudio_dev", "frc_ai_owner", "frc_ai_v23_owner",
             "server_version_num", "current_setting('port')='5433'",
             "proacl", "proconfig", "prosecdef", "IS DISTINCT FROM",
-            "search_path=pg_catalog, pg_temp",
+            "search_path=pg_catalog, pg_temp", "inet_server_addr()=inet '172.18.0.2'",
         ))
     assert "f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c" in apply
     assert "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695" in apply

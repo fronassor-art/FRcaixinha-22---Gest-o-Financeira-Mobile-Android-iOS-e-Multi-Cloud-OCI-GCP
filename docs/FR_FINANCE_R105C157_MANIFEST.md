@@ -16,12 +16,12 @@ The read branch avoids row locks only when the SQL transaction is already READ O
 |---|---|
 | .github/workflows/validacao-atualizacao.yml | 22ad7605314d83ef7958e0555c13299521bfc5dcb8125d15d4c1b1e611dca3e6 |
 | backend/app/v23_read_boundary.py | 5c74cadc39249f8e0d19f5f4b1a18b181cb26ba7fdc77a782afd9dba34811fb1 |
-| backend/scripts/frfinance_m42540_release_schema_plan.py | 21f32118e564b9aee892a09b2efdc1d81149560ad24f3c45a901e8df6aaa4bc5 |
+| backend/scripts/frfinance_m42540_release_schema_plan.py | 3fcab0598a29d7c36dd121037b9efb182fe3bf4f66674b6f3c7043e7888c9b95 |
 | backend/tests/sql/r105c129_v23_readonly_ci_only.sql | d3555ef8de18a500e373911808a53b8f3f5fe38b020c3da75be7d16bee563d3f |
 | backend/tests/test_r105c98_v23_read_boundary.py | 0910d5bb3e6f365d31fd9d94468d439ce54cb4a46565b165c253df70996f69c1 |
-| backend/tests/test_r105c129_readonly_sql.py | 4687c67071a6429ebb6f1a57a8c2a322f8e8645887b8e6a158aaa4c56763b1b8 |
-| backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql | 15bcc8b415d308b4cab72f1605fb2dee7cf9f31f9dbb89af7fa706cc59860738 |
-| backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql | 27ec4b32371961cd541adb9b4384b2eef95742798076bba1c0f138d6c8211525 |
+| backend/tests/test_r105c129_readonly_sql.py | ac531cb39efeae4a1fe03b3ccbd603e5f947544dfc162ca8f0bba3268e9ce147 |
+| backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql | 3c32ce6627534986cd54d586ddbdbd6ced6369a4284724b907b728a1f0ee806f |
+| backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql | ee91197797d23ad102ba14ed923b7bc166a868bd080c9bca64a26c9c0d4b5cab |
 
 This manifest intentionally does not contain its own hash.
 
@@ -31,6 +31,7 @@ This manifest intentionally does not contain its own hash.
 - Python compilation: PASS for modified Python modules/tests.
 - git diff --check: PASS.
 - PostgreSQL 18 apply/inverse/reapply: not run here. No disposable PostgreSQL 18 service was available.
+- R105C157 CI identity correction: the disposable PostgreSQL service was observed at exact server address 172.18.0.2; candidate CI gates this address only. The Oracle profile remains restricted to local socket/loopback and port 5433.
 - Workflow YAML parser: not run; PyYAML is absent. Workflow changes were reviewed but not parser-validated.
 - Oracle reads, SQL, ACL updates, deployment, restart, backup/restore: not run.
 
