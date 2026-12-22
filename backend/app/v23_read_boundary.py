@@ -74,8 +74,8 @@ R105C138_READ_EXECUTE = "fr_v23_member_loan_simulation_inputs(text,uuid,uuid)"
 # R105C129 pg_get_functiondef() digest of the exact actor successor. The
 # same immutable SQL body is accepted in the disposable PG18 fixture and in
 # Oracle only when the respective, independently pinned owner profile matches.
-EXPECTED_R105C129_ACTOR_SOURCE_SHA256 = "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695"
-EXPECTED_R105C129_ACTOR_OPERATIONAL_SHA256 = "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695"
+EXPECTED_R105C129_ACTOR_SOURCE_SHA256 = "a2e1b0e63ede8d93c15df7be99d6af9de397e665cb41325891b94a24bc383d61"
+EXPECTED_R105C129_ACTOR_OPERATIONAL_SHA256 = "a2e1b0e63ede8d93c15df7be99d6af9de397e665cb41325891b94a24bc383d61"
 _R105C129_ACTOR_SIGNATURE = "fr_v23_actor(text,uuid,boolean)"
 
 

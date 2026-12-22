@@ -10,15 +10,22 @@ This source-only package prepares the V2.3 authenticated read actor successor fo
 
 The read branch avoids row locks only when the SQL transaction is already READ ONLY. The write branch keeps FOR SHARE OF s,u,t,m. Both candidates require exact DB, role, server version, port, local socket/loopback, catalog digest, owner, SECURITY DEFINER, search_path, effective ACL and postcondition checks. Raw proacl, owner, config and definer status must remain identical. The operational profile requires the existing frc_ai_owner session to assume frc_ai_v23_owner. The migration creates no role membership.
 
+## R105C159 successor attestation correction
+
+The audited successor digest is the SHA-256 of PostgreSQL `pg_get_functiondef()` output: `a2e1b0e63ede8d93c15df7be99d6af9de397e665cb41325891b94a24bc383d61`. Both source and operational successor pins use this exact value. The predecessor/baseline actor remains independently pinned to `f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c`; the rollback artifact is unchanged. The SHA-256 of the raw function DDL excerpt in the migration is a different measurement (`ac8e10b54224f89ea45f7caa6bad36117b421756249da0600a433a56cbada721`) and is not used as an attestation pin. The previous incorrect successor value `d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695` is not accepted.
+
+R105C159 leaves owner, ACL, PUBLIC, SECURITY DEFINER, search_path, RLS/FORCE RLS and transaction lock checks unchanged. Unit tests verify the literal pins, preserve the predecessor pin, distinguish raw DDL from `pg_get_functiondef()`, and reject altered bodies, owner/profile crossover and permission drift without monkeypatching either successor constant. Acceptance of the exact applied successor is exercised by M42800 against PostgreSQL 18; that new-SHA workflow result is recorded separately after publication and must not be inferred from local tests.
+
+
 ## Files and SHA-256
 
 | File | SHA-256 |
 |---|---|
 | .github/workflows/validacao-atualizacao.yml | 20c71956bc0070f19687a3e01f1e4c1c68857b4cebc6bef765026845d3d4d860 |
-| backend/app/v23_read_boundary.py | 5c74cadc39249f8e0d19f5f4b1a18b181cb26ba7fdc77a782afd9dba34811fb1 |
+| backend/app/v23_read_boundary.py | 474bc61d98ee34b644ef263c71460b951c61a1ec6d30b2433de3ef7d024de5d9 |
 | backend/scripts/frfinance_m42540_release_schema_plan.py | 447f7c7beeb09e73e7ed15c8c4f4f44b32f74310313bae3e07d002d9c2f32013 |
 | backend/tests/sql/r105c129_v23_readonly_ci_only.sql | d3555ef8de18a500e373911808a53b8f3f5fe38b020c3da75be7d16bee563d3f |
-| backend/tests/test_r105c98_v23_read_boundary.py | 0910d5bb3e6f365d31fd9d94468d439ce54cb4a46565b165c253df70996f69c1 |
+| backend/tests/test_r105c98_v23_read_boundary.py | fd664edfac617fa72b95022f82f2df9012f477242deb04d96aa2920059289ae9 |
 | backend/tests/test_r105c129_readonly_sql.py | 8a75600e4c2e10e086bda08f809edfb770c4d3dbfbb61c2cdd6b41b5f1e6088d |
 | backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql | 4415aa3adbe56761fb060af5adb3d2320a7d24b4c3298da7474a66e1786e919e |
 | backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql | 5c649bc71d9f91a3b0692ad1236c47be22de5225eceba9e4f9a29fdd4c00aab5 |
@@ -27,10 +34,10 @@ This manifest intentionally does not contain its own hash.
 
 ## Validation actually run
 
-- Focused local regressions: the pre-edit committed tree had 52 passed. After the rollback whitespace and pin edits, 51 passed and 1 failed because M42540 compares the modified candidate to the immutable current HEAD blob; that mismatch is expected until the source-only change is committed and must be rerun on the resulting SHA.
+- R105C159 focused read-boundary plus read-only SQL regressions: 51 passed locally. The unit suite does not substitute for PostgreSQL 18 M42800/M42915 workflows.
 - Python compilation: PASS for modified Python modules/tests.
 - git diff --check: PASS.
-- PostgreSQL 18: Push 50982075083 and PR run 50982088325 on 51d5703c36f7ebca28ad92fb4364c8e5a86700ea failed at the rollback body postcondition (observed c2ac179cc048f6fe48277bfd79e76fb00c2a6decc9d5fcb4c95896a6ae2f60db, expected predecessor f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c), before the HTTP read harness. The candidate now preserves the predecessor trailing space after END and updates its manifest pin; PG18 re-execution remains pending.
+- R105C158 Push 50986068719 and PR 50986082449 completed candidate apply, rollback and reapply, then failed with V23_READ_CATALOG_INVALID because the successor pins were d6269f... while audited pg_get_functiondef() digest is a2e1b0... . R105C159 corrects only the two successor pins; new-SHA PG18 re-execution is pending.
 - R105C157 CI identity correction: the disposable PostgreSQL service was observed at exact server address 172.18.0.2; candidate CI gates this address only. The Oracle profile remains restricted to local socket/loopback and port 5433.
 - Workflow YAML parser: not run; PyYAML is absent. Workflow changes were reviewed but not parser-validated.
 - Oracle reads, SQL, ACL updates, deployment, restart, backup/restore: not run.
