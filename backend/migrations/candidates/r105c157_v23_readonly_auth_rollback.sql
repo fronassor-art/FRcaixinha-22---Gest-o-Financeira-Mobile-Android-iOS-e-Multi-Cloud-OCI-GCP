@@ -55,8 +55,7 @@ BEGIN
  AND ((s.active_role='TENANT_ADMIN' AND t.admin_user_id=s.user_id) OR (NOT p_admin AND s.active_role='TENANT_MEMBER'))
  FOR SHARE OF s,u,t,m;
  IF a IS NULL THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF; RETURN a;
-END
-$function$;
+END$function$;
 $ddl$;
  SELECT p.proowner,p.proacl,p.proconfig,p.prosecdef,pg_catalog.pg_get_functiondef(p.oid)
  INTO got_owner,got_acl,got_config,got_definer,body FROM pg_catalog.pg_proc p WHERE p.oid=f;
@@ -72,6 +71,3 @@ $ddl$;
  IF got_definer IS DISTINCT FROM old_definer THEN RAISE EXCEPTION 'R105C157_ROLLBACK_POSTCONDITION_SECURITY_DEFINER_DRIFT'; END IF;
  IF encode(public.digest(convert_to(body,'UTF8'),'sha256'),'hex')<>'f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c'
  THEN RAISE EXCEPTION 'R105C157_ROLLBACK_POSTCONDITION_BODY_DRIFT:%',encode(public.digest(convert_to(body,'UTF8'),'sha256'),'hex'); END IF;
-END
-$r105c157_rollback$;
-COMMIT;
