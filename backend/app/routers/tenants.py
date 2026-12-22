@@ -5,7 +5,7 @@ Todas as consultas usam transacao com contexto da sessao e RLS PostgreSQL.
 """
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from ..database import get_rls_db_connection
 from ..dependencies import (
@@ -27,101 +27,58 @@ def _tenant_uuid(tenant_id: str) -> uuid.UUID:
 @router.get("/{tenant_id}/dashboard")
 async def get_tenant_dashboard(
     tenant_id: str,
+    request: Request,
+    response: Response,
     session: AuthenticatedSession = Depends(get_current_session),
-    conn=Depends(get_rls_db_connection),
 ):
-    """Resumo somente leitura para o papel ativo, sem extrapolar RLS."""
+    """Authenticated V2.3 projection with the established dashboard shape."""
     require_tenant_access(tenant_id, session)
+    if session.role not in ("TENANT_ADMIN", "TENANT_MEMBER"):
+        raise HTTPException(status_code=403, detail="Perfil sem acesso ao painel da caixinha.")
     tenant = _tenant_uuid(tenant_id)
-    # SELECT por RLS: para o membro, somente suas próprias linhas.
-    if session.role == "TENANT_MEMBER":
-        # Uma identidade pode ser tambem TENANT_ADMIN. No contexto Membro,
-        # nunca contar linhas vinculadas ao membership administrativo.
-        person = uuid.UUID(session.user_id)
-        quotas = await conn.fetchval(
-            "SELECT count(*) FROM public.quotas q "
-            "JOIN public.memberships m ON m.id=q.membership_id "
-            "WHERE q.tenant_id=$1 AND m.tenant_id=$1 AND m.user_id=$2 "
-            "AND m.role='TENANT_MEMBER' AND m.status='ATIVA'",
-            tenant, person,
-        )
-        contributions = await conn.fetchval(
-            "SELECT count(*) FROM public.contributions c "
-            "JOIN public.memberships m ON m.id=c.membership_id "
-            "WHERE c.tenant_id=$1 AND m.tenant_id=$1 AND m.user_id=$2 "
-            "AND m.role='TENANT_MEMBER' AND m.status='ATIVA'",
-            tenant, person,
-        )
-        loans = await conn.fetchval(
-            "SELECT count(*) FROM public.loans l "
-            "JOIN public.memberships m ON m.id=l.borrower_membership_id "
-            "WHERE l.tenant_id=$1 AND m.tenant_id=$1 AND m.user_id=$2 "
-            "AND m.role='TENANT_MEMBER' AND m.status='ATIVA'",
-            tenant, person,
-        )
-    else:
-        quotas = await conn.fetchval(
-            "SELECT count(*) FROM public.quotas WHERE tenant_id=$1", tenant
-        )
-        contributions = await conn.fetchval(
-            "SELECT count(*) FROM public.contributions WHERE tenant_id=$1", tenant
-        )
-        loans = await conn.fetchval(
-            "SELECT count(*) FROM public.loans WHERE tenant_id=$1", tenant
-        )
-    response = {
-        "source": "POSTGRESQL_RLS",
-        "tenant_id": str(tenant),
-        "role": session.role,
-        "quota_count_visible": quotas,
-        "contribution_count_visible": contributions,
-        "loan_count_visible": loans,
-        "financial_operations": "PENDING_BANK_RECONCILIATION",
-    }
-    if session.role == "TENANT_ADMIN":
-        response["member_count_visible"] = await conn.fetchval(
-            "SELECT count(*) FROM public.memberships "
-            "WHERE tenant_id=$1 AND status='ATIVA'", tenant
-        )
-    return response
+    response.headers["Cache-Control"] = "no-store"
+    from .product_v23 import read_only_transaction
+    from ..v23_dashboard_read import read_tenant_dashboard
+    return await read_tenant_dashboard(
+        await read_only_transaction(), request, tenant, session,
+    )
+
+
+async def _tenant_admin_connection(
+    tenant_id: str,
+    request: Request,
+    session: AuthenticatedSession = Depends(get_current_session),
+):
+    """Authorize the profile before delegating to the legacy RLS connection."""
+    require_tenant_access(tenant_id, session)
+    if session.role != "TENANT_ADMIN":
+        raise HTTPException(status_code=403, detail="Lista de membros exclusiva do administrador.")
+    async for conn in get_rls_db_connection(session, request):
+        yield conn
 
 
 @router.get("/{tenant_id}/members")
 async def get_tenant_members(
     tenant_id: str,
     session: AuthenticatedSession = Depends(get_current_session),
-    conn=Depends(get_rls_db_connection),
+    conn=Depends(_tenant_admin_connection),
 ):
-    """Lista minimizada, visível apenas ao administrador do próprio tenant.
-
-    Não divulga CPF, telefone, credenciais ou histórico financeiro.
-    """
-    require_tenant_access(tenant_id, session)
-    if session.role != "TENANT_ADMIN":
-        raise HTTPException(status_code=403, detail="Lista de membros exclusiva do administrador.")
+    """Lista minimizada, com recusa do Membro antes de abrir conexão financeira."""
     tenant = _tenant_uuid(tenant_id)
     rows = await conn.fetch(
         "SELECT m.id,m.role,m.status,m.joined_at,u.full_name "
         "FROM public.memberships m JOIN public.users u ON u.id=m.user_id "
-        "WHERE m.tenant_id=$1 "
-        "ORDER BY m.joined_at DESC,m.id LIMIT 200",
-        tenant,
+        "WHERE m.tenant_id=$1 ORDER BY m.joined_at DESC,m.id LIMIT 200", tenant,
     )
     return {
-        "source": "POSTGRESQL_RLS",
-        "tenant_id": str(tenant),
+        "source": "POSTGRESQL_RLS", "tenant_id": str(tenant),
         "members": [
-            {
-                "id": str(r["id"]),
-                "name": r["full_name"],
-                "role": r["role"],
-                "status": r["status"],
-                "joined_at": r["joined_at"].isoformat(),
-            }
+            {"id": str(r["id"]), "name": r["full_name"],
+             "role": r["role"], "status": r["status"],
+             "joined_at": r["joined_at"].isoformat()}
             for r in rows
         ],
     }
-
 
 
 @router.get("/{tenant_id}/license-preparation")

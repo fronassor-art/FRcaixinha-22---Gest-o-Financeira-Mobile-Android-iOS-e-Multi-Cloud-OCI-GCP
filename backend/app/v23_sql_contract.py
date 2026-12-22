@@ -23,6 +23,7 @@ PRODUCT_SQL = MappingProxyType({
     "SELECT public.fr_v23_expense_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS event_id": 10,
     "SELECT public.fr_v23_expense_summary($1,$2,$3)::text AS payload": 3,
     "SELECT * FROM public.fr_v23_reserves($1,$2,$3)": 3,
+    "SELECT public.fr_v23_dashboard($1,$2)::text AS payload": 2,
     "SELECT public.fr_v23_reserve_event($1,$2,$3,$4,$5,$6,$7,$8) AS event_id": 8,
     "SELECT public.fr_v23_cycle_directory($1,$2,$3)::text AS payload": 3,
     "SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload": 4,

@@ -232,7 +232,7 @@ def test_cycle_form_options_keeps_full_function_signature():
 def test_r105c138_successor_read_is_not_in_historical_or_write_contract():
     from app.member_read_contracts import CONTRACT_SQL
     from app.v23_sql_contract import PRODUCT_SQL
-    assert len(PRODUCT_SQL) == 26
+    assert len(PRODUCT_SQL) == 27
     assert CONTRACT_SQL not in PRODUCT_SQL
     assert CONTRACT_SQL in transaction.V23_READ_STATEMENTS_SUCCESSOR
     assert CONTRACT_SQL not in transaction.V23_READ_STATEMENTS

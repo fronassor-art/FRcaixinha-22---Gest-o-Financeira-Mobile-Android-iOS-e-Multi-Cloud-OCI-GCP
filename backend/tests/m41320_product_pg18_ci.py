@@ -964,6 +964,11 @@ async def main():
                        "r105c100_revoke_legacy_app_read_acl.sql").read_text()
             reverse=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/
                      "r105c102_restore_legacy_app_read_acl.sql").read_text()
+            dashboard_candidate=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/
+                     "r105c173_tenant_dashboard_v23.sql").read_text()
+            dashboard_reverse=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/
+                     "r105c173_tenant_dashboard_v23_rollback.sql").read_text()
+            dashboard_candidate_applied=False
             await owner.execute("RESET frfinance.m41320_ci")
             try:
                 await owner.execute(candidate)
@@ -987,6 +992,8 @@ async def main():
                     "SELECT pg_catalog.has_table_privilege(current_user,"
                     "'public.contributions','SELECT')") is True
             await owner.execute(candidate)
+            await owner.execute(dashboard_candidate)
+            dashboard_candidate_applied=True
             assert await data_counts()==original_counts
             async with pool.acquire() as db:
                 try:
@@ -1042,6 +1049,14 @@ async def main():
                     assert response.status_code==200,("M42915_READ",suffix,response.status_code)
                     assert response.headers["cache-control"]=="no-store"
                     responses15[suffix]=response.json()
+                member_dashboard=await client.get(f"{settings.API_V1_STR}/tenants/{t}/dashboard",headers=ha)
+                admin_dashboard=await client.get(f"{settings.API_V1_STR}/tenants/{t}/dashboard",headers=h)
+                assert member_dashboard.status_code==200 and member_dashboard.headers["cache-control"]=="no-store"
+                assert admin_dashboard.status_code==200 and admin_dashboard.headers["cache-control"]=="no-store"
+                assert member_dashboard.json()["role"]=="TENANT_MEMBER" and "member_count_visible" not in member_dashboard.json()
+                assert admin_dashboard.json()["role"]=="TENANT_ADMIN" and "member_count_visible" in admin_dashboard.json()
+                denied_members=await client.get(f"{settings.API_V1_STR}/tenants/{t}/members",headers=ha)
+                assert denied_members.status_code==403
                 assert responses15[cy+"/workspace"]["membership_id"]==str(ma)
                 assert responses15[cy+"/workspace"]["reserves"] is None
                 assert responses15[cy+"/policy"]["policy_hash"]==payload2["policy_hash"]
@@ -1136,7 +1151,16 @@ async def main():
                 elif primary_failure is not None:
                     print("R105C116_PRIMARY_FAILURE=" + _cleanup_exception_text(primary_failure))
 
-                grant_ok = await _run_cleanup_step(
+                dashboard_rollback_ok = True
+                if dashboard_candidate_applied:
+                    dashboard_rollback_ok = await _run_cleanup_step(
+                        "r105c173_dashboard_rollback",
+                        lambda: owner.execute(dashboard_reverse),
+                        cleanup_failures,
+                    )
+                    if dashboard_rollback_ok:
+                        dashboard_candidate_applied=False
+                grant_ok = dashboard_rollback_ok and await _run_cleanup_step(
                     "grant_restore_execute",
                     lambda: owner.execute("GRANT EXECUTE ON FUNCTION " + sigs + " TO frcaixinha_pg18_app"),
                     cleanup_failures,

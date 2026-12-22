@@ -30,14 +30,14 @@ def _rows(definitions):
 def test_r105c98_deployed_function_set_is_pinned_and_matches_routes():
     assert len(boundary.EXPECTED_V23_DEFINITIONS) == 49
     assert len(set(boundary.EXPECTED_V23_DEFINITIONS.values())) == 49
-    assert boundary.READ_EXECUTE <= boundary.EXPECTED_V23_DEFINITIONS.keys()
+    assert boundary.READ_EXECUTE <= (boundary.EXPECTED_V23_DEFINITIONS.keys() | boundary.DASHBOARD_DEFINITIONS)
     route_functions = {
         signature for signature in boundary.READ_EXECUTE
         if any(f"public.{signature.split('(', 1)[0]}(" in sql for sql in PRODUCT_SQL)
     }
     assert route_functions == boundary.READ_EXECUTE
     # One form-options function has two explicit call signatures.
-    assert len(V23_READ_STATEMENTS) == 15
+    assert len(V23_READ_STATEMENTS) == 16
     assert all(statement in PRODUCT_SQL for statement in V23_READ_STATEMENTS)
 
 
@@ -153,7 +153,7 @@ def test_relation_boundary_rejects_missing_relation_and_unpinned_dependency():
 
 def test_static_dependency_scan_rejects_guc_and_unqualified_relation_refs():
     definitions = [{"signature": signature, "definition": "SELECT 1"}
-                   for signature in boundary.EXPECTED_V23_DEFINITIONS]
+                   for signature in (set(boundary.EXPECTED_V23_DEFINITIONS) | set(boundary.DASHBOARD_DEFINITIONS))]
     root = next(x for x in definitions if x["signature"] == next(iter(boundary.READ_EXECUTE)))
     root["definition"] = "SELECT current_setting('app.tenant_id')"
     with pytest.raises(boundary.V23ReadAttestationError):
@@ -203,7 +203,7 @@ def test_transitive_pgcrypto_helper_requires_exact_extension_metadata(monkeypatc
 
 def test_static_dependency_scan_rejects_unreviewed_public_callable():
     definitions = [{"signature": signature, "definition": "SELECT 1"}
-                   for signature in boundary.EXPECTED_V23_DEFINITIONS]
+                   for signature in (set(boundary.EXPECTED_V23_DEFINITIONS) | set(boundary.DASHBOARD_DEFINITIONS))]
     root = next(x for x in definitions if x["signature"] == next(iter(boundary.READ_EXECUTE)))
     root["definition"] = "SELECT public.rls_is_master()"
     with pytest.raises(boundary.V23ReadAttestationError):
@@ -367,3 +367,37 @@ def _r105c129_actor_body_from_fixture():
     start = text.index("CREATE OR REPLACE FUNCTION public.fr_v23_actor(")
     end = text.index("$function$;", start) + len("$function$;")
     return text[start:end]
+
+
+def test_r105c173_dashboard_definition_is_source_pinned_and_metadata_attested(monkeypatch):
+    dashboard = boundary.DASHBOARD_SIGNATURE
+    definitions = {
+        "fr_v23_actor(text,uuid,boolean)": "reviewed actor",
+        dashboard: "CREATE FUNCTION dashboard SECURITY DEFINER",
+    }
+    monkeypatch.setattr(boundary, "EXPECTED_V23_DEFINITIONS", {
+        "fr_v23_actor(text,uuid,boolean)": hashlib.sha256(b"reviewed actor").hexdigest(),
+    })
+    monkeypatch.setattr(boundary, "READ_EXECUTE", frozenset({dashboard}))
+    monkeypatch.setattr(boundary, "_INVOKER_FUNCTIONS", frozenset())
+    rows = _rows(definitions)
+    dashboard_row = next(row for row in rows if row["signature"].endswith(dashboard))
+    dashboard_row["source"] = boundary.DASHBOARD_PROSRC
+    dashboard_row["language_name"] = "plpgsql"
+    boundary.verify_v23_catalog_rows(rows)
+    dashboard_row["source"] += "\n-- drift"
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(rows)
+
+
+def test_r105c173_quota_acl_profile_allows_select_only():
+    rows = _relation_rows()
+    quota = dict(_relation_rows()[0], relation_name="quotas")
+    rows.append(quota)
+    quota["app_table_privileges"] = ["SELECT"]
+    quota["app_column_privilege"] = True
+    expected = boundary.EXPECTED_V23_READ_RELATIONS | {"quotas"}
+    assert boundary.verify_v23_relation_rows(rows, expected, expected_relations=expected) is None
+    quota["app_table_privileges"] = ["SELECT", "UPDATE"]
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_relation_rows(rows, expected, expected_relations=expected)
