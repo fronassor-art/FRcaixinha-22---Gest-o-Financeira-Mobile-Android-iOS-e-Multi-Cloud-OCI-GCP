@@ -30,7 +30,7 @@ This manifest intentionally does not contain its own hash.
 - Focused local regressions: 52 passed across V2.3 read-boundary, R105C129 candidate, and M42540 compatibility tests.
 - Python compilation: PASS for modified Python modules/tests.
 - git diff --check: PASS.
-- PostgreSQL 18 apply/inverse/reapply: first new-SHA run failed at schema CREATE preflight; correction is pending. The local environment has no disposable PG18.
+- PostgreSQL 18 apply/inverse/reapply: first new-SHA run failed at schema CREATE preflight. A disposable-CI-only grant-revoke-readback correction is published; the follow-up PG18 run remains queued. The local environment has no disposable PG18.
 - R105C157 CI identity correction: the disposable PostgreSQL service was observed at exact server address 172.18.0.2; candidate CI gates this address only. The Oracle profile remains restricted to local socket/loopback and port 5433.
 - Workflow YAML parser: not run; PyYAML is absent. Workflow changes were reviewed but not parser-validated.
 - Oracle reads, SQL, ACL updates, deployment, restart, backup/restore: not run.
