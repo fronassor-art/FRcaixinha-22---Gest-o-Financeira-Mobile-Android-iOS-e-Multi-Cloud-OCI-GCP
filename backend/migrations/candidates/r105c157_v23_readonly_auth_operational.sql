@@ -8,7 +8,7 @@ DECLARE
  f oid := pg_catalog.to_regprocedure('public.fr_v23_actor(text,uuid,boolean)');
  old_owner oid; old_acl aclitem[]; old_config text[]; old_definer boolean;
  body text; got_owner oid; got_acl aclitem[]; got_config text[]; got_definer boolean;
- actor_owner text; app_role name; approved_ci boolean; approved_operational boolean;
+ actor_owner text; expected_actor_owner text; app_role name; approved_ci boolean; approved_operational boolean;
 BEGIN
  approved_ci := current_database()='frcaixinha_ci'
   AND session_user='postgres' AND current_user='frcaixinha_pg18_v23_owner_ci'
@@ -26,6 +26,7 @@ BEGIN
        OR pg_catalog.inet_server_addr() <<= inet '::1/128')
   AND pg_catalog.pg_has_role(session_user,current_user,'MEMBER');
  IF NOT (approved_ci OR approved_operational) THEN RAISE EXCEPTION 'R105C157_IDENTITY_PREFLIGHT'; END IF;
+ expected_actor_owner := CASE WHEN approved_ci THEN 'frcaixinha_pg18_v23_owner_ci' ELSE 'frc_ai_v23_owner' END;
  app_role := CASE WHEN approved_ci THEN 'frcaixinha_pg18_app'::name ELSE 'frc_ai_app'::name END;
  IF f IS NULL THEN RAISE EXCEPTION 'R105C157_FUNCTION_MISSING'; END IF;
  IF NOT pg_catalog.has_schema_privilege(current_user,'public','CREATE') THEN RAISE EXCEPTION 'R105C157_SCHEMA_CREATE_REQUIRED'; END IF;
@@ -37,7 +38,7 @@ BEGIN
        WHERE a.grantee=0 AND a.privilege_type='EXECUTE')
     OR NOT pg_catalog.has_function_privilege(current_user,f,'EXECUTE')
  THEN RAISE EXCEPTION 'R105C157_ACL_PREFLIGHT'; END IF;
- IF actor_owner<>'frc_ai_v23_owner' OR NOT old_definer
+ IF actor_owner<>expected_actor_owner OR NOT old_definer
     OR old_config IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp']::text[]
     OR encode(public.digest(convert_to(body,'UTF8'),'sha256'),'hex')<>'f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c'
  THEN RAISE EXCEPTION 'R105C157_PREDECESSOR_DRIFT'; END IF;

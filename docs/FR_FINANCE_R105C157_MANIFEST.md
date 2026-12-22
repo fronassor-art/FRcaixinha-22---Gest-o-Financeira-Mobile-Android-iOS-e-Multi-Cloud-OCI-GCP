@@ -16,12 +16,12 @@ The read branch avoids row locks only when the SQL transaction is already READ O
 |---|---|
 | .github/workflows/validacao-atualizacao.yml | 20c71956bc0070f19687a3e01f1e4c1c68857b4cebc6bef765026845d3d4d860 |
 | backend/app/v23_read_boundary.py | 5c74cadc39249f8e0d19f5f4b1a18b181cb26ba7fdc77a782afd9dba34811fb1 |
-| backend/scripts/frfinance_m42540_release_schema_plan.py | 3fcab0598a29d7c36dd121037b9efb182fe3bf4f66674b6f3c7043e7888c9b95 |
+| backend/scripts/frfinance_m42540_release_schema_plan.py | f5281ec408a9b34e30def01fdec92c875a2defab0832fe24ae30029515fb2799 |
 | backend/tests/sql/r105c129_v23_readonly_ci_only.sql | d3555ef8de18a500e373911808a53b8f3f5fe38b020c3da75be7d16bee563d3f |
 | backend/tests/test_r105c98_v23_read_boundary.py | 0910d5bb3e6f365d31fd9d94468d439ce54cb4a46565b165c253df70996f69c1 |
-| backend/tests/test_r105c129_readonly_sql.py | 5fa1006707a8a2d6f2e8ef3f99bac3bbef12894809fa50b02a50448108cae528 |
-| backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql | 3c32ce6627534986cd54d586ddbdbd6ced6369a4284724b907b728a1f0ee806f |
-| backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql | ee91197797d23ad102ba14ed923b7bc166a868bd080c9bca64a26c9c0d4b5cab |
+| backend/tests/test_r105c129_readonly_sql.py | 74eb15ea9962fb53497359bb16898f10b381509afa6f5caedd9eb67b08a33dc7 |
+| backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql | b014ae83a9ddf6efe73db7c01749311908ecdaa5a70a2949dd1c22a4730a905a |
+| backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql | 8e76ad40ad92795f96ce88c5f85d2e22a6fb4dbb325dde1409362997725178fd |
 
 This manifest intentionally does not contain its own hash.
 
@@ -30,7 +30,7 @@ This manifest intentionally does not contain its own hash.
 - Focused local regressions: 52 passed across V2.3 read-boundary, R105C129 candidate, and M42540 compatibility tests.
 - Python compilation: PASS for modified Python modules/tests.
 - git diff --check: PASS.
-- PostgreSQL 18 apply/inverse/reapply: first new-SHA run failed at schema CREATE preflight. A disposable-CI-only grant-revoke-readback correction is published; the follow-up PG18 run remains queued. The local environment has no disposable PG18.
+- PostgreSQL 18 apply/inverse/reapply: first new-SHA run failed at schema CREATE preflight. The follow-up run reached R105C157_PREDECESSOR_DRIFT because the CI fixture has the exact synthetic owner name, unlike Oracle. The candidate now accepts only the owner bound to the authenticated CI or operational profile; the next PG18 run is pending. The local environment has no disposable PG18.
 - R105C157 CI identity correction: the disposable PostgreSQL service was observed at exact server address 172.18.0.2; candidate CI gates this address only. The Oracle profile remains restricted to local socket/loopback and port 5433.
 - Workflow YAML parser: not run; PyYAML is absent. Workflow changes were reviewed but not parser-validated.
 - Oracle reads, SQL, ACL updates, deployment, restart, backup/restore: not run.
