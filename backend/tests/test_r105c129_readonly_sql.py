@@ -58,6 +58,10 @@ def test_r105c157_operational_apply_and_rollback_are_digest_and_identity_gated()
     expected_owner = "expected_actor_owner := CASE WHEN approved_ci THEN 'frcaixinha_pg18_v23_owner_ci' ELSE 'frc_ai_v23_owner' END"
     assert expected_owner in apply
     assert expected_owner in rollback
+    assert "R105C157_POSTCONDITION_BODY_DRIFT:%" in apply
+    assert "R105C157_ROLLBACK_POSTCONDITION_BODY_DRIFT:%" in rollback
+    assert "R105C157_POSTCONDITION_ACL_DRIFT" in apply
+    assert "R105C157_ROLLBACK_POSTCONDITION_ACL_DRIFT" in rollback
 
 
 def test_r105c157_candidates_do_not_change_acl_or_create_parallel_financial_objects():
