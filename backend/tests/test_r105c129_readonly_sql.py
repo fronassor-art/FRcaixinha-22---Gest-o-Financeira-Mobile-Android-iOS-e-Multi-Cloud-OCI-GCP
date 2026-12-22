@@ -55,7 +55,7 @@ def test_r105c157_operational_apply_and_rollback_are_digest_and_identity_gated()
     assert "f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c" in rollback
     assert "FOR SHARE OF s,u,t,m;" in apply
     assert "FOR SHARE OF s,u,t,m;" in rollback
-    assert "END$function$;" in rollback
+    assert "END $function$;" in rollback
     expected_owner = "expected_actor_owner := CASE WHEN approved_ci THEN 'frcaixinha_pg18_v23_owner_ci' ELSE 'frc_ai_v23_owner' END"
     assert expected_owner in apply
     assert expected_owner in rollback

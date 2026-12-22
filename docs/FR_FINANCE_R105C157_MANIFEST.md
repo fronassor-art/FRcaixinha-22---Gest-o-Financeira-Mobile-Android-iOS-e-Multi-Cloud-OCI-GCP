@@ -21,16 +21,16 @@ The read branch avoids row locks only when the SQL transaction is already READ O
 | backend/tests/test_r105c98_v23_read_boundary.py | 0910d5bb3e6f365d31fd9d94468d439ce54cb4a46565b165c253df70996f69c1 |
 | backend/tests/test_r105c129_readonly_sql.py | 8a75600e4c2e10e086bda08f809edfb770c4d3dbfbb61c2cdd6b41b5f1e6088d |
 | backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql | 4415aa3adbe56761fb060af5adb3d2320a7d24b4c3298da7474a66e1786e919e |
-| backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql | 08e9d20a03c4d4ed6a8542765e92162aa9cd59bebecf24049018ffb48ce36b0d |
+| backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql | 5c649bc71d9f91a3b0692ad1236c47be22de5225eceba9e4f9a29fdd4c00aab5 |
 
 This manifest intentionally does not contain its own hash.
 
 ## Validation actually run
 
-- Focused local regressions: 52 passed across V2.3 read-boundary, R105C129 candidate, and M42540 compatibility tests.
+- Focused local regressions: the pre-edit committed tree had 52 passed. After the rollback whitespace and pin edits, 51 passed and 1 failed because M42540 compares the modified candidate to the immutable current HEAD blob; that mismatch is expected until the source-only change is committed and must be rerun on the resulting SHA.
 - Python compilation: PASS for modified Python modules/tests.
 - git diff --check: PASS.
-- PostgreSQL 18 apply/inverse/reapply: run 50979406737 exposed a trailing newline in the rollback body (digest e7a196c349655c413827ec384a9af0acadb2ad7a369dc45a93f9f48e824de9b2 instead of predecessor f714...). The terminator was corrected; a line-range edit then removed the outer DO closing, detected by the next PG18 run and restored. The branch now has the close and exact predecessor digest check; the next PG18 run is pending.
+- PostgreSQL 18: Push 50982075083 and PR run 50982088325 on 51d5703c36f7ebca28ad92fb4364c8e5a86700ea failed at the rollback body postcondition (observed c2ac179cc048f6fe48277bfd79e76fb00c2a6decc9d5fcb4c95896a6ae2f60db, expected predecessor f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c), before the HTTP read harness. The candidate now preserves the predecessor trailing space after END and updates its manifest pin; PG18 re-execution remains pending.
 - R105C157 CI identity correction: the disposable PostgreSQL service was observed at exact server address 172.18.0.2; candidate CI gates this address only. The Oracle profile remains restricted to local socket/loopback and port 5433.
 - Workflow YAML parser: not run; PyYAML is absent. Workflow changes were reviewed but not parser-validated.
 - Oracle reads, SQL, ACL updates, deployment, restart, backup/restore: not run.
