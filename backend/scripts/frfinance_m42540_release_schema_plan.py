@@ -56,8 +56,8 @@ MEMBER_CONTRACT_CANDIDATES = {
 READONLY_AUTH_CANDIDATE = "backend/migrations/candidates/r105c129_v23_readonly_auth.sql"
 READONLY_AUTH_CANDIDATE_SHA256 = "cef1ea86544c9cbea21887e2107ceb36f24cf2b94457fe5600d82c99f9ed5da0"
 READONLY_AUTH_OPERATIONAL_CANDIDATES = {
-    "backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql": "0844fb53634acc514848a694d530333b7f3867ad4efd59a16dfa78f6b11a2993",
-    "backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql": "6def0cba07346361ed54543d8519e88ff88b13847b1f06b36ab4dfec818e9037",
+    "backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql": "4415aa3adbe56761fb060af5adb3d2320a7d24b4c3298da7474a66e1786e919e",
+    "backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql": "08e9d20a03c4d4ed6a8542765e92162aa9cd59bebecf24049018ffb48ce36b0d",
 }
 
 

@@ -50,8 +50,8 @@ def test_r105c157_operational_apply_and_rollback_are_digest_and_identity_gated()
             "search_path=pg_catalog, pg_temp", "inet_server_addr()=inet '172.18.0.2'",
         ))
     assert "f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c" in apply
-    assert "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695" in apply
-    assert "d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695" in rollback
+    assert "a2e1b0e63ede8d93c15df7be99d6af9de397e665cb41325891b94a24bc383d61" in apply
+    assert "a2e1b0e63ede8d93c15df7be99d6af9de397e665cb41325891b94a24bc383d61" in rollback
     assert "f714bbf0a96e356162c49d11c35da847ed62015c402263548b0724160d60fc8c" in rollback
     assert "FOR SHARE OF s,u,t,m;" in apply
     assert "FOR SHARE OF s,u,t,m;" in rollback

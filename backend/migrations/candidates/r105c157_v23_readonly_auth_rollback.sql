@@ -40,7 +40,7 @@ BEGIN
  THEN RAISE EXCEPTION 'R105C157_ROLLBACK_ACL_PREFLIGHT'; END IF;
  IF actor_owner<>expected_actor_owner OR NOT old_definer
     OR old_config IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp']::text[]
-    OR encode(public.digest(convert_to(body,'UTF8'),'sha256'),'hex')<>'d6269f4732fce1b70857fbef299070f7650e537da35d3dd182892e45812b9695'
+    OR encode(public.digest(convert_to(body,'UTF8'),'sha256'),'hex')<>'a2e1b0e63ede8d93c15df7be99d6af9de397e665cb41325891b94a24bc383d61'
  THEN RAISE EXCEPTION 'R105C157_ROLLBACK_SUCCESSOR_DRIFT'; END IF;
  EXECUTE $ddl$
 CREATE OR REPLACE FUNCTION public.fr_v23_actor(p_token text,p_tenant uuid,p_admin boolean)
