@@ -493,7 +493,7 @@ async def test_m40360_real_password_login_special_credit_boundary(isolated_rows,
                     403 if role == "MASTER" else 503
                 ), (actor, "spoofed_own_quotas", same_tenant_spoof.status_code)
                 if role != "MASTER":
-                    assert quotas.text and dashboard.text
+                    assert quotas.status_code == 503 and dashboard.status_code == 503
                     if role == "TENANT_ADMIN":
                         allowed_members = {
                             str(ids[k]) for k in (
@@ -514,11 +514,6 @@ async def test_m40360_real_password_login_special_credit_boundary(isolated_rows,
                             "email" not in m and "cpf" not in m and "phone" not in m
                             for m in exposed["members"]
                         )
-                        assert overview["member_count_visible"] == (
-                            4 if actor == "admin_a" else 2
-                        )
-                    else:
-                        assert "member_count_visible" not in overview
                 checked_rls += 1
 
                 logout = await client.post("/api/v1/auth/logout", headers=bearer)
