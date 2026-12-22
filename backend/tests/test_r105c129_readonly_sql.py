@@ -77,3 +77,18 @@ def test_r105c157_inventory_pins_both_candidates_as_non_applicable():
     assert plan.readonly_auth_operational_inventory(tracked={}) == []
     with pytest.raises(plan.PlanDenied, match="M42540_R105C157_CANDIDATE_SET"):
         plan.readonly_auth_operational_inventory(tracked={next(iter(plan.READONLY_AUTH_OPERATIONAL_CANDIDATES)): "partial"})
+
+
+def test_r105c157_workflow_limits_schema_create_to_candidate_apply_and_revokes_before_http_suite():
+    workflow = Path(".github/workflows/validacao-atualizacao.yml").read_text()
+    marker = "# R105C157: the candidate owner needs schema CREATE only while"
+    assert marker in workflow
+    segment = workflow[workflow.index(marker):]
+    grant = "GRANT CREATE ON SCHEMA public TO frcaixinha_pg18_v23_owner_ci"
+    revoke = "REVOKE CREATE ON SCHEMA public FROM frcaixinha_pg18_v23_owner_ci"
+    assert "R105C157_TEMP_CREATE_REVOKE_FAILED" in segment
+    apply = r"\i backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql"
+    rollback = r"\i backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql"
+    assert segment.index(grant) < segment.index("SET ROLE frcaixinha_pg18_v23_owner_ci")
+    assert segment.index(apply) < segment.index(rollback) < segment.rindex(apply)
+    assert segment.rindex(apply) < segment.rindex(revoke) < segment.index("PYTHONPATH=backend python -B backend/tests/m41320_product_pg18_ci.py")

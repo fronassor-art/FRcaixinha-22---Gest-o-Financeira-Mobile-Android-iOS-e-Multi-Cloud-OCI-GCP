@@ -2283,9 +2283,11 @@ jobs:
           END $verify$;
           COMMIT;
           M42876_SQL
-          # R105C157: execute the exact guarded apply, inverse, and reapply
-          # candidates only inside the disposable PG18 service after the owner
-          # profile is established. No Oracle connection is configured here.
+          # R105C157: the candidate owner needs schema CREATE only while
+          # replacing its own function in this disposable service. M42876
+          # proves CREATE is absent before this temporary grant. Revoke it
+          # immediately after the exact apply, inverse, and reapply.
+          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -c "GRANT CREATE ON SCHEMA public TO frcaixinha_pg18_v23_owner_ci"
           PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 <<'R105C157_SQL'
           SET ROLE frcaixinha_pg18_v23_owner_ci;
           \i backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql
@@ -2293,6 +2295,8 @@ jobs:
           \i backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql
           RESET ROLE;
           R105C157_SQL
+          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -c "REVOKE CREATE ON SCHEMA public FROM frcaixinha_pg18_v23_owner_ci"
+          PGOPTIONS='-c frfinance.m41320_ci=DISPOSABLE_ONLY' psql -X -v ON_ERROR_STOP=1 -c "DO \$block\$ BEGIN IF has_schema_privilege('frcaixinha_pg18_v23_owner_ci','public','CREATE') THEN RAISE EXCEPTION 'R105C157_TEMP_CREATE_REVOKE_FAILED'; END IF; END \$block\$"
           PYTHONPATH=backend python -B backend/tests/m41320_product_pg18_ci.py
           echo 'M42876_EXISTING_HTTP_SUITE_NON_SUPER_OWNER=PASS'
 
