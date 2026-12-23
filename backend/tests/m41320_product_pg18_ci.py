@@ -1390,6 +1390,16 @@ async def main():
                 assert before.status_code==200 and before.json()["items"]==[] and before.json()["summary"] is None
                 assert (await client.post(ap+f"/cycles/{nc}/admissions",json=dict(membership_id=str(mid),joined="2027-01-10",quotas=2),headers=mh)).status_code==403
                 assert (await client.get(ap+"/cycles",headers=mh)).json()["items"][0]["membership_state"]=="CONSENTED"
+                admitted_actor=await owner.fetchval("SELECT public.fr_v23_actor($1,$2,true)",admin_raw,new_tenant)
+                assert admitted_actor==new_admin, "M41410_ADMIN_ACTOR_SCOPE"
+                write_acl=await owner.fetchval("SELECT has_function_privilege($1,$2,$3)","frcaixinha_pg18_app","public.fr_v23_admit(text,uuid,uuid,uuid,date,integer)","EXECUTE")
+                assert write_acl is True, "M41410_ADMISSION_FUNCTION_ACL"
+                admin_gate=await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.tenants t JOIN public.users u ON u.id=t.admin_user_id JOIN public.memberships m ON m.tenant_id=t.id AND m.user_id=u.id WHERE t.id=$1 AND t.admin_user_id=$2 AND t.status=$3 AND u.status=$4 AND NOT u.is_master AND m.role=$5 AND m.status=$6)",new_tenant,admitted_actor,"ATIVO","ACTIVE","TENANT_ADMIN","ATIVA")
+                assert admin_gate is True, "M41410_ADMIN_MEMBERSHIP_GATE"
+                acceptance_gate=await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.memberships m JOIN public.contract_acceptances x ON x.user_id=m.user_id AND x.tenant_id=m.tenant_id WHERE m.id=$1 AND m.tenant_id=$2 AND m.role=$3 AND m.status=$4 AND m.joined_at<=$5 AND x.document_id=$6)",mid,new_tenant,"TENANT_MEMBER","ATIVA",date(2027,1,10),doc_b)
+                assert acceptance_gate is True, "M41410_MEMBER_ACCEPTANCE_GATE"
+                consent_gate=await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.fr_v23_member_consent c WHERE c.cycle_id=$1 AND c.membership_id=$2 AND c.actor=$3 AND c.policy_hash=$4 AND c.joined=$5 AND c.quotas=2)",nc,mid,person,digest,date(2027,1,10))
+                assert consent_gate is True, "M41410_CYCLE_CONSENT_GATE"
                 admitted=await client.post(ap+f"/cycles/{nc}/admissions",json=dict(membership_id=str(mid),joined="2027-01-10",quotas=2),headers=ah)
                 assert admitted.status_code==200,admitted.text
                 assert admitted.json()["obligations"]==11
