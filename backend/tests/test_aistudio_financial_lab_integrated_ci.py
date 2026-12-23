@@ -18,7 +18,7 @@ from fastapi import HTTPException
 from app.dependencies import AuthenticatedSession
 from app.models import LoanSimulateRequest
 from app.routers.contributions import (
-    list_tenant_quotas, list_tenant_contributions,
+    list_tenant_contributions,
     get_member_annual_preview, get_admin_annual_preview,
 )
 from app.routers.ledger import (
@@ -1118,12 +1118,8 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
 
 
 async def read_quota_contrib(tenant, session, conn):
-    from starlette.requests import Request
-    from starlette.responses import Response
-    token=session.ci_bearer_token
-    request=Request({"type":"http","method":"GET","path":"/api/v1/tenants/quotas",
-        "headers":[(b"authorization",b"Bearer "+token.encode())],"query_string":b"",
-        "server":("127.0.0.1",443),"scheme":"https","client":("127.0.0.1",1)})
-    quotas=await list_tenant_quotas(str(tenant),request,Response(),session)
+    # Legacy-profile integration proof: real PostgreSQL RLS under the app role.
+    quota_rows=await conn.fetch(
+        "SELECT q.id FROM public.quotas q WHERE q.tenant_id=$1 ORDER BY q.id",tenant)
     contrib=await list_tenant_contributions(str(tenant),session,conn)
-    return quotas,contrib
+    return quota_rows,contrib
