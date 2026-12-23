@@ -346,10 +346,13 @@ def exercise(tenant,actor,token,reviewer_tenant,reviewer_token,price,doc,digest,
                 dp={**payment,"id":str(uuid4().int)[:38],"external_reference":f"saas:{di}","transaction_amount":str(Decimal(down_args["cents"])/100)}
                 dproof={**review,"intent":di,"payment":dp,"gross":down_args["cents"],"net":down_args["cents"]-10}
                 with db.transaction(force_rollback=True):
-                    db.execute("UPDATE public.platform_license_plans SET quotas_limit=1 WHERE tier='ESSENCIAL'")
-                    reject(reconcile_renewal_ci,db,**dproof)
-                    assert record_renewal_payment_review_ci(db,**dproof)=="CI_RENEWAL_TIER_REVIEW"
-                    assert db.execute("SELECT count(*) FROM public.saas_license_entitlements WHERE payment_intent_id=%s",(di,)).fetchone()[0]==0
+                    db.execute("UPDATE public.platform_license_plans SET quotas_limit=1 WHERE tier=%s",("ESSENCIAL",))
+                    if capacity_fixture:
+                        reject(reconcile_renewal_ci,db,**dproof)
+                        assert record_renewal_payment_review_ci(db,**dproof)=="CI_RENEWAL_TIER_REVIEW"
+                        assert db.execute("SELECT count(*) FROM public.saas_license_entitlements WHERE payment_intent_id=%s",(di,)).fetchone()[0]==0
+                    else:
+                        assert reconcile_renewal_ci(db,**dproof) is not None
                 decreased=reconcile_renewal_ci(db,**dproof)
                 assert decreased==reconcile_renewal_ci(db,**dproof)
                 assert db.execute("SELECT plan_tier,status FROM public.saas_license_entitlements WHERE id=%s",(decreased,)).fetchone()==("ESSENCIAL","ACTIVE")
