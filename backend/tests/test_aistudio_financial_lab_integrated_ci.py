@@ -302,14 +302,15 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
 
         async def as_actor(name,side,role,fn):
             tenant=tenant_specs[side][0] if side else None
-            s=AuthenticatedSession(str(ids[name]),role,
-                str(tenant) if tenant else None,
+            s=AuthenticatedSession(str(ids[name]),role,str(tenant) if tenant else None,
                 "fictional@example.invalid","PESSOA FICTICIA",role=="MASTER")
+            token=uuid.uuid4().hex
+            await admin.execute("INSERT INTO public.sessions(token_hash,user_id,active_role,active_tenant_id,expires_at) VALUES(encode(public.digest($1,'sha256'),'hex'),$2,$3,$4,now()+interval '10 minutes')",token,ids[name],role,tenant)
+            s.ci_bearer_token=token
             async with app.transaction():
                 await app.execute("SELECT set_config('app.current_user_id',$1,true)",str(ids[name]))
                 await app.execute("SELECT set_config('app.current_role',$1,true)",role)
-                await app.execute("SELECT set_config('app.current_tenant_id',$1,true)",
-                                  str(tenant) if tenant else "")
+                await app.execute("SELECT set_config('app.current_tenant_id',$1,true)",str(tenant) if tenant else "")
                 return await fn(s,app)
         # Contribuições e cotas consultadas pela aplicação usando RLS real.
         quotas_a,contrib_a=await as_actor("admin_a","a","TENANT_ADMIN",
@@ -1105,6 +1106,12 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
 
 
 async def read_quota_contrib(tenant, session, conn):
-    quotas=await list_tenant_quotas(str(tenant),session,conn)
+    from starlette.requests import Request
+    from starlette.responses import Response
+    token=session.ci_bearer_token
+    request=Request({"type":"http","method":"GET","path":"/api/v1/tenants/quotas",
+        "headers":[(b"authorization",b"Bearer "+token.encode())],"query_string":b"",
+        "server":("127.0.0.1",443),"scheme":"https","client":("127.0.0.1",1)})
+    quotas=await list_tenant_quotas(str(tenant),request,Response(),session)
     contrib=await list_tenant_contributions(str(tenant),session,conn)
     return quotas,contrib

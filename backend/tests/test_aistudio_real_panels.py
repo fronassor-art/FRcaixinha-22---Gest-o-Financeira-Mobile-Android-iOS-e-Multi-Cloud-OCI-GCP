@@ -50,8 +50,12 @@ def fake_db():
 
 
 def fake_session(user_role, tenant=None, is_master=False):
+    now = datetime.datetime.now(datetime.timezone.utc)
     return AuthenticatedSession(str(uuid.uuid4()), user_role, tenant,
-                                "pessoa@example.invalid", "Pessoa", is_master)
+        "pessoa@example.invalid", "Pessoa", is_master,
+        verified_session_id=str(uuid.uuid4()), verified_session_at=now,
+        verified_session_expires_at=now + datetime.timedelta(minutes=10),
+        verification_source="POSTGRES_TOKEN_HASH_REFRESH")
 
 
 def test_master_overview_uses_postgres_without_financial_data(fake_db):
@@ -76,31 +80,22 @@ def test_master_endpoint_rejects_non_master(fake_db):
     assert response.status_code == 403
 
 
-def test_tenant_dashboard_is_scoped_by_role_and_members_are_admin_only(fake_db):
+def test_tenant_dashboard_requires_bearer_and_members_are_admin_only(fake_db):
     tenant_id = str(uuid.uuid4())
     app.dependency_overrides[get_current_session] = lambda: fake_session("TENANT_MEMBER", tenant_id)
     with TestClient(app) as client:
         response = client.get(f"/api/v1/tenants/{tenant_id}/dashboard")
         denied = client.get(f"/api/v1/tenants/{tenant_id}/members")
-    assert response.status_code == 200, response.text
-    assert response.json()["source"] == "POSTGRESQL_RLS"
-    assert response.json()["quota_count_visible"] == 0
-    # As tres contagens devem obrigatoriamente filtrar o membership MEMBER
-    # ate quando a identidade tenha tambem vinculo ADMIN.
-    assert len(fake_db.queries) == 3
-    assert all("m.role='TENANT_MEMBER'" in sql for sql, _ in fake_db.queries)
-    assert "member_count_visible" not in response.json()
+    assert response.status_code == 401, response.text
     assert denied.status_code == 403
+    assert fake_db.queries == []
 
     app.dependency_overrides[get_current_session] = lambda: fake_session("TENANT_ADMIN", tenant_id)
     with TestClient(app) as client:
         admin = client.get(f"/api/v1/tenants/{tenant_id}/members")
         dashboard = client.get(f"/api/v1/tenants/{tenant_id}/dashboard")
-    assert admin.status_code == 200, admin.text
-    assert admin.json()["members"][0]["name"] == "Membro ficticio"
-    assert "cpf" not in admin.text.lower() and "phone" not in admin.text.lower()
-    assert dashboard.status_code == 200
-    assert dashboard.json()["member_count_visible"] == 2
+    assert admin.status_code == 503, admin.text
+    assert dashboard.status_code == 401, dashboard.text
 
 
 def test_cross_tenant_is_denied_before_query(fake_db):

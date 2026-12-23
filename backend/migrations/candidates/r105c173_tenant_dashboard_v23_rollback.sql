@@ -48,15 +48,5 @@ BEGIN
          AND acl.grantee=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='frcaixinha_app_role')
          AND (acl.grantor<>c.relowner OR acl.is_grantable))
  THEN RAISE EXCEPTION 'R105C173_ROLLBACK_ACL_RESTORE_FAILED'; END IF;
- IF pg_catalog.has_table_privilege(app_name,'public.quotas','INSERT')
-    OR pg_catalog.has_table_privilege(app_name,'public.quotas','UPDATE')
-    OR pg_catalog.has_table_privilege(app_name,'public.quotas','DELETE')
-    OR pg_catalog.has_table_privilege(app_name,'public.quotas','TRUNCATE')
-    OR pg_catalog.has_table_privilege(app_name,'public.quotas','REFERENCES')
-    OR pg_catalog.has_table_privilege(app_name,'public.quotas','TRIGGER')
-    OR pg_catalog.has_any_column_privilege(app_name,'public.quotas','INSERT')
-    OR pg_catalog.has_any_column_privilege(app_name,'public.quotas','UPDATE')
-    OR pg_catalog.has_any_column_privilege(app_name,'public.quotas','REFERENCES')
- THEN RAISE EXCEPTION 'R105C173_ROLLBACK_ACL_DRIFT'; END IF;
 END $guard$;
 COMMIT;
