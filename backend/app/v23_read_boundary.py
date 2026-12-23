@@ -106,6 +106,7 @@ BEGIN
  RAISE EXCEPTION 'denied' USING ERRCODE='42501';
 END"""
 EXPECTED_R105C173_DASHBOARD_SOURCE_SHA256 = hashlib.sha256(DASHBOARD_PROSRC.encode("utf-8")).hexdigest()
+EXPECTED_R105C173_DASHBOARD_DEFINITION_SHA256 = "311ac8cd7aa719376cf71fe69070311461f0697a811fd9efd99552625a8926b5"
 DASHBOARD_DEFINITIONS = frozenset({DASHBOARD_SIGNATURE})
 QUOTA_DIRECTORY_SIGNATURE = "fr_v23_quota_directory(text,uuid)"
 QUOTA_DIRECTORY_PROSRC = """DECLARE a uuid; r text; result jsonb; item_count bigint;
@@ -135,6 +136,7 @@ BEGIN
   'role',r,'items',result);
 END"""
 EXPECTED_R105C174_QUOTA_SOURCE_SHA256 = hashlib.sha256(QUOTA_DIRECTORY_PROSRC.encode("utf-8")).hexdigest()
+EXPECTED_R105C174_QUOTA_DEFINITION_SHA256 = "3b9c214333e7e0a17ff11bf099265703b1330c1367c246f003a6da1bbee18805"
 OWN_CONTRACTS_SIGNATURE = "fr_v23_own_contracts(text,uuid)"
 OWN_CONTRACTS_PROSRC = """DECLARE a uuid; r text; result jsonb;
 BEGIN
@@ -163,6 +165,7 @@ BEGIN
  RETURN jsonb_build_object('source','POSTGRESQL_RLS','tenant_id',p_tenant,'contracts',result);
 END"""
 EXPECTED_R105C174_CONTRACTS_SOURCE_SHA256 = hashlib.sha256(OWN_CONTRACTS_PROSRC.encode("utf-8")).hexdigest()
+EXPECTED_R105C174_CONTRACTS_DEFINITION_SHA256 = "25c9248c38c2f142e9338dce820c52c9e05bb4853704adb739e6c4fa2b91d4bd"
 R105C174_READ_EXECUTE = frozenset({QUOTA_DIRECTORY_SIGNATURE, OWN_CONTRACTS_SIGNATURE})
 
 # R105C129 pg_get_functiondef() digest of the exact actor successor. The
@@ -425,7 +428,7 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
                         or hashlib.sha256(source.encode("utf-8")).hexdigest()
                         != EXPECTED_R105C173_DASHBOARD_SOURCE_SHA256):
                     raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
-                digest = definition_digest
+                digest = EXPECTED_R105C173_DASHBOARD_DEFINITION_SHA256
             if signature in R105C174_READ_EXECUTE:
                 source = row.get("source")
                 expected_source = (EXPECTED_R105C174_QUOTA_SOURCE_SHA256
@@ -434,7 +437,9 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
                 if (type(source) is not str or row.get("language_name") != "plpgsql"
                         or hashlib.sha256(source.encode("utf-8")).hexdigest() != expected_source):
                     raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
-                digest = definition_digest
+                digest = (EXPECTED_R105C174_QUOTA_DEFINITION_SHA256
+                          if signature == QUOTA_DIRECTORY_SIGNATURE
+                          else EXPECTED_R105C174_CONTRACTS_DEFINITION_SHA256)
             accepted_digests = {digest}
             exact_r105c129_actor = (
                 signature == _R105C129_ACTOR_SIGNATURE

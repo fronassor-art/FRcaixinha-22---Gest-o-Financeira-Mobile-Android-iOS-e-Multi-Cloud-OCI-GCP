@@ -384,10 +384,17 @@ def test_r105c173_dashboard_definition_is_source_pinned_and_metadata_attested(mo
     dashboard_row = next(row for row in rows if row["signature"].endswith(dashboard))
     dashboard_row["source"] = boundary.DASHBOARD_PROSRC
     dashboard_row["language_name"] = "plpgsql"
-    boundary.verify_v23_catalog_rows(rows)
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(rows)
     dashboard_row["source"] += "\n-- drift"
     with pytest.raises(boundary.V23ReadAttestationError):
         boundary.verify_v23_catalog_rows(rows)
+
+
+def test_r105c173_c174_pg18_function_definition_digests_are_fixed():
+    assert boundary.EXPECTED_R105C173_DASHBOARD_DEFINITION_SHA256 == "311ac8cd7aa719376cf71fe69070311461f0697a811fd9efd99552625a8926b5"
+    assert boundary.EXPECTED_R105C174_QUOTA_DEFINITION_SHA256 == "3b9c214333e7e0a17ff11bf099265703b1330c1367c246f003a6da1bbee18805"
+    assert boundary.EXPECTED_R105C174_CONTRACTS_DEFINITION_SHA256 == "25c9248c38c2f142e9338dce820c52c9e05bb4853704adb739e6c4fa2b91d4bd"
 
 
 def test_r105c173_quota_acl_profile_allows_select_only():

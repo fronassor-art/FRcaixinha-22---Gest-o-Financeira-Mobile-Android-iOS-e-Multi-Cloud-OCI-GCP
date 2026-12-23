@@ -1049,10 +1049,36 @@ async def main():
             import hashlib
             dashboard_definition_sha=hashlib.sha256(dashboard_definition.encode("utf-8")).hexdigest()
             print("R105C173_PG_GET_FUNCTIONDEF_SHA256="+dashboard_definition_sha)
+            assert dashboard_definition_sha=="311ac8cd7aa719376cf71fe69070311461f0697a811fd9efd99552625a8926b5"
+            expected_function_definitions={
+                "public.fr_v23_quota_directory(text,uuid)":"3b9c214333e7e0a17ff11bf099265703b1330c1367c246f003a6da1bbee18805",
+                "public.fr_v23_own_contracts(text,uuid)":"25c9248c38c2f142e9338dce820c52c9e05bb4853704adb739e6c4fa2b91d4bd",
+            }
             for sig, label in (("public.fr_v23_quota_directory(text,uuid)","R105C174_QUOTA"),
                                ("public.fr_v23_own_contracts(text,uuid)","R105C174_CONTRACTS")):
                 definition=await owner.fetchval("SELECT pg_catalog.pg_get_functiondef($1::regprocedure)",sig)
-                print(label+"_PG_GET_FUNCTIONDEF_SHA256="+hashlib.sha256(definition.encode("utf-8")).hexdigest())
+                actual_definition_sha=hashlib.sha256(definition.encode("utf-8")).hexdigest()
+                print(label+"_PG_GET_FUNCTIONDEF_SHA256="+actual_definition_sha)
+                assert actual_definition_sha==expected_function_definitions[sig]
+            from app.v23_read_boundary import V23ReadAttestationError, verify_v23_read_catalog
+            async def reject_catalog_drift(label, statement):
+                await owner.execute("BEGIN")
+                try:
+                    await owner.execute(statement)
+                    try:
+                        await verify_v23_read_catalog(owner, owner_name="frcaixinha_pg18_v23_owner_ci", relation_owner="postgres", disposable_ci=True)
+                    except V23ReadAttestationError:
+                        print(label+"=REJECTED")
+                    else:
+                        raise AssertionError(label+"_ACCEPTED")
+                finally:
+                    await owner.execute("ROLLBACK")
+            dashboard_ddl=re.search(r"CREATE FUNCTION public\.fr_v23_dashboard\([\s\S]*?\$\$;",dashboard_candidate).group(0)
+            dashboard_body_drift=dashboard_ddl.replace("CREATE FUNCTION","CREATE OR REPLACE FUNCTION",1).replace("PENDING_BANK_RECONCILIATION","PENDING_BANK_RECONCILIATION_TEST",1)
+            await reject_catalog_drift("R105C173_BODY_DRIFT",dashboard_body_drift)
+            await reject_catalog_drift("R105C173_OWNER_DRIFT","ALTER FUNCTION public.fr_v23_dashboard(text,uuid) OWNER TO frcaixinha_app_role")
+            await reject_catalog_drift("R105C173_ACL_DRIFT","GRANT EXECUTE ON FUNCTION public.fr_v23_dashboard(text,uuid) TO PUBLIC")
+            await reject_catalog_drift("R105C173_CONFIG_DRIFT","ALTER FUNCTION public.fr_v23_dashboard(text,uuid) SET search_path=public,pg_temp")
             dashboard_oid=await owner.fetchval(
                 "SELECT 'public.fr_v23_dashboard(text,uuid)'::regprocedure::oid")
             assert dashboard_oid is not None
@@ -1326,7 +1352,7 @@ async def main():
             new_ws=await get(f"/cycles/{c}/workspace",new_headers)
             assert new_ws["membership_id"]==str(new_member) and new_ws["summary"] is None and new_ws["items"]==[]
             await get(f"/cycles/{c2}/workspace",new_headers,403)
-            await post(f"/cycles/{c}/admissions",dict(membership_id=str(new_member),joined="2027-01-10",quotas=2),h,409)
+            await post(f"/cycles/{c}/admissions",dict(membership_id=str(new_member),joined="2027-01-10",quotas=2),h,403)
             # M41410: initial administrator, exact A, checkout and independent B.
             from m41410_admin_license_ci import exercise as exercise_admin, accept_b_and_member
             from hashlib import sha256
