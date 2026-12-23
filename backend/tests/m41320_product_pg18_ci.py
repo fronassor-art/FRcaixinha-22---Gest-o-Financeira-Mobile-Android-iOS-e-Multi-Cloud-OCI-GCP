@@ -1400,6 +1400,16 @@ async def main():
                 assert acceptance_gate is True, "M41410_MEMBER_ACCEPTANCE_GATE"
                 consent_gate=await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.fr_v23_member_consent c WHERE c.cycle_id=$1 AND c.membership_id=$2 AND c.actor=$3 AND c.policy_hash=$4 AND c.joined=$5 AND c.quotas=2)",nc,mid,person,digest,date(2027,1,10))
                 assert consent_gate is True, "M41410_CYCLE_CONSENT_GATE"
+                probe_tx=owner.transaction()
+                await probe_tx.start()
+                try:
+                    try:
+                        await owner.fetchval("SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6)",admin_raw,new_tenant,nc,mid,date(2027,1,10),2)
+                        print("M41410_ADMISSION_FUNCTION_PROBE=SUCCEEDED_ROLLBACK_ONLY")
+                    except asyncpg.PostgresError as exc:
+                        print("M41410_ADMISSION_FUNCTION_PROBE="+str(exc.sqlstate)+":"+str(exc).replace("\n"," ")[:180])
+                finally:
+                    await probe_tx.rollback()
                 admitted=await client.post(ap+f"/cycles/{nc}/admissions",json=dict(membership_id=str(mid),joined="2027-01-10",quotas=2),headers=ah)
                 assert admitted.status_code==200,admitted.text
                 assert admitted.json()["obligations"]==11
