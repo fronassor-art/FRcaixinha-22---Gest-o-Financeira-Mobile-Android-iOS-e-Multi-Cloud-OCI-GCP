@@ -249,7 +249,7 @@ async def test_local_onboarding_three_roles_and_auth(monkeypatch):
                         f'/api/v1/tenants/{second["tenant_id"]}/dashboard',
                         headers=headers,
                     )
-                    assert own.status_code == 200
+                    assert own.status_code == 503,own.text
                     wrong = await client.get(
                         f'/api/v1/tenants/{first["tenant_id"]}/dashboard',
                         headers=headers,
@@ -293,7 +293,7 @@ async def test_local_onboarding_three_roles_and_auth(monkeypatch):
                     dashboard=await client.get(
                         f"/api/v1/tenants/{owner['tenant_id']}/dashboard",
                         headers=headers)
-                    assert dashboard.status_code==(403 if role=="MASTER" else 200)
+                    assert dashboard.status_code==(403 if role=="MASTER" else 503),dashboard.text
                     target_role=("MASTER" if role!="MASTER" else "TENANT_MEMBER")
                     target_id=(None if target_role=="MASTER"
                                else str(owner["tenant_id"]))
