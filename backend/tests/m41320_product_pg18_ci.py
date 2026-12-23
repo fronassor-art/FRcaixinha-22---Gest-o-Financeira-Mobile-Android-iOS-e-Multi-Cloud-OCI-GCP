@@ -956,6 +956,9 @@ async def main():
             assert acl_grant is True
             await owner.execute("DROP TABLE pg_temp.r105c111_acl_probe")
             print("R105C111_ACL_NULL_EMPTY_POPULATED_GRANTOR_GRANTEE_OPTION=PASS")
+            # R105C173 owns the first quota SELECT grant; clear any prior
+            # fixture grant so the candidate receives its declared exact prestate.
+            await owner.execute("REVOKE SELECT ON TABLE public.quotas FROM frcaixinha_pg18_v23_owner_ci")
             # Model the exact R105C173 predecessor quota ACL inside this disposable
             # PG18 fixture. The production candidate rejects every other ACL.
             await owner.execute("REVOKE ALL PRIVILEGES ON TABLE public.quotas FROM frcaixinha_app_role")
