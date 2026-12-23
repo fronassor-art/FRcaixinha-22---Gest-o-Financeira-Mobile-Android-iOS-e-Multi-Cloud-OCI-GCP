@@ -16,6 +16,7 @@ BEGIN
     RAISE EXCEPTION 'R105C175_ROLLBACK_OWNER_MISSING';
   END IF;
   EXECUTE format('REVOKE INSERT ON public.fr_v23_admission, public.contributions FROM %I',v23_name);
+  EXECUTE format('REVOKE EXECUTE ON FUNCTION public.fr_v23_capacity_usage(uuid) FROM %I',v23_name);
   -- Existing V2.3 read ACLs are predecessor state and remain intact.
   IF EXISTS (SELECT 1 FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid JOIN pg_namespace n ON n.oid=c.relnamespace
              WHERE n.nspname='public' AND c.relname='fr_v23_admission' AND p.polname='fr_v23_admit_admission_insert') THEN
