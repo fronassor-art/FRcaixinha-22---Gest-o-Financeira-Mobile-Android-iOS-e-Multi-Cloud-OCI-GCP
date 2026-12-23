@@ -14,7 +14,7 @@ from app.admin_license_onboarding_ci import reconcile_admin_checkout_ci
 from m41400_cycle_identity_ci import connection,reject
 from m41420_onboarding_http_ci import client_for,post,get
 
-def exercise(tenant,actor,token,reviewer_tenant,reviewer_token,price,doc,digest,late):
+def exercise(tenant,actor,token,reviewer_tenant,reviewer_token,price,doc,digest,late,capacity_fixture=True):
     assert all(type(x) is UUID for x in (tenant,actor,reviewer_tenant,price,doc))
     with connection() as db:
         prev,old_intent,old_from,old_end=db.execute(
@@ -330,13 +330,18 @@ def exercise(tenant,actor,token,reviewer_tenant,reviewer_token,price,doc,digest,
                 assert boundary["access"]=="CONTINUITY_ONLY" and boundary["downgrade_offer"]["tier"]=="ESSENCIAL"
                 down=boundary["downgrade_offer"]
                 down_args={**down_args,"price_version":down["price_version"],"cents":down["annual_cents"]}
-                with db.transaction(force_rollback=True):
-                    db.execute("UPDATE public.platform_license_plans SET members_limit=1,quotas_limit=1 WHERE tier='ESSENCIAL'")
-                    # The fixture created two open quotas before this exercise.
+                if capacity_fixture:
+                    with db.transaction(force_rollback=True):
+                        db.execute("UPDATE public.platform_license_plans SET members_limit=1,quotas_limit=1 WHERE tier='ESSENCIAL'")
+                        # The fixture created two open quotas before this exercise.
+                        from app.saas_plan_change_v23_ci import _capacity
+                        assert _capacity(db,tenant)[1]>=2
+                        reject(prepare_renewal_ci,db,**down_args)
+                        assert "downgrade_offer" not in renewal_overview_ci(db,token=token,tenant=tenant)
+                else:
                     from app.saas_plan_change_v23_ci import _capacity
-                    assert _capacity(db,tenant)[1]>=2
-                    reject(prepare_renewal_ci,db,**down_args)
-                    assert "downgrade_offer" not in renewal_overview_ci(db,token=token,tenant=tenant)
+                    assert _capacity(db,tenant)[1]==0
+                    print("R105C102_DOWNGRADE_CAPACITY_CHECK_BLOCKED_NO_QUOTAS=PASS")
                 _,di=prepare_renewal_ci(db,**down_args)
                 dp={**payment,"id":str(uuid4().int)[:38],"external_reference":f"saas:{di}","transaction_amount":str(Decimal(down_args["cents"])/100)}
                 dproof={**review,"intent":di,"payment":dp,"gross":down_args["cents"],"net":down_args["cents"]-10}

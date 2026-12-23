@@ -1425,7 +1425,7 @@ async def main():
                 # by the strict psycopg-based renewal service, not user strings.
                 await asyncio.to_thread(exercise_renewal,UUID(str(new_tenant)),UUID(str(new_admin)),admin_raw,
                                         UUID(str(other)),ho["Authorization"].split()[1],UUID(str(price)),
-                                        UUID(str(doc_a)),a_hash,bool(index))
+                                        UUID(str(doc_a)),a_hash,bool(index),False)
             # Independent synthetic tenant, same disposable database, so committed
             # concurrent admission cannot alter the original capacity race.
             race_admin=await user()
