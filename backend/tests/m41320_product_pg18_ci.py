@@ -1400,23 +1400,25 @@ async def main():
                 assert acceptance_gate is True, "M41410_MEMBER_ACCEPTANCE_GATE"
                 consent_gate=await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.fr_v23_member_consent c WHERE c.cycle_id=$1 AND c.membership_id=$2 AND c.actor=$3 AND c.policy_hash=$4 AND c.joined=$5 AND c.quotas=2)",nc,mid,person,digest,date(2027,1,10))
                 assert consent_gate is True, "M41410_CYCLE_CONSENT_GATE"
+                # The read cut intentionally leaves cycle admission blocked: the
+                # definer writer does not inherit the dashboard owner ACL on quotas.
                 probe_tx=owner.transaction()
                 await probe_tx.start()
                 try:
                     try:
                         await owner.fetchval("SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6)",admin_raw,new_tenant,nc,mid,date(2027,1,10),2)
-                        print("M41410_ADMISSION_FUNCTION_PROBE=SUCCEEDED_ROLLBACK_ONLY")
-                    except asyncpg.PostgresError as exc:
-                        print("M41410_ADMISSION_FUNCTION_PROBE="+str(exc.sqlstate)+":"+str(exc).replace("\n"," ")[:180])
+                    except asyncpg.InsufficientPrivilegeError as exc:
+                        assert "permission denied for table quotas" in str(exc)
+                    else:
+                        raise AssertionError("R105C102_ADMISSION_WRITE_UNEXPECTEDLY_ENABLED")
                 finally:
                     await probe_tx.rollback()
                 admitted=await client.post(ap+f"/cycles/{nc}/admissions",json=dict(membership_id=str(mid),joined="2027-01-10",quotas=2),headers=ah)
-                assert admitted.status_code==200,admitted.text
-                assert admitted.json()["obligations"]==11
+                assert admitted.status_code==403,admitted.text
+                assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=$1 AND membership_id=$2",nc,mid)==0
                 after=await client.get(ap+f"/cycles/{nc}/workspace",headers=mh)
-                assert after.status_code==200 and len(after.json()["items"])==11
-                assert all(x["membership_id"]==str(mid) for x in after.json()["items"])
-                assert after.json()["reserves"] is None
+                assert after.status_code==200 and after.json()["items"]==[] and after.json()["summary"] is None
+                print("R105C102_ADMISSION_WRITE_BLOCKED_NO_FINANCIAL_ROWS=PASS")
                 from m41480_saas_renewal_ci import exercise as exercise_renewal
                 # asyncpg UUID objects can be subclasses of uuid.UUID. At this
                 # trusted fixture boundary normalize to the native UUID expected
