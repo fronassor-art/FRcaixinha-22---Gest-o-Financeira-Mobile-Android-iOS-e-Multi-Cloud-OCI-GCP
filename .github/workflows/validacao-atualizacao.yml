@@ -1889,12 +1889,15 @@ jobs:
              AND c.relrowsecurity AND c.relforcerowsecurity)<>20
            THEN RAISE EXCEPTION 'M42873_RLS_DRIFT'; END IF;
           END $all49$;"""
-          # Existing FastAPI's 25 public SQL entries must resolve to the
-          # assembled functions. This check does not give them EXECUTE.
+          # The historical candidate supplies 25 public signatures. Three newer tenant projections are installed by their own additive candidates and exercised by M42800; keep the inventories explicit here instead of treating them as part of this legacy 49-function assembly.
           contract=runpy.run_path("backend/app/v23_sql_contract.py")["PRODUCT_SQL"]
           public_names={re.search(r"public\.(fr_v23_\w+)\(",q)[1] for q in contract}
-          assert len(contract)==26 and len(public_names)==25 and public_names<=remaining_names
-          public_regs=",".join("'"+signatures[n]+"'" for n in sorted(public_names))
+          additive_names={"fr_v23_dashboard","fr_v23_quota_directory","fr_v23_own_contracts"}
+          historical_names=public_names-additive_names
+          assert len(contract)==29 and len(public_names)==28
+          assert public_names & remaining_names==historical_names and len(historical_names)==25
+          assert public_names-remaining_names==additive_names
+          public_regs=",".join(chr(39)+signatures[n]+chr(39) for n in sorted(historical_names))
           routecheck=f"""DO $routes$ BEGIN
            IF (SELECT count(*) FROM unnest(ARRAY[{public_regs}]) AS q(sig)
              WHERE to_regprocedure(q.sig) IS NOT NULL)<>25
