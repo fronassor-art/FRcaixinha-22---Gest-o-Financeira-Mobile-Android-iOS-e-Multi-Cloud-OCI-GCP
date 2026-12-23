@@ -1263,6 +1263,10 @@ jobs:
       - name: Aplicar projeções autenticadas C173/C174 somente no PG18 descartável
         env:
           PGPASSWORD: ci-test-only
+          PGHOST: 127.0.0.1
+          PGPORT: 5432
+          PGUSER: postgres
+          PGDATABASE: frcaixinha_ci
         run: |
           PGOPTIONS="-c frfinance.m41320_ci=DISPOSABLE_ONLY" psql -X -v ON_ERROR_STOP=1 -f backend/migrations/candidates/r105c173_tenant_dashboard_v23.sql
           PGOPTIONS="-c frfinance.m41320_ci=DISPOSABLE_ONLY" psql -X -v ON_ERROR_STOP=1 -f backend/migrations/candidates/r105c174_quota_directory_v23.sql
