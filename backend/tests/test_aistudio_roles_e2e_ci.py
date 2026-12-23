@@ -211,7 +211,9 @@ async def test_local_onboarding_three_roles_and_auth(monkeypatch):
                         assert own_members.status_code==(200 if role=="TENANT_ADMIN" else 403)
                         overview=await client.get(
                             f"/api/v1/tenants/{selected_tenant}/dashboard",headers=headers)
-                        assert overview.status_code==200
+                        # This PG16 auth/RLS profile intentionally fails closed for V2.3;
+                        # authenticated positive reads run under the PG18 app role in M42915.
+                        assert overview.status_code==503,overview.text
                         if role=="TENANT_MEMBER":
                             assert "member_count_visible" not in overview.json()
                             closing=await client.get(
