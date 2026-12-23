@@ -956,6 +956,18 @@ async def main():
             assert acl_grant is True
             await owner.execute("DROP TABLE pg_temp.r105c111_acl_probe")
             print("R105C111_ACL_NULL_EMPTY_POPULATED_GRANTOR_GRANTEE_OPTION=PASS")
+            # Model the exact R105C173 predecessor quota ACL inside this disposable
+            # PG18 fixture. The production candidate rejects every other ACL.
+            await owner.execute("REVOKE ALL PRIVILEGES ON TABLE public.quotas FROM frcaixinha_app_role")
+            await owner.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.quotas TO frcaixinha_app_role")
+            quota_prestate = await owner.fetch("""
+                SELECT x.privilege_type,x.grantor::regrole::text,x.grantee::regrole::text,x.is_grantable
+                FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) x
+                WHERE n.nspname=$1 AND c.relname=$2 AND x.grantee=$3::regrole
+                ORDER BY x.privilege_type
+            """, "public", "quotas", "frcaixinha_app_role")
+            assert len(quota_prestate)==4 and all(row[3] is False for row in quota_prestate)
             original_acl = await acl_receipt()
             async def quota_acl_receipt():
                 rows = await owner.fetch("""
