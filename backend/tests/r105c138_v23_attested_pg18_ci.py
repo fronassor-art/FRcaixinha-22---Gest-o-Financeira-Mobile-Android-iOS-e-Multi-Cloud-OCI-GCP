@@ -5,7 +5,7 @@ import os
 import asyncpg
 
 from app.v23_read_boundary import (
-    READ_EXECUTE, R105C138_READ_EXECUTE, R105C138_READ_RELATIONS,
+    READ_EXECUTE, R105C138_READ_EXECUTE, R105C138_READ_RELATIONS, DASHBOARD_SIGNATURE,
     _RELATION_ATTESTATION_SQL, v23_relation_diagnostics,
     V23ReadAttestationError, verify_v23_read_catalog,
 )
@@ -42,7 +42,8 @@ async def main():
             "WHERE n.nspname='public' AND p.proname LIKE 'fr_v23_%'"
         )
         assert len(rows) == 50
-        allowed = READ_EXECUTE | {R105C138_READ_EXECUTE}
+        # This rehearsal runs after C173/C174 rollback; their reads are optional in other profiles.
+        allowed = (READ_EXECUTE - {DASHBOARD_SIGNATURE}) | {R105C138_READ_EXECUTE}
         def signature(row):
             return row["name"] + "(" + row["args"].replace(", ", ",") + ")"
         assert {signature(row) for row in rows if signature(row) in allowed} == allowed
