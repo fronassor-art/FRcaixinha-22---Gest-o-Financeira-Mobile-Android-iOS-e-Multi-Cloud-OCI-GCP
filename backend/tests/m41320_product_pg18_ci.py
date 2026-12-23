@@ -1006,6 +1006,9 @@ async def main():
                      "r105c174_quota_directory_v23_rollback.sql").read_text()
             dashboard_candidate_applied=False
             quota_candidate_applied=False
+            admission_candidate_applied=False
+            admission_candidate=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/"r105c175_member_admission_capacity_v23.sql").read_text()
+            admission_reverse=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/"r105c175_member_admission_capacity_v23_rollback.sql").read_text()
             await owner.execute("RESET frfinance.m41320_ci")
             try:
                 await owner.execute(candidate)
@@ -1038,6 +1041,15 @@ async def main():
                     privilege) is True
             await owner.execute(quota_candidate)
             quota_candidate_applied=True
+            await owner.execute(admission_candidate)
+            admission_candidate_applied=True
+            admission_contract=await owner.fetchrow("SELECT pg_get_userbyid(p.proowner) AS owner,p.prosecdef,has_function_privilege('frcaixinha_pg18_app',p.oid,'EXECUTE') AS app_execute FROM pg_proc p WHERE p.oid='public.fr_v23_admit(text,uuid,uuid,uuid,date,integer)'::regprocedure")
+            assert admission_contract["owner"]=="frcaixinha_pg18_v23_owner_ci"
+            assert admission_contract["prosecdef"] is True and admission_contract["app_execute"] is True
+            assert await owner.fetchval("SELECT has_table_privilege('frcaixinha_pg18_app','public.quotas','SELECT')") is False
+            assert await owner.fetchval("SELECT has_table_privilege('frcaixinha_pg18_v23_owner_ci','public.quotas','SELECT')") is True
+            assert await owner.fetchval("SELECT has_table_privilege('frcaixinha_pg18_v23_owner_ci','public.fr_v23_admission','INSERT')") is True
+            assert await owner.fetchval("SELECT has_table_privilege('frcaixinha_pg18_v23_owner_ci','public.contributions','INSERT')") is True
             quota_oid=await owner.fetchval(
                 "SELECT 'public.fr_v23_quota_directory(text,uuid)'::regprocedure::oid")
             contract_oid=await owner.fetchval(
@@ -1251,7 +1263,16 @@ async def main():
                 elif primary_failure is not None:
                     print("R105C116_PRIMARY_FAILURE=" + _cleanup_exception_text(primary_failure))
 
-                quota_rollback_ok = True
+                admission_rollback_ok = True
+                if admission_candidate_applied:
+                    admission_rollback_ok = await _run_cleanup_step(
+                        "r105c175_admission_rollback",
+                        lambda: owner.execute(admission_reverse),
+                        cleanup_failures,
+                    )
+                    if admission_rollback_ok:
+                        admission_candidate_applied=False
+                quota_rollback_ok = admission_rollback_ok
                 if quota_candidate_applied:
                     quota_rollback_ok = await _run_cleanup_step(
                         "r105c174_quota_rollback",
@@ -1400,32 +1421,30 @@ async def main():
                 assert acceptance_gate is True, "M41410_MEMBER_ACCEPTANCE_GATE"
                 consent_gate=await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.fr_v23_member_consent c WHERE c.cycle_id=$1 AND c.membership_id=$2 AND c.actor=$3 AND c.policy_hash=$4 AND c.joined=$5 AND c.quotas=2)",nc,mid,person,digest,date(2027,1,10))
                 assert consent_gate is True, "M41410_CYCLE_CONSENT_GATE"
-                # The read cut intentionally leaves cycle admission blocked: the
-                # definer writer does not inherit the dashboard owner ACL on quotas.
-                probe_tx=owner.transaction()
-                await probe_tx.start()
+                admission_tx=owner.transaction()
+                await admission_tx.start()
                 try:
-                    try:
-                        await owner.fetchval("SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6)",admin_raw,new_tenant,nc,mid,date(2027,1,10),2)
-                    except asyncpg.InsufficientPrivilegeError as exc:
-                        assert "permission denied for table quotas" in str(exc)
-                    else:
-                        raise AssertionError("R105C102_ADMISSION_WRITE_UNEXPECTEDLY_ENABLED")
-                finally:
-                    await probe_tx.rollback()
+                    obligations=await owner.fetchval("SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6)",admin_raw,new_tenant,nc,mid,date(2027,1,10),2)
+                    assert obligations==11
+                    await admission_tx.commit()
+                except Exception:
+                    await admission_tx.rollback()
+                    raise
                 admitted=await client.post(ap+f"/cycles/{nc}/admissions",json=dict(membership_id=str(mid),joined="2027-01-10",quotas=2),headers=ah)
-                assert admitted.status_code==403,admitted.text
-                assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=$1 AND membership_id=$2",nc,mid)==0
+                assert admitted.status_code==200,admitted.text
+                assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=$1 AND membership_id=$2",nc,mid)==1
+                assert await owner.fetchval("SELECT count(*) FROM public.contributions WHERE cycle_id=$1 AND membership_id=$2 AND amount_paid=0",nc,mid)==11
                 after=await client.get(ap+f"/cycles/{nc}/workspace",headers=mh)
-                assert after.status_code==200 and after.json()["items"]==[] and after.json()["summary"] is None
-                print("R105C102_ADMISSION_WRITE_BLOCKED_NO_FINANCIAL_ROWS=PASS")
+                assert after.status_code==200 and len(after.json()["items"])==11
+                assert after.json()["items"][0]["membership_id"]==str(mid)
+                print("R105C175_AUTHENTICATED_ADMIN_ADMISSION_CAPACITY=PASS")
                 from m41480_saas_renewal_ci import exercise as exercise_renewal
                 # asyncpg UUID objects can be subclasses of uuid.UUID. At this
                 # trusted fixture boundary normalize to the native UUID expected
                 # by the strict psycopg-based renewal service, not user strings.
                 await asyncio.to_thread(exercise_renewal,UUID(str(new_tenant)),UUID(str(new_admin)),admin_raw,
                                         UUID(str(other)),ho["Authorization"].split()[1],UUID(str(price)),
-                                        UUID(str(doc_a)),a_hash,bool(index),False)
+                                        UUID(str(doc_a)),a_hash,bool(index),True)
             # Independent synthetic tenant, same disposable database, so committed
             # concurrent admission cannot alter the original capacity race.
             race_admin=await user()
