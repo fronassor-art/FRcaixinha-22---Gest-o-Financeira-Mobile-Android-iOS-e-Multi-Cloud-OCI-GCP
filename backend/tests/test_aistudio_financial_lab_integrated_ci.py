@@ -69,7 +69,7 @@ def ci_dsn(key, owner=False):
             or parsed.port != 5432
             or parsed.path != "/frcaixinha_ci"
             or (owner and parsed.username != "postgres")
-            or (not owner and parsed.username == "postgres")):
+            or (not owner and parsed.username != "frcaixinha_pg18_app")):
         raise RuntimeError("BLOQUEADO: banco não é o laboratório PostgreSQL 5432")
     return os.environ[key]
 
@@ -86,7 +86,11 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
     from app.database import close_db_pool
     await close_db_pool()
     monkeypatch.setattr(settings, "DATABASE_URL", app_dsn)
+    monkeypatch.setenv("DATABASE_URL", app_dsn)
     monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("FRCAIXINHA_CI_ISOLATED", "1")
+    monkeypatch.delenv("FRCAIXINHA_TERMUX_LOCAL_API", raising=False)
     for flag in ("PIX_REAL", "PAGAMENTOS_REAIS", "ATIVACAO_REAL"):
         monkeypatch.setenv(flag, "OFF")
     ids = {name: uuid.uuid4() for name in (
