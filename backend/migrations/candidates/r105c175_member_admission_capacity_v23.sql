@@ -64,6 +64,7 @@ BEGIN
   EXECUTE format('ALTER FUNCTION public.fr_v23_admit(text,uuid,uuid,uuid,date,integer) OWNER TO %I',v23_name);
   EXECUTE format('ALTER FUNCTION public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer) OWNER TO %I',v23_name);
   EXECUTE format('ALTER FUNCTION public.fr_v23_capacity_usage(uuid) OWNER TO %I',v23_name);
+  EXECUTE format('GRANT EXECUTE ON FUNCTION public.fr_v23_capacity_usage(uuid) TO %I',v23_name);
 
   -- Read only the capacity source used by the canonical helper. C173 already
   -- owns the authenticated quota SELECT policy; this is idempotent proof of it.
