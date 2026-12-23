@@ -1268,6 +1268,8 @@ jobs:
           PGUSER: postgres
           PGDATABASE: frcaixinha_ci
         run: |
+          psql -X -v ON_ERROR_STOP=1 -c "REVOKE ALL PRIVILEGES ON TABLE public.quotas FROM frcaixinha_app_role"
+          psql -X -v ON_ERROR_STOP=1 -c "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.quotas TO frcaixinha_app_role"
           PGOPTIONS="-c frfinance.m41320_ci=DISPOSABLE_ONLY" psql -X -v ON_ERROR_STOP=1 -f backend/migrations/candidates/r105c173_tenant_dashboard_v23.sql
           PGOPTIONS="-c frfinance.m41320_ci=DISPOSABLE_ONLY" psql -X -v ON_ERROR_STOP=1 -f backend/migrations/candidates/r105c174_quota_directory_v23.sql
       - name: Auditoria financeira integrada ficticia no PostgreSQL 18 descartavel
