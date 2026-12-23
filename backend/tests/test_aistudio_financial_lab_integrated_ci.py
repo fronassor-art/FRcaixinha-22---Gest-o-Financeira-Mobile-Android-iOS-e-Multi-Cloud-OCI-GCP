@@ -83,6 +83,8 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
     admin_dsn = ci_dsn("CI_ADMIN_DATABASE_URL", owner=True)
     app_dsn = ci_dsn("DATABASE_URL")
     from app.config import settings
+    from app.database import close_db_pool
+    await close_db_pool()
     monkeypatch.setattr(settings, "DATABASE_URL", app_dsn)
     monkeypatch.setenv("ENVIRONMENT", "development")
     for flag in ("PIX_REAL", "PAGAMENTOS_REAIS", "ATIVACAO_REAL"):
@@ -1089,6 +1091,7 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
               "LEDGER_TX=26; LEDGER_PAGES=2; LOANS_REQUESTED=2; "
               "PIX_REAL=0; DESEMBOLSO_REAL=0; CLOSING=0")
     finally:
+        await close_db_pool()
         if app is not None:
             await app.close()
         try:
