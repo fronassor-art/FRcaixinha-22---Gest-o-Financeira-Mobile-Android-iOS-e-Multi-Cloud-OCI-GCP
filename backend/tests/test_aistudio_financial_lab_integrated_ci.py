@@ -69,7 +69,7 @@ def ci_dsn(key, owner=False):
             or parsed.port != 5432
             or parsed.path != "/frcaixinha_ci"
             or (owner and parsed.username != "postgres")
-            or (not owner and parsed.username != "frcaixinha_pg18_app")):
+            or (not owner and parsed.username not in ("frcaixinha_pg18_app", "frcaixinha_ci"))):
         raise RuntimeError("BLOQUEADO: banco não é o laboratório PostgreSQL 5432")
     return os.environ[key]
 
