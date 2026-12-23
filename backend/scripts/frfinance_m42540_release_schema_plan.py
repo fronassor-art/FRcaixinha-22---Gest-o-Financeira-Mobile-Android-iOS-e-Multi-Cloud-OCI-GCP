@@ -59,6 +59,12 @@ READONLY_AUTH_OPERATIONAL_CANDIDATES = {
     "backend/migrations/candidates/r105c157_v23_readonly_auth_operational.sql": "4415aa3adbe56761fb060af5adb3d2320a7d24b4c3298da7474a66e1786e919e",
     "backend/migrations/candidates/r105c157_v23_readonly_auth_rollback.sql": "5c649bc71d9f91a3b0692ad1236c47be22de5225eceba9e4f9a29fdd4c00aab5",
 }
+R105C173_174_OPERATIONAL_CANDIDATES = {
+    "backend/migrations/candidates/r105c173_tenant_dashboard_v23.sql": "b76fa5cb901bcc24fe2df8f910854760e0dc4e6557f4ada46155fc62136f7fc8",
+    "backend/migrations/candidates/r105c173_tenant_dashboard_v23_rollback.sql": "83bdfab14716732d15d4f1387e03edda48e346dc1c5d91f0d0952dc63d4004f3",
+    "backend/migrations/candidates/r105c174_quota_directory_v23.sql": "6d1b7753b46269b3c0c6d4867cbb695bf9437ac28783a5613dd356668fe77103",
+    "backend/migrations/candidates/r105c174_quota_directory_v23_rollback.sql": "feb46a7d18b53bc1808e916e813be64e2aa9c6b94ec4141f4d92c85f4bbe1c30",
+}
 
 
 def member_contract_inventory(root=ROOT, tracked=None):
@@ -165,7 +171,7 @@ def tracked_blobs(root, target):
         if path not in (CATALOG, CANDIDATE_MANIFEST) and not path.endswith(".sql"):
             continue
         allowed = (path in (CATALOG, CANDIDATE_MANIFEST)
-                   or SQL_PATH.fullmatch(path) is not None or path in CANDIDATE_SQL or path in MEMBER_CONTRACT_CANDIDATES or path == READONLY_AUTH_CANDIDATE or path in READONLY_AUTH_OPERATIONAL_CANDIDATES)
+                   or SQL_PATH.fullmatch(path) is not None or path in CANDIDATE_SQL or path in MEMBER_CONTRACT_CANDIDATES or path == READONLY_AUTH_CANDIDATE or path in READONLY_AUTH_OPERATIONAL_CANDIDATES or path in R105C173_174_OPERATIONAL_CANDIDATES)
         if (mode != "100644" or kind != "blob" or not SHA.fullmatch(digest)
                 or path in result or not allowed):
             raise PlanDenied("M42540_TREE")
@@ -185,7 +191,7 @@ def source_bytes(root, path, expected):
 
 def candidate_inventory(root, tracked):
     """Attest only the three reviewed candidate blobs and their frozen manifest."""
-    paths = {path for path in tracked if path.startswith("backend/migrations/candidates/") and path not in MEMBER_CONTRACT_CANDIDATES and path != READONLY_AUTH_CANDIDATE and path not in READONLY_AUTH_OPERATIONAL_CANDIDATES}
+    paths = {path for path in tracked if path.startswith("backend/migrations/candidates/") and path not in MEMBER_CONTRACT_CANDIDATES and path != READONLY_AUTH_CANDIDATE and path not in READONLY_AUTH_OPERATIONAL_CANDIDATES and path not in R105C173_174_OPERATIONAL_CANDIDATES}
     if paths != set(CANDIDATE_SQL) :
         raise PlanDenied("M42540_CANDIDATE_SET")
     manifest = source_bytes(root, CANDIDATE_MANIFEST, tracked[CANDIDATE_MANIFEST])
@@ -211,6 +217,26 @@ def candidate_inventory(root, tracked):
     return rows
 
 
+def r105c173_174_inventory(root=ROOT, tracked=None):
+    rows=[]
+    expected=set(R105C173_174_OPERATIONAL_CANDIDATES)
+    present=expected.intersection(tracked) if tracked is not None else expected
+    if tracked is not None and present != expected:
+        raise PlanDenied("M42540_R105C173_174_CANDIDATE_SET")
+    for path, digest in sorted(R105C173_174_OPERATIONAL_CANDIDATES.items()):
+        raw=(Path(root)/path).read_bytes()
+        if sha256(raw).hexdigest()!=digest:
+            raise PlanDenied("M42540_R105C173_174_HASH")
+        blob=blob_sha(raw)
+        if tracked is not None and tracked.get(path)!=blob:
+            raise PlanDenied("M42540_R105C173_174_UNTRACKED")
+        rows.append({"version":"R105C173_174","path":path,"git_blob":blob,
+            "sha256":digest,"classification":CANDIDATE_CLASSIFICATION[0],
+            "application":CANDIDATE_CLASSIFICATION[1],
+            "prerequisite":CANDIDATE_CLASSIFICATION[2],"apply_authorized":False})
+    return rows
+
+
 def build_plan(target, root=ROOT):
     root = Path(root).resolve()
     if not SHA.fullmatch(target) or git(root, "rev-parse", "HEAD").decode().strip() != target:
@@ -222,6 +248,7 @@ def build_plan(target, root=ROOT):
     manifest = inventory.repo_check()
     tracked = tracked_blobs(root, target)
     candidates = candidate_inventory(root, tracked)
+    operational_candidates = r105c173_174_inventory(root, tracked)
     raw = source_bytes(root, CATALOG, tracked[CATALOG])
     if json.loads(raw) != manifest or manifest["not_authority_to_deploy"] is not True:
         raise PlanDenied("M42540_CATALOG")
@@ -240,7 +267,7 @@ def build_plan(target, root=ROOT):
                      "inspection_object": entry["inspect_object"],
                      "local_application_verified_now": False,
                      "apply_authorized": False})
-    historical_paths = set(tracked) - {CATALOG, CANDIDATE_MANIFEST} - set(CANDIDATE_SQL) - set(MEMBER_CONTRACT_CANDIDATES) - {READONLY_AUTH_CANDIDATE} - set(READONLY_AUTH_OPERATIONAL_CANDIDATES)
+    historical_paths = set(tracked) - {CATALOG, CANDIDATE_MANIFEST} - set(CANDIDATE_SQL) - set(MEMBER_CONTRACT_CANDIDATES) - {READONLY_AUTH_CANDIDATE} - set(READONLY_AUTH_OPERATIONAL_CANDIDATES) - set(R105C173_174_OPERATIONAL_CANDIDATES)
     if paths != historical_paths or not (set(PAIR) | HISTORICAL) <= ids:
         raise PlanDenied("M42540_INVENTORY")
     if git(root, "rev-parse", "HEAD").decode().strip() != target:
@@ -253,6 +280,7 @@ def build_plan(target, root=ROOT):
         "local_equivalents_to_review": sum(row["local_equivalent_required"] for row in rows),
         "sql": rows,
         "candidate_sql": candidates,
+        "operational_candidates": operational_candidates,
         "member_contract_candidates": member_contract_inventory(root, tracked),
         "readonly_auth_candidate": readonly_auth_inventory(root, tracked),
         "readonly_auth_operational_candidates": readonly_auth_operational_inventory(root, tracked),

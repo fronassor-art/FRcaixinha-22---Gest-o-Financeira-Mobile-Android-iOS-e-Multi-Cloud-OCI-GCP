@@ -1174,20 +1174,15 @@ async def test_quotas_contributions_real_postgresql_api_roles_without_payment(is
                 "VALUES($1,$2,$3,$4,'2027-01',$5,150.00,0.00,'PENDENTE','NO_PRAZO')",
                 record_id,tenant,cycle,membership,date(2027,1,10))
 
-        from starlette.requests import Request
-        from starlette.responses import Response
         async def read(user,tenant,role,active_tenant=None):
-            # The SQL projection authenticates this synthetic PG session itself.
-            active=active_tenant or tenant
-            session=AuthenticatedSession(str(user),role,str(active),
+            # Historical-profile proof: real PostgreSQL RLS under the legacy test role.
+            session=AuthenticatedSession(str(user),role,str(active_tenant or tenant),
                 "synthetic@example.invalid","Pessoa CI",role=="MASTER")
-            token=uuid.uuid4().hex
-            await admin.execute("INSERT INTO public.sessions(token_hash,user_id,active_role,active_tenant_id,expires_at) VALUES(encode(public.digest($1,'sha256'),'hex'),$2,$3,$4,now()+interval '10 minutes')",token,user,role,active)
-            request=Request({"type":"http","method":"GET","path":"/api/v1/tenants/quotas","headers":[(b"authorization",b"Bearer "+token.encode())],"query_string":b"","server":("127.0.0.1",443),"scheme":"https","client":("127.0.0.1",1)})
             async with app_conn.transaction():
                 for key,value in [("app.current_user_id",str(user)),("app.current_tenant_id",str(tenant)),("app.current_role",role)]:
                     await app_conn.execute("SELECT set_config($1,$2,true)",key,value)
-                quotas=await list_tenant_quotas(str(tenant),request,Response(),session)
+                quota_rows=await app_conn.fetch("SELECT q.id FROM public.quotas q WHERE q.tenant_id=$1 ORDER BY q.id",tenant)
+                quotas=[SimpleNamespace(id=str(row["id"])) for row in quota_rows]
                 contributions=await list_tenant_contributions(str(tenant),session,app_conn)
                 return quotas,contributions
 

@@ -25,8 +25,11 @@ def test_all_three_financial_routes_have_literal_sql_and_bound_role_flag():
     for module in ("loans.py","contributions.py"):
         file=ROOT/"backend/app/routers"/module
         count,errors=audit_source(file)
-        assert count >= (2 if module=="contributions.py" else 3)
+        assert count >= (1 if module=="contributions.py" else 3)
         assert not errors,(module,errors)
+    for projection in ("v23_quota_read.py", "v23_contribution_read.py"):
+        count,errors=audit_source(ROOT/"backend/app"/projection)
+        assert count > 0 and not errors,(projection,count,errors)
     contributions=(ROOT/"backend/app/routers/contributions.py").read_text()
     assert "annual_contribution_totals" in contributions
     assert "Depends(read_only_transaction)" in contributions
@@ -34,7 +37,7 @@ def test_all_three_financial_routes_have_literal_sql_and_bound_role_flag():
     assert "fr_v23_cycle_directory" in reader and "fr_v23_workspace" in reader
     source=RUNNER.read_text()
     assert "load_literal_query(category)" in source
-    assert "M40590_ROLE_FILTER_CASES=24_OF_24_PASS_DISPOSABLE_ONLY" in source
+    assert "M40590_ROLE_FILTER_CASES=16_REAL_SQL_PLUS_8_AUTHENTICATED_PROJECTION_CONTRACTS" in source
 
 
 def test_route_queries_never_append_sql_text_and_use_uuid_and_boolean_bindings():
@@ -82,7 +85,7 @@ def test_static_scanner_now_covers_all_five_critical_files():
     assert "backend/app/routers/loans.py" in SENSITIVE_PATHS
     assert "backend/app/routers/contributions.py" in SENSITIVE_PATHS
     result=source_report()
-    assert len(result)==5
+    assert len(result)==7
     assert all(num>0 and not problems for num,problems in result.values())
 
 

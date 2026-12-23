@@ -60,11 +60,16 @@ def test_only_three_candidate_sql_are_classified_without_historical_registry_cha
         assert row["prerequisite"] == "OPERATIONAL_AUTHORIZATION_REQUIRED"
         assert row["apply_authorized"] is False
         assert delta.needs_independent_migration_review(row["path"])
+    operational = plan.r105c173_174_inventory(ROOT, tree_blobs)
+    assert len(operational) == 4
+    assert {row["path"] for row in operational} == set(plan.R105C173_174_OPERATIONAL_CANDIDATES)
+    assert all(row["apply_authorized"] is False for row in operational)
     historical = {entry["source_path"] for entry in json.loads(inventory.CATALOG.read_text())["entries"]}
     assert not historical.intersection(plan.CANDIDATE_SQL)
     if all(tree_blobs[path] == tracked[path] for path in plan.CANDIDATE_SQL):
         dossier = plan.build_plan(head)
         assert dossier["candidate_sql"] == rows
+        assert dossier["operational_candidates"] == operational
         assert dossier["production"] == "BLOCKED"
         assert dossier["migrations_authorized"] is False
     else:

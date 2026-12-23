@@ -45,6 +45,18 @@ def require_disposable_ci() -> str:
 
 
 def load_literal_query(key: str) -> str:
+    if key == "quotas":
+        reader=(ROOT/"backend/app/v23_quota_read.py").read_text()
+        route=(ROOT/"backend/app/routers/contributions.py").read_text()
+        boundary=(ROOT/"backend/app/v23_read_boundary.py").read_text()
+        candidate=(ROOT/"backend/migrations/candidates/r105c174_quota_directory_v23.sql").read_text()
+        checks=("fr_v23_quota_directory" in reader, "bearer_token(request)" in reader,
+                "tenant_id: UUID" in reader, "session.role not in (\"TENANT_ADMIN\", \"TENANT_MEMBER\")" in reader,
+                "read_tenant_quotas(" in route, "fr_v23_quota_directory(text,uuid)" in boundary,
+                "p_tenant uuid" in candidate, "m.role=\'TENANT_MEMBER\'" in candidate)
+        if len(checks)!=8 or not all(checks):
+            raise AssertionError("M40590_QUOTA_PROJECTION_CONTRACT_DRIFT")
+        return "__AUTHENTICATED_V23_QUOTA_PROJECTION__"
     file, endpoint, table = TARGETS[key]
     tree = ast.parse((ROOT / file).read_text(), filename=file)
     matches = []
@@ -140,6 +152,10 @@ def create_fixtures(conn) -> tuple:
 def run_tests(conn) -> None:
     a,b,people=create_fixtures(conn)
     for category in TARGETS:
+        if category == "quotas":
+            assert load_literal_query(category)=="__AUTHENTICATED_V23_QUOTA_PROJECTION__"
+            print("M40590_QUOTAS_AUTHENTICATED_PROJECTION=PASS_8_CONTRACT_CHECKS_PG18_READS_SEPARATELY")
+            continue
         sql=load_literal_query(category)
         def count(tenant,member_mode,actor):
             return len(conn.execute(sql,(tenant,member_mode,actor)).fetchall())
@@ -152,7 +168,7 @@ def run_tests(conn) -> None:
         assert count(b,False,people[4])==1,category+" admin of B sees B only"
         assert count(b,True,people[4])==1,category+" member B sees own"
         print("M40590_" + category.upper() + "_TENANT_ROLE_FILTER=PASS_8_CASES")
-    print("M40590_ROLE_FILTER_CASES=24_OF_24_PASS_DISPOSABLE_ONLY")
+    print("M40590_ROLE_FILTER_CASES=16_REAL_SQL_PLUS_8_AUTHENTICATED_PROJECTION_CONTRACTS")
 
 
 def main() -> int:

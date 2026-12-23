@@ -82,6 +82,11 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
     # A verificação dos dois DSNs ocorre antes de QUALQUER conexão.
     admin_dsn = ci_dsn("CI_ADMIN_DATABASE_URL", owner=True)
     app_dsn = ci_dsn("DATABASE_URL")
+    from app.config import settings
+    monkeypatch.setattr(settings, "DATABASE_URL", app_dsn)
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    for flag in ("PIX_REAL", "PAGAMENTOS_REAIS", "ATIVACAO_REAL"):
+        monkeypatch.setenv(flag, "OFF")
     ids = {name: uuid.uuid4() for name in (
         "master", "admin_a", "admin_b", "member_a", "member_a2",
         "member_b", "member_b2", "shared", "tenant_a", "tenant_b",

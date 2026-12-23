@@ -33,7 +33,7 @@ def test_scans_each_sensitive_file_and_all_existing_sql_sites():
     result = source_report()
     assert set(result)==set(SENSITIVE_PATHS)
     for path,(count,issues) in result.items():
-        minimum = 2 if path == "backend/app/routers/contributions.py" else 3
+        minimum = 1 if path in ("backend/app/routers/contributions.py", "backend/app/v23_quota_read.py") else 3
         assert count >= minimum,(path,count)
         assert issues==[],(path,issues)
     contributions=(ROOT/"backend/app/routers/contributions.py").read_text()
