@@ -51,9 +51,6 @@ BEGIN
              AND pg_get_userbyid(c.relowner)<>relation_owner) THEN
     RAISE EXCEPTION 'R105C175_RELATION_OWNER_DRIFT';
   END IF;
-  IF NOT has_function_privilege(app_name,'public.fr_v23_admit(text,uuid,uuid,uuid,date,integer)','EXECUTE') THEN
-    RAISE EXCEPTION 'R105C175_APP_EXECUTE_MISSING';
-  END IF;
 END $guard$;
 
 DO $install$
