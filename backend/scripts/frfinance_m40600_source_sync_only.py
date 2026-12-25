@@ -7,6 +7,10 @@ No database, service, signal, app launch, or privileged operation.
 from __future__ import annotations
 
 import argparse
+import errno
+import hashlib
+import json
+import socket
 import os
 from pathlib import Path
 import re
@@ -102,7 +106,233 @@ def runtime_probe() -> str:
     return decision
 
 
-def sync(old: str, target: str) -> None:
+
+ORACLE_BASELINE = 'f24c0726796a2a45e156a2068877f97743444bde'
+ORACLE_INITIAL_HEAD = 'e313a4609af4741c1bc6fcab20a55f6d3a9780e9'
+ORACLE_REQUIRED_WORKFLOWS = frozenset(['FR Finance CP20261117 — 330 requirements offline checkpoint no VM', 'FR Finance M18-15 HTTPS privado - ensaio executavel', 'FR Finance M37693 auditoria contratual e producao (offline)', 'FR Finance M37974 seguranca de origem da API', 'FR Finance M37979 TypeScript Termux compatibility', 'FR Finance M37980 diagnostic mobile API sem credenciais', 'FR Finance M37987 sinais de inadimplencia sem sancao', 'FR Finance M38001 identidade unica e vinculos seguros', 'FR Finance M38013-M38029 identity consent review scope', 'FR Finance M38030 prova de conta existente CI-only', 'FR Finance M38050 email verification challenge quota CI', 'FR Finance M38070 outbox persisted receipt resend gate', 'FR Finance M38090 Master onboarding session and tenant fence', 'FR Finance M38110 invitation contract notice binding CI', 'FR Finance M38140 administrative invite notice correlation CI', 'FR Finance M38170 public API health attestation offline CI', 'FR Finance M38210 OCI VNIC NSG read-only perimeter offline CI', 'FR Finance M38250 sender DNS SPF DMARC DKIM offline CI', 'FR Finance M38290 Brevo-specific DNS validation CI', 'FR Finance M38330 Brevo DKIM TXT parser and live-path mock CI', 'FR Finance M38370 staged public mail DNS diagnostics offline CI', 'FR Finance M38410 Brevo TXT delimiters and diagnostics CI', 'FR Finance M38450 public DNS transport diagnostic CI', 'FR Finance M38490 explicit public DNS resolver for Brevo CI', 'FR Finance M38530 Brevo account domain GET-only attestation CI', 'FR Finance M38570 Brevo SMTP STARTTLS AUTH no-send offline CI', 'FR Finance M38650 Termux regression clock and isolated DB safety', 'FR Finance M38651 quota R150 and Termux regression hardening', 'FR Finance M38701 local 043-044 catalog read-only synthetic CI', 'FR Finance M39010 - Credito Especial e Canais (CI offline)', 'FR Finance M39100 — 330 requisitos e 2310 etapas imutáveis', 'FR Finance M39500 M39501 — SQL110-113 e FastAPI READ ONLY', 'FR Finance M39700 — FastAPI runtime & credit 404 fail closed', 'FR Finance M39800 — Native Termux FastAPI owner provenance (no restart)', 'FR Finance M39900 — Caixas Master e Administrador (no real money)', 'FR Finance M39910 — Historico documental dos caixas (read only)', 'FR Finance M39920 — Cashbox journal preflight and disposable PG18', 'FR Finance M39930 — Immutable ledger and RLS disposable PG18', 'FR Finance M39940 — Cashbox documentary proof without real money', 'FR Finance M39950 — Documentary review chain and disposable RLS catalog', 'FR Finance M39960 — Verified session read-only cashbox readiness', 'FR Finance M39970 — Session-pair review preflight (no approval)', 'FR Finance M39980 — Unapproved review policy and segregation checks', 'FR Finance M39990 — Draft mandate lifecycle and replay safety', 'FR Finance M40000 — Disposable review receipts idempotency and RLS', 'FR Finance M40010 — Ephemeral committed audit across three PG18 sessions', 'FR Finance M40020 — Concurrent review and proposed stop PG18 CI', 'FR Finance M40030 — Crash rollback, replay and proposed stop recovery CI', 'FR Finance M40040 — Commit response uncertainty and read-only reconciliation CI', 'FR Finance M40050 — Loopback HTTP lost reply and PG18 idempotent retry CI', 'FR Finance M40060 — Authenticated read-only reviewer policy gaps', 'FR Finance M40070 — Original FastAPI auth and RLS on disposable PG18', 'FR Finance M40080 — Imported source runtime and revocation isolation CI', 'FR Finance M40090 — Diagnostic old FastAPI runtime no process changes', 'FR Finance M40100 — exact HTTP statuses and same-UID process candidates', 'FR Finance M40110 — Correlation read-only listener', 'FR Finance M40120 — HTTP-only health diagnosis', 'FR Finance M40130 — Local TCP and HTTP no-control diagnostics', 'FR Finance M40140 — Original launcher static/read-only preflight', 'FR Finance M40150 — Original PG18 status and readiness only', 'FR Finance M40160 — Original PG18 offline control-state review', 'FR Finance M40170 — Post Android WAL recovery preflight', 'FR Finance M40180 — Safe original Termux FastAPI launch gates', 'FR Finance M40190 — Local operational read-only smoke without process owner', 'FR Finance M40200 — Role feature route inventory read only', 'FR Finance M40210 — Hidden M40060 routes OpenAPI classification', 'FR Finance M40220 — Anonymous role boundary and hidden GET checks', 'FR Finance M40230 — Synthetic role tenant and ownership boundaries', 'FR Finance M40240 — Original PG18 RLS catalog read-only contract', 'FR Finance M40300 - Four fronts single-repo no-VM package', 'FR Finance M40320 - Existing M39034 RLS negative role contexts', 'FR Finance M40330 - Two-tenant data-plane RLS on disposable PG18', 'FR Finance M40340 - Authenticated bearer and six real SQL110 RLS tables', 'FR Finance M40530 — guarded original runtime offline CI', 'FR Finance M40540 SQL112-113 catalog-only CI', 'FR Finance M40550 SaaS security catalog-only CI', 'FR Finance M40560 SaaS roles/RLS real SQL112-113 disposable PG18', 'FR Finance M40570 user-settable SQL GUC trust-boundary negative test', 'FR Finance M40580 critical SQL origin/static query guard CI', 'FR Finance M40590 financial role-scoped static SQL and disposable PG18 CI', 'FR Finance M40600 guarded Termux source-only sync policy', 'FR Finance M40610 verified session before financial RLS pool', 'FR Finance M40620 all router SQL literal provenance CI', 'FR Finance M40630 synthetic SQL role privilege and GUC adversarial audit', 'FR Finance M40650 opaque token SQL gateway synthetic proof', 'FR Finance M40670 synthetic HTTP Bearer to SQL token gateway', 'FR Finance M40680 digest-bound one-time financial SQL gateway CI', 'FR Finance M40690 concurrent SQL ticket and digest-equivalence negative proof', 'FR Finance M40700 signed request-bound proof isolated PG18 CI', 'FR Finance M40710 signer capture, HMAC secret boundary and no-go proof', 'FR Finance M40720 client Ed25519 HTTP PoP and disposable PG18 CI', 'FR Finance M40730 no DB signer key, SQL role split and NO-GO adversarial CI', 'FR Finance M40740 Pix adapter real network NO-GO offline CI', 'FR Finance M40750 OAuth token real egress NO-GO offline CI', 'FR Finance M40760 provider GET no-network offline CI', 'FR Finance M40800 supermacropacote DSN and migration NO-GO offline CI', 'FR Finance M40810 ambiguous Bearer offline CI', 'FR Finance M40820 SMTP real network NO-GO offline CI', 'FR Finance M40830 off-DB encryption, SQL GUC negative CI', 'FR Finance M40840 financial SQL production hard NO-GO CI', 'FR Finance M40850 DSN downgrade and cached pool NO-GO', 'FR Finance M40880 Android safe inset and SQL113 GUC NO-GO', 'FR Finance M40900 SQL113 revoke table-column-definer disposable PG18', 'FR Finance M40910 SQL113 token-only SaaS read broker disposable PG18', 'FR Finance M40920 Master SaaS token writes disposable PG18', 'FR Finance M40921 SaaS broker read-write split PG18 disposable', 'FR Finance M40922 independent SaaS session custody PG18 disposable', 'FR Finance M40923 signed Master command and compromised issuer PG18 CI', 'FR Finance M40924 SQL one-time approval fence PG18 disposable', 'FR Finance M40925 signed Master + one-use SQL approval PG18 synthetic CI', 'FR Finance M40926 dual SQL custody Master Ed25519 PG18 disposable CI', 'FR Finance M40927 guardian isolated process ASGI/PG18 CI NO-GO', 'FR Finance M40928 peer credentials guardian UID separation PG18 CI', 'FR Finance M40929 same-UID SO_PEERCRED NO-GO offline CI', 'FR Finance M40930 Master SQL mutation NO-GO offline CI', 'FR Finance M40931 Master mutation route inventory NO-GO', 'FR Finance M40932 Master SQL read-only transaction NO-GO', 'FR Finance M40934 real FastAPI Master route registry NO-GO', 'FR Finance M40936 SQL011/112/113 price promotion ACL disposable PG18', 'FR Finance M40937 Master SQL trust NO-GO Android/web and API', 'FR Finance M40938 Master HTTP SQL NO-GO real FastAPI contract', 'FR Finance M40939 supermacropacote release gates source-only CI', 'FR Finance M40940 supermacropacote plan in Master application', 'FR Finance M40941 native Termux post-sync read-only checkpoint', 'FR Finance M40961 V2.2 pool binding and document integrity', 'FR Finance M40962 independent contract models and review binding', 'FR Finance M40963 V2.2 model integrity manifest', 'FR Finance M40965 Capital-Dias V2.2 source-only', 'FR Finance M40966 Capital-Dias tenant/cycle scope fence', 'FR Finance M40967 Capital-Dias canonical preview envelope', 'FR Finance M40968 Capital-Dias preview nonce binding', 'FR Finance M40969 Capital-Dias explicit reversal lineage', 'FR Finance M40970 realized net-profit basis source-only', 'FR Finance M40971 cycle distribution preview CI', 'FR Finance M40972 preview fingerprint optional fields CI', 'FR Finance M40973 dual-role entitlement and canonical input CI', 'FR Finance M41000 primeira caixinha calendar draft', 'FR Finance M41010 explicit cycle window V2.2 CI', 'FR Finance M41020 first caixinha cutoff review CI', 'FR Finance M41030 first caixinha closing interval CI', 'FR Finance M41050 signed SQL session context PG18 disposable', 'FR Finance M41060 scoped write RLS and idempotency PG18 disposable', 'FR Finance M41070 transaction-bound capability PostgreSQL 18 disposable', 'FR Finance M41150 FastAPI ledger RLS capability PG18 disposable', 'FR Finance M41180 legacy GUC GET HEAD read guard', 'FR Finance R105B48 contingency evidence offline CI', 'FR Finance R105B51 public installer template CI', 'FR Finance R105B60 DPKG correction offline CI', 'FR Finance R105B69 private composition offline CI', 'FR Finance R105B76 readiness and safe diagnostics offline CI', 'FR Finance R105B79 offline custody and TLS readiness', 'FR Finance R105C70 sandbox offline regression', 'FR Finance R51 Android release fixture only', 'Validação da atualização AI Studio'])
+ORACLE_REQUIRED_JOBS = frozenset(['API sem banco configurado', 'Compilar APK debug', 'Empacotar codigo-fonte para AI Studio', 'Frontend e regras locais', 'M37500 SQL 066-068 PostgreSQL 18 descartavel', 'Migrações e testes de RLS em PostgreSQL descartável', 'PostgreSQL 18 preflight — transacao unica e RLS Master'])
+ORACLE_REVIEWED_SQL = {'backend/migrations/candidates/r105c175_member_admission_capacity_v23.sql': {'sha256': '21a56b7bde68706359f0687e0e7e0d9c90e39170b007fc754fbd7c44baf30c4e', 'blob': '04a375d6c6ee9074ac41a07c32962492204c8017'}, 'backend/migrations/candidates/r105c175_member_admission_capacity_v23_rollback.sql': {'sha256': '6d23912786f399fd9add1284a625af7ed4607d79735a2e2ddba5331976ad571c', 'blob': 'ea85fc7189ffe3aabee232241fa2203c89a7ff72'}}
+ORACLE_MAIN_CI = "Validação da atualização AI Studio"
+ORACLE_POLICY_CI = "FR Finance M40600 guarded Termux source-only sync policy"
+
+
+def oracle_ci_approved(runs, target):
+    if not isinstance(runs, list) or not runs:
+        return False
+    for run in runs:
+        if not isinstance(run, dict):
+            return False
+        if (
+            run.get("headSha") != target
+            or run.get("status") != "completed"
+            or run.get("conclusion") != "success"
+        ):
+            return False
+
+    pr = {
+        r.get("workflowName") for r in runs
+        if r.get("event") == "pull_request"
+    }
+    push = {
+        r.get("workflowName") for r in runs
+        if r.get("event") == "push"
+    }
+    return (
+        ORACLE_REQUIRED_WORKFLOWS <= pr
+        and ORACLE_MAIN_CI in push
+        and ORACLE_POLICY_CI in push
+    )
+
+
+def oracle_jobs_approved(report, target):
+    if not isinstance(report, dict):
+        return False
+    if report.get("headSha") != target:
+        return False
+    jobs = report.get("jobs")
+    if not isinstance(jobs, list):
+        return False
+    if len(jobs) != len(ORACLE_REQUIRED_JOBS):
+        return False
+    if not all(isinstance(j, dict) for j in jobs):
+        return False
+    return (
+        {j.get("name") for j in jobs}
+        == ORACLE_REQUIRED_JOBS
+        and all(
+            j.get("status") == "completed"
+            and j.get("conclusion") == "success"
+            for j in jobs
+        )
+    )
+
+
+def github_json(*args):
+    result = subprocess.run(
+        ["gh", *args, "--repo", REPO],
+        cwd=ROOT, capture_output=True,
+        text=True, timeout=120, check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError("M40600_BLOCKED_CI_QUERY")
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError("M40600_BLOCKED_CI_JSON")
+
+
+def verify_oracle_ci(target):
+    runs = github_json(
+        "run", "list", "--commit", target,
+        "--limit", "500",
+        "--json",
+        "databaseId,workflowName,event,status,conclusion,headSha",
+    )
+    if not oracle_ci_approved(runs, target):
+        raise RuntimeError("M40600_BLOCKED_CI_INVENTORY")
+
+    for run in runs:
+        if run["workflowName"] == ORACLE_MAIN_CI:
+            report = github_json(
+                "run", "view", str(run["databaseId"]),
+                "--json", "jobs,headSha",
+            )
+            if not oracle_jobs_approved(report, target):
+                raise RuntimeError("M40600_BLOCKED_MAIN_JOBS")
+
+    print("M40600_ORACLE_CI=PASS")
+
+
+def verify_oracle_sql(old, target):
+    paths = git(
+        "diff", "--no-renames", "--name-only",
+        old, target,
+    ).splitlines()
+
+    sql = {
+        p for p in paths
+        if p.lower().endswith(".sql")
+    }
+
+    if not sql:
+        print("M40600_SQL_DELTA=NONE")
+        return
+
+    if old != ORACLE_INITIAL_HEAD:
+        raise RuntimeError("M40600_BLOCKED_NEW_SQL_REVIEW")
+
+    if sql != set(ORACLE_REVIEWED_SQL):
+        raise RuntimeError("M40600_BLOCKED_SQL_INVENTORY")
+
+    for path in sorted(sql):
+        expected = ORACLE_REVIEWED_SQL[path]
+
+        result = subprocess.run(
+            ["git", "show", target + ":" + path],
+            cwd=ROOT, capture_output=True,
+            timeout=30, check=False,
+        )
+
+        if result.returncode != 0:
+            raise RuntimeError("M40600_BLOCKED_SQL_READ")
+
+        digest = hashlib.sha256(result.stdout).hexdigest()
+        blob = git("rev-parse", target + ":" + path)
+
+        if (
+            digest != expected["sha256"]
+            or blob != expected["blob"]
+        ):
+            raise RuntimeError("M40600_BLOCKED_SQL_HASH")
+
+    print("M40600_SQL_DELTA=REVIEWED_SOURCE_ONLY")
+
+
+def classify_oracle_port(code):
+    if code == errno.ECONNREFUSED:
+        return "SOURCE_SYNC_ALLOWED_ORACLE_RUNTIME_NOT_ATTESTED"
+    if code == 0:
+        return "LOCAL_LISTENER_REQUIRES_IDENTITY"
+    return "BLOCKED_UNKNOWN_LOCAL_TRANSPORT"
+
+
+def oracle_runtime_probe():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(4)
+        code = sock.connect_ex(("127.0.0.1", 8000))
+
+    decision = classify_oracle_port(code)
+
+    if decision == "LOCAL_LISTENER_REQUIRES_IDENTITY":
+        return runtime_probe()
+
+    if not decision.startswith("SOURCE_SYNC_ALLOWED_"):
+        raise RuntimeError("M40600_BLOCKED_LOCAL_TRANSPORT")
+
+    print("M40600_RUNTIME_DIAGNOSTIC=" + decision)
+    return decision
+
+
+
+def target_source(target, path):
+    result = subprocess.run(
+        ["git", "show", target + ":" + path],
+        cwd=ROOT, capture_output=True,
+        timeout=30, check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError("M40600_BLOCKED_TARGET_SOURCE")
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeError:
+        raise RuntimeError("M40600_BLOCKED_SOURCE_ENCODING")
+
+
+def target_static_sql_scan(target):
+    scanner_path = (
+        "backend/scripts/frfinance_m40580_sql_static_guard.py"
+    )
+
+    baseline = target_source(ORACLE_BASELINE, scanner_path)
+    candidate = target_source(target, scanner_path)
+
+    if baseline != candidate:
+        raise RuntimeError("M40600_BLOCKED_SCANNER_CHANGE")
+
+    namespace = {
+        "__name__": "m40600_pinned_static_scanner",
+        "__file__": str(ROOT / scanner_path),
+    }
+
+    exec(compile(baseline, scanner_path, "exec"), namespace)
+
+    class GitSource:
+        def __init__(self, path):
+            self.path = path
+            self.name = Path(path).name
+
+        def read_text(self, encoding="utf-8"):
+            return target_source(target, self.path)
+
+        def __str__(self):
+            return self.path
+
+    paths = namespace["SENSITIVE_PATHS"]
+
+    if len(paths) != 7 or len(set(paths)) != 7:
+        raise RuntimeError("M40600_BLOCKED_SCANNER_SCOPE")
+
+    for path in paths:
+        count, issues = namespace["audit_source"](
+            GitSource(path)
+        )
+        if count <= 0 or issues:
+            raise RuntimeError("M40600_BLOCKED_TARGET_STATIC_SQL")
+
+    print("M40600_TARGET_STATIC_SQL=PASS_7_FILES")
+
+
+def sync(old: str, target: str, oracle=False) -> None:
     git("fetch", "--no-tags", "origin", BRANCH)
     if git("rev-parse", "FETCH_HEAD") != target:
         raise RuntimeError("M40600_BLOCKED_UNAPPROVED_REMOTE_COMMIT")
@@ -113,6 +343,15 @@ def sync(old: str, target: str) -> None:
     )
     if ancestor.returncode != 0:
         raise RuntimeError("M40600_BLOCKED_NON_FAST_FORWARD")
+    if oracle:
+        git("merge-base", "--is-ancestor", ORACLE_BASELINE, target)
+        verify_oracle_ci(target)
+        verify_oracle_sql(old, target)
+        target_static_sql_scan(target)
+        verify_checkout(old)
+        oracle_runtime_probe()
+        if git("rev-parse", "FETCH_HEAD") != target:
+            raise RuntimeError("M40600_BLOCKED_FETCH_HEAD_CHANGED")
     git("-c", "core.hooksPath=/dev/null", "merge", "--ff-only", "FETCH_HEAD")
     if git("rev-parse", "HEAD") != target:
         raise RuntimeError("M40600_BLOCKED_POST_SYNC_SHA_MISMATCH")
@@ -136,6 +375,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Pinned source-only FR Finance fast-forward")
     parser.add_argument("--expected-old", required=True)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--oracle-source-only", action="store_true")
     args = parser.parse_args(argv)
     print("=== FR FINANCE M40600 — SOURCE SYNC ONLY ===")
     try:
@@ -143,8 +383,9 @@ def main(argv=None) -> int:
         if not HEX40.fullmatch(old) or not HEX40.fullmatch(target):
             raise RuntimeError("M40600_BLOCKED_INVALID_SHA")
         verify_checkout(old)
-        decision = runtime_probe()
-        sync(old, target)
+        decision = (oracle_runtime_probe()
+                    if args.oracle_source_only else runtime_probe())
+        sync(old, target, oracle=args.oracle_source_only)
         static_sql_scan()
         print("M40600_SOURCE=SYNCED")
         print("M40600_HEAD=" + target[:12])

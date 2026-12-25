@@ -69,3 +69,157 @@ def test_real_operations_are_never_performed():
                    "M40600_DB_CONNECTIONS=NONE", "M40600_DB_WRITES=NONE",
                    "M40600_MIGRATIONS=NONE", "M40600_PRODUCTION=BLOCKED"):
         assert marker in s
+
+
+import errno
+from backend.scripts import frfinance_m40600_source_sync_only as policy
+
+
+def complete_runs(target):
+    pairs = [
+        (name, "pull_request")
+        for name in policy.ORACLE_REQUIRED_WORKFLOWS
+    ]
+    pairs += [
+        (policy.ORACLE_MAIN_CI, "push"),
+        (policy.ORACLE_POLICY_CI, "push"),
+    ]
+    return [
+        {
+            "headSha": target,
+            "workflowName": name,
+            "event": event,
+            "status": "completed",
+            "conclusion": "success",
+        }
+        for name, event in pairs
+    ]
+
+
+def test_oracle_complete_inventory():
+    target = "a" * 40
+    assert policy.oracle_ci_approved(
+        complete_runs(target), target
+    )
+
+
+def test_oracle_missing_workflow():
+    target = "a" * 40
+    runs = complete_runs(target)
+    assert not policy.oracle_ci_approved(runs[1:], target)
+
+
+def test_oracle_wrong_sha_pending_and_failure():
+    target = "a" * 40
+    for change in (
+        {"headSha": "b" * 40},
+        {"status": "in_progress"},
+        {"conclusion": "failure"},
+        {"conclusion": "cancelled"},
+        {"conclusion": "skipped"},
+    ):
+        runs = complete_runs(target)
+        runs[0].update(change)
+        assert not policy.oracle_ci_approved(runs, target)
+
+
+def test_oracle_main_jobs_exact():
+    target = "a" * 40
+    jobs = [
+        {
+            "name": name,
+            "status": "completed",
+            "conclusion": "success",
+        }
+        for name in policy.ORACLE_REQUIRED_JOBS
+    ]
+    report = {"headSha": target, "jobs": jobs}
+    assert policy.oracle_jobs_approved(report, target)
+    assert not policy.oracle_jobs_approved(
+        {"headSha": target, "jobs": jobs[:-1]}, target
+    )
+    jobs[0]["conclusion"] = "failure"
+    assert not policy.oracle_jobs_approved(report, target)
+
+
+def test_oracle_refused_port_not_runtime_attestation():
+    assert policy.classify_oracle_port(
+        errno.ECONNREFUSED
+    ).endswith("RUNTIME_NOT_ATTESTED")
+
+
+def test_oracle_existing_listener_requires_identity():
+    assert policy.classify_oracle_port(0) == (
+        "LOCAL_LISTENER_REQUIRES_IDENTITY"
+    )
+
+
+def test_oracle_unknown_transport_blocks():
+    for code in (errno.ETIMEDOUT, errno.EACCES, errno.EHOSTUNREACH):
+        assert policy.classify_oracle_port(code).startswith("BLOCKED_")
+
+
+def test_oracle_unreviewed_sql_blocks(monkeypatch):
+    import pytest
+    monkeypatch.setattr(
+        policy, "git", lambda *args: "unexpected.sql"
+    )
+    with pytest.raises(RuntimeError, match="SQL_INVENTORY"):
+        policy.verify_oracle_sql(
+            policy.ORACLE_INITIAL_HEAD, "a" * 40
+        )
+
+
+def test_oracle_future_sql_requires_review(monkeypatch):
+    import pytest
+    monkeypatch.setattr(
+        policy, "git", lambda *args: "new.sql"
+    )
+    with pytest.raises(RuntimeError, match="NEW_SQL_REVIEW"):
+        policy.verify_oracle_sql("b" * 40, "a" * 40)
+
+
+def test_oracle_target_scan_precedes_merge():
+    import inspect
+    source = inspect.getsource(policy.sync)
+    assert source.index("verify_oracle_ci(target)") < (
+        source.index("target_static_sql_scan(target)")
+    )
+    assert source.index("target_static_sql_scan(target)") < (
+        source.index('"merge", "--ff-only"')
+    )
+
+
+def test_oracle_target_scanner_change_blocks(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(
+        policy,
+        "target_source",
+        lambda sha, path: sha,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="SCANNER_CHANGE"
+    ):
+        policy.target_static_sql_scan("a" * 40)
+
+
+def test_oracle_missing_source_blocks(monkeypatch):
+    import pytest
+    import subprocess
+
+    monkeypatch.setattr(
+        policy.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a, 1, stdout=b"", stderr=b""
+        ),
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="TARGET_SOURCE"
+    ):
+        policy.target_source("a" * 40, "missing.py")

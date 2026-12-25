@@ -15,3 +15,48 @@ A sincronização fixa FETCH_HEAD ao SHA informado, verifica ancestralidade e ex
 **Importante:** o script M40600 entra no checkout somente depois de uma sincronização inicial segura do commit que o contém. Não executar uma versão improvisada do script fora do checkout original. Um scanner estático não comprova proteção contra SQL/GUC spoofing; a exposição M40570 continua sem mitigação.
 
 **Nenhum acesso ao PostgreSQL original :5433 ou FR Caixinha 2.2; nenhuma migração, restart FastAPI/PostgreSQL, reload, credencial, conexão com provedor, Pix ou pagamento real.** PIX_REAL=OFF; PAGAMENTOS_REAIS=OFF; ATIVACAO_REAL=OFF; PRODUCTION=BLOCKED.
+
+
+## R105C200 — arquitetura Oracle
+
+Modo local original preservado. O modo explícito
+--oracle-source-only admite porta local 8000 recusada
+sem atestar runtime local ou Oracle.
+
+Listener existente continua sujeito ao M39800.
+Timeout, transporte desconhecido e identidade
+incompatível permanecem bloqueados.
+
+O modo Oracle exige inventário de workflows de
+referência, CI principal 7/7 no SHA exato, ancestralidade,
+checkout original e revisão prévia do delta SQL.
+
+Somente os dois candidatos R105C175 previamente
+revisados são aceitos na transição inicial, por SHA256
+e blob Git. Novos deltas SQL exigem revisão independente.
+
+A sincronização não autoriza implantação, migração,
+restart, acesso ao banco ou operação financeira.
+
+A transição inicial do executor antigo permanece
+uma etapa controlada e separada, após CI integral.
+M40941 continua obrigatório depois do sync.
+
+PRODUCTION=BLOCKED.
+
+
+### Protecao anterior ao fast-forward
+
+O modo Oracle examina os sete arquivos sensiveis
+diretamente nos objetos Git do SHA candidato,
+utilizando a versao M40580 fixada no baseline.
+
+Mudanca no scanner, fonte ausente, SQL dinamico
+ou escopo inesperado bloqueiam o fast-forward.
+
+O scanner posterior permanece obrigatorio.
+A verificacao de transporte local e repetida
+antes da alteracao do checkout.
+
+Essa analise nao substitui testes PG18,
+revisao de ACL/RLS ou autorizacao de migracao.
