@@ -829,6 +829,29 @@ async def main():
                 try: await conn.fetchval("SELECT count(*) FROM public.fr_v23_member_consent")
                 except asyncpg.InsufficientPrivilegeError: pass
                 else: raise AssertionError("direct consent table access")
+            # C175: prepare one independent, fully consented CI admission before
+            # the read-cut snapshot. Its new obligations will be rolled back.
+            c175_admin,c175_person=await user(),await user()
+            c175_tenant=await tenant(c175_admin)
+            c175_member=await member(c175_tenant,c175_person)
+            c175_admin_headers=await token(c175_tenant,c175_admin,"TENANT_ADMIN")
+            c175_member_headers=await token(c175_tenant,c175_person,"TENANT_MEMBER")
+            await seed_license(c175_tenant,c175_admin,"MONTHLY",8990)
+            await owner.execute("UPDATE public.users SET email_verified_at=now() WHERE id=$1",c175_person)
+            for actor in (c175_admin,c175_person):
+                await owner.execute("INSERT INTO public.contract_acceptances(document_id,document_kind,user_id,tenant_id,evidence_hash,evidence_method) VALUES($1,'TENANT_MEMBERSHIP',$2,$3,$4,'CI_VERIFIED_IDENTITY')",doc,actor,c175_tenant,"b"*64)
+            c175_prefix=f"{settings.API_V1_STR}/tenants/{c175_tenant}/v23"
+            c175_form={**cycle,"request_id":str(uuid4())}
+            c175_preview=await client.post(c175_prefix+"/policies/preview",json=c175_form,headers=c175_admin_headers)
+            assert c175_preview.status_code==200,c175_preview.status_code
+            c175_hash=c175_preview.json()["policy_hash"]
+            c175_open=await client.post(c175_prefix+"/cycles",json={**c175_form,"policy_hash":c175_hash,"accepted":True},headers=c175_admin_headers)
+            assert c175_open.status_code==200,c175_open.status_code
+            c175_cycle=UUID(c175_open.json()["cycle_id"])
+            c175_invite=await client.post(c175_prefix+f"/cycles/{c175_cycle}/invitations",json={**admission,"membership_id":str(c175_member),"expires_at":(datetime.now(timezone.utc)+timedelta(hours=12)).isoformat()},headers=c175_admin_headers)
+            assert c175_invite.status_code==200,c175_invite.status_code
+            c175_consent=await client.post(c175_prefix+f"/cycles/{c175_cycle}/policy-acceptance",json={**consent,"policy_hash":c175_hash},headers=c175_member_headers)
+            assert c175_consent.status_code==200,c175_consent.status_code
             # M42915: actual application login + original HTTP routes with exactly
             # the fourteen EXECUTE signatures installed by M42913. The private
             # owner's broader fixture ACL is unchanged here; M42909 independently
@@ -1007,6 +1030,33 @@ async def main():
             dashboard_candidate_applied=False
             quota_candidate_applied=False
             admission_candidate_applied=False
+            admission_fixture_stripped=False
+            admission_prestate=None
+            admission_functions="public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer),public.fr_v23_capacity_usage(uuid)"
+            async def admission_receipt():
+                return tuple(tuple(row.values()) for row in await owner.fetch("""
+                    SELECT 'function' AS kind,p.oid::text AS id,p.proowner::text AS owner,
+                           (SELECT string_agg(x::text,',' ORDER BY x::text) FROM unnest(p.proacl) x) AS acl,
+                           pg_get_functiondef(p.oid) AS definition
+                    FROM pg_proc p WHERE p.oid IN (
+                      'public.fr_v23_admit(text,uuid,uuid,uuid,date,integer)'::regprocedure,
+                      'public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer)'::regprocedure,
+                      'public.fr_v23_capacity_usage(uuid)'::regprocedure)
+                    UNION ALL
+                    SELECT 'relation',c.oid::text,c.relowner::text,
+                           (SELECT string_agg(x::text,',' ORDER BY x::text) FROM unnest(c.relacl) x),
+                           c.relrowsecurity::text||':'||c.relforcerowsecurity::text
+                    FROM pg_class c WHERE c.oid IN ('public.quotas'::regclass,
+                        'public.fr_v23_admission'::regclass,'public.contributions'::regclass)
+                    UNION ALL
+                    SELECT 'policy',p.polrelid::text||':'||p.polname,NULL,NULL,
+                           p.polcmd::text||':'||p.polpermissive::text||':'||p.polroles::text||':'||
+                           coalesce(pg_get_expr(p.polqual,p.polrelid),'')||':'||
+                           coalesce(pg_get_expr(p.polwithcheck,p.polrelid),'')
+                    FROM pg_policy p WHERE p.polrelid IN ('public.quotas'::regclass,
+                        'public.fr_v23_admission'::regclass,'public.contributions'::regclass)
+                    ORDER BY 1,2
+                """))
             admission_candidate=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/"r105c175_member_admission_capacity_v23.sql").read_text()
             admission_reverse=(Path(__file__).resolve().parents[1]/"migrations"/"candidates"/"r105c175_member_admission_capacity_v23_rollback.sql").read_text()
             await owner.execute("RESET frfinance.m41320_ci")
@@ -1041,15 +1091,6 @@ async def main():
                     privilege) is True
             await owner.execute(quota_candidate)
             quota_candidate_applied=True
-            await owner.execute(admission_candidate)
-            admission_candidate_applied=True
-            admission_contract=await owner.fetchrow("SELECT pg_get_userbyid(p.proowner) AS owner,p.prosecdef,has_function_privilege('frcaixinha_pg18_app',p.oid,'EXECUTE') AS app_execute FROM pg_proc p WHERE p.oid='public.fr_v23_admit(text,uuid,uuid,uuid,date,integer)'::regprocedure")
-            assert admission_contract["owner"]=="frcaixinha_pg18_v23_owner_ci"
-            assert admission_contract["prosecdef"] is True and admission_contract["app_execute"] is True
-            assert await owner.fetchval("SELECT has_table_privilege('frcaixinha_pg18_app','public.quotas','SELECT')") is False
-            assert await owner.fetchval("SELECT has_table_privilege('frcaixinha_pg18_v23_owner_ci','public.quotas','SELECT')") is True
-            assert await owner.fetchval("SELECT has_table_privilege('frcaixinha_pg18_v23_owner_ci','public.fr_v23_admission','INSERT')") is True
-            assert await owner.fetchval("SELECT has_table_privilege('frcaixinha_pg18_v23_owner_ci','public.contributions','INSERT')") is True
             quota_oid=await owner.fetchval(
                 "SELECT 'public.fr_v23_quota_directory(text,uuid)'::regprocedure::oid")
             contract_oid=await owner.fetchval(
@@ -1255,6 +1296,71 @@ async def main():
                     assert proc.returncode==0,("M42915_ANDROID_READBACK",op)
                     assert type(json.loads(proc.stdout)) is dict
                 print("M42915_REAL_LOGIN_14_EXECUTE_15_HTTP_GET_11_WRITE_ACL_DENIED_ANDROID_READBACK=PASS")
+                # Separate C175 write phase: model the exact predecessor rather
+                # than silently depending on the broad disposable fixture grants.
+                admission_fixture_before=await admission_receipt()
+                await owner.execute("REVOKE EXECUTE ON FUNCTION "+admission_functions+" FROM frcaixinha_pg18_v23_owner_ci; "
+                    "REVOKE INSERT ON public.fr_v23_admission,public.contributions FROM frcaixinha_pg18_v23_owner_ci")
+                admission_fixture_stripped=True
+                admission_prestate=await admission_receipt()
+                await owner.execute("RESET frfinance.m41320_ci")
+                try:
+                    await owner.execute(admission_candidate)
+                except asyncpg.PostgresError:
+                    await owner.execute("ROLLBACK")
+                else:
+                    raise AssertionError("R105C175_IDENTITY_GUARD_ACCEPTED")
+                assert await admission_receipt()==admission_prestate
+                await owner.execute("SET frfinance.m41320_ci='DISPOSABLE_ONLY'")
+                await owner.execute("GRANT SELECT ON public.quotas TO frcaixinha_pg18_app")
+                try:
+                    await owner.execute(admission_candidate)
+                except asyncpg.PostgresError:
+                    await owner.execute("ROLLBACK")
+                else:
+                    raise AssertionError("R105C175_DIRECT_QUOTA_ACL_DRIFT_ACCEPTED")
+                finally:
+                    await owner.execute("REVOKE SELECT ON public.quotas FROM frcaixinha_pg18_app")
+                assert await admission_receipt()==admission_prestate
+                try:
+                    await owner.execute(admission_candidate)
+                except BaseException:
+                    await owner.execute("ROLLBACK")
+                    raise
+                admission_candidate_applied=True
+                async with pool.acquire() as db:
+                    actual=set(await db.fetchval("""SELECT array_agg(p.oid) FROM pg_proc p
+                        JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public'
+                        AND left(p.proname,7)='fr_v23_' AND has_function_privilege(current_user,p.oid,'EXECUTE')"""))
+                    admit_oid=await db.fetchval("SELECT 'public.fr_v23_admit(text,uuid,uuid,uuid,date,integer)'::regprocedure::oid")
+                    assert actual==expected_read_oids|{admit_oid}
+                    for table in ("quotas","fr_v23_admission","contributions"):
+                        assert not await db.fetchval("SELECT has_any_column_privilege(current_user,$1,'SELECT,INSERT,UPDATE,REFERENCES')","public."+table)
+                    for sig in ("public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer)","public.fr_v23_capacity_usage(uuid)"):
+                        assert not await db.fetchval("SELECT has_function_privilege(current_user,$1,'EXECUTE')",sig)
+                # Read attestation remains fail-closed while the writer is active.
+                rejected_read=await client.get(prefix+cy+"/workspace",headers=ha)
+                assert rejected_read.status_code==503
+                assert (await post(f"/cycles/{c}/admissions",admission))["obligations"]==11
+                await post(f"/cycles/{c}/admissions",admission,ha,403)
+                await post(f"/cycles/{c}/admissions",admission,ho,403)
+                await post(f"/cycles/{c}/admissions",{**admission,"quotas":3},h,409)
+                await post(f"/cycles/{pending_cycle}/admissions",{**admission,"quotas":36},h,409)
+                # First admission and idempotent replay through the actual app
+                # login, without leaving test rows that invalidate rollback receipts.
+                c175_args=(c175_admin_headers["Authorization"].split()[1],c175_tenant,c175_cycle,c175_member,date(2027,1,10),2)
+                async with pool.acquire() as db:
+                    tx=db.transaction()
+                    await tx.start()
+                    try:
+                        assert await db.fetchval("SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6)",*c175_args)==11
+                        assert await db.fetchval("SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6)",*c175_args)==11
+                    finally:
+                        await tx.rollback()
+                assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=$1",c175_cycle)==0
+                assert await owner.fetchval("SELECT count(*) FROM public.contributions WHERE cycle_id=$1",c175_cycle)==0
+                assert await data_counts()==original_counts
+                print("R105C175_SEPARATE_WRITER_REPLAY_SCOPE_CAPACITY=PASS")
             finally:
                 primary_failure = sys.exception()
                 cleanup_failures = []
@@ -1272,6 +1378,16 @@ async def main():
                     )
                     if admission_rollback_ok:
                         admission_candidate_applied=False
+                if admission_fixture_stripped and admission_rollback_ok:
+                    async def restore_admission_fixture():
+                        assert await admission_receipt()==admission_prestate, "R105C175_ROLLBACK_ACL_DRIFT"
+                        await owner.execute("GRANT EXECUTE ON FUNCTION "+admission_functions+" TO frcaixinha_pg18_v23_owner_ci; "
+                            "GRANT INSERT ON public.fr_v23_admission,public.contributions TO frcaixinha_pg18_v23_owner_ci")
+                        assert await admission_receipt()==admission_fixture_before, "R105C175_FIXTURE_RESTORE_DRIFT"
+                        assert await data_counts()==original_counts
+                        print("R105C175_ROLLBACK_EXACT_CATALOG_AND_COUNTS=PASS")
+                    admission_rollback_ok=await _run_cleanup_step(
+                        "r105c175_restore_disposable_fixture",restore_admission_fixture,cleanup_failures)
                 quota_rollback_ok = admission_rollback_ok
                 if quota_candidate_applied:
                     quota_rollback_ok = await _run_cleanup_step(
@@ -1364,6 +1480,11 @@ async def main():
                 if cleanup_error is not None:
                     raise cleanup_error
             print("M42915_CI_FUNCTION_ACL_RESTORED=PASS")
+            # C173 inverse restores its own predecessor (no quota SELECT for
+            # the synthetic owner). Reinstall the earlier M42876 fixture grant
+            # only AFTER all rollback checks; it is not an operational migration.
+            await owner.execute("GRANT SELECT ON public.quotas TO frcaixinha_pg18_v23_owner_ci")
+            print("R105C175_DISPOSABLE_QUOTA_FIXTURE_RESTORED=PASS")
             # M41400: compose canonical identity proof with cycle consent; no financial admission.
             from m41400_cycle_identity_ci import exercise
             person,new_member=await asyncio.to_thread(exercise,t,UUID(c),UUID(c2),h["Authorization"].split()[1],ha["Authorization"].split()[1],doc,payload["policy_hash"])
