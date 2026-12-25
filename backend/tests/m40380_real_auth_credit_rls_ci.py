@@ -1,6 +1,6 @@
 """M40380: ORIGINAL password login to six SQL110 FORCE RLS tables; disposable CI only."""
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -68,9 +68,12 @@ def seed(pg,hashed):
     " VALUES(%s,%s,%s,%s)",(LINKS[name],t,ACTORS[name],role))
   cycles={A:UUID("aaaacccc-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
           B:UUID("bbbbcccc-bbbb-4bbb-8bbb-bbbbbbbbbbbb")}
+  fixture_year=date.today().year+1
   for t,c in cycles.items():
    pg.execute("INSERT INTO cycles(id,tenant_id,year,start_date,end_date,settlement_date)"
-    " VALUES(%s,%s,2027,'2027-01-01','2027-12-31','2028-01-10')",(c,t))
+    " VALUES(%s,%s,%s,%s,%s,%s)",
+    (c,t,fixture_year,date(fixture_year,1,1),
+     date(fixture_year,12,31),date(fixture_year+1,1,10)))
   now=datetime.now(timezone.utc)
   for t,admin,member,n in ((A,"admin_a","member_a",1),(B,"admin_b","member_b",2)):
    g=UUID(f"40380101-0000-4000-8000-00000000000{n}")
@@ -196,12 +199,12 @@ def main():
     headers={"Authorization":"Bearer invalid-m40390"})
   assert bad.status_code==401
   grant={"member_ids":[str(LINKS["member_a"])],"ceiling_brl":"1800.00",
-   "expires_at":"2027-06-01T12:00:00Z",
+   "expires_at":(datetime.now(timezone.utc)+timedelta(days=2)).isoformat(),
    "reason":"M40390 offline synthetic check, never real credit",
    "request_id":"40380909-0000-4000-8000-000000000001"}
   campaign={"grant_ids":["40380101-0000-4000-8000-000000000001"],
    "title":"M40390 offline test","body":"No external delivery or finance.",
-   "expires_at":"2027-06-01T12:00:00Z",
+   "expires_at":(datetime.now(timezone.utc)+timedelta(days=2)).isoformat(),
    "request_id":"40380909-0000-4000-8000-000000000002"}
   cases=[
    ("admin_a",A,"TENANT_ADMIN",[

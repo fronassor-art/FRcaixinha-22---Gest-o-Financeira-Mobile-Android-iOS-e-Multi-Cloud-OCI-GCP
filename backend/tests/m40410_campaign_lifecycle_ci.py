@@ -46,13 +46,16 @@ def main():
         # Never change financial cycle in Termux.
         today=date.today()
         year=today.year
-        assert today < date(year,12,25),"M40410 needs seven days until year end"
+        # Disposable fixture: keep seven-day grants valid
+        # even when the CI runs during the year transition.
+        cycle_end=max(date(year,12,31),today+timedelta(days=10))
+        settlement=cycle_end+timedelta(days=10)
         pg.execute(
             "UPDATE public.cycles "
             "SET year=%s,start_date=%s,end_date=%s,settlement_date=%s "
             "WHERE tenant_id IN (%s,%s) AND year=%s",
-            (year,date(year,1,1),date(year,12,31),
-             date(year+1,1,10),A,B,2027))
+            (year,date(year,1,1),cycle_end,
+             settlement,A,B,year+1))
         pg.commit()
         assert pg.execute("SELECT count(*) FROM public.cycles "
             "WHERE tenant_id IN (%s,%s) AND status='ABERTO' "
@@ -172,7 +175,7 @@ def main():
         expect(api(client,"POST",A,"/campaigns",admin,expired_campaign),
                422,"expired campaign must fail")
         after_cycle={**expired_campaign,
-            "expires_at":date(year+1,1,3).isoformat()+"T12:00:00Z",
+            "expires_at":(cycle_end+timedelta(days=3)).isoformat()+"T12:00:00Z",
             "request_id":"40401010-0000-4000-8000-000000000003"}
         expect(api(client,"POST",A,"/campaigns",admin,after_cycle),
                422,"cross-cycle campaign must fail")
