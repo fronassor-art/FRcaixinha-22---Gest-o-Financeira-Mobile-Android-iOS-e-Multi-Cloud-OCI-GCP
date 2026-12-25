@@ -1090,6 +1090,84 @@ async def main():
                 assert await owner.fetchval(
                     "SELECT NOT has_table_privilege('frcaixinha_pg18_app','public.quotas',$1)",
                     privilege) is True
+            # R105C205: reproduce the operational column ACL gap
+            # inside the existing disposable PostgreSQL 18 service.
+            assert await owner.fetchval(
+                "SELECT current_database()='frcaixinha_ci' "
+                "AND current_user='postgres' "
+                "AND session_user='postgres' "
+                "AND current_setting('frfinance.m41320_ci',true)"
+                "='DISPOSABLE_ONLY'"
+            ) is True
+            contract_acl_columns=(
+                ("contract_acceptances","document_kind"),
+                ("contract_documents","version_label"),
+                ("contract_documents","source_reference"),
+            )
+            contract_acl_role="frcaixinha_pg18_v23_owner_ci"
+            async def contract_acl_receipt():
+                rows=await owner.fetch("""
+                    SELECT c.relname,c.relacl::text,a.attname,
+                           a.attacl::text
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid=c.relnamespace
+                    JOIN pg_attribute a ON a.attrelid=c.oid
+                    WHERE n.nspname='public'
+                      AND c.relname IN (
+                        'contract_acceptances','contract_documents')
+                      AND a.attnum>0 AND NOT a.attisdropped
+                    ORDER BY c.relname,a.attnum
+                """)
+                return tuple(tuple(row.values()) for row in rows)
+            contract_acl_original=await contract_acl_receipt()
+            await owner.execute("BEGIN")
+            try:
+                for table in ("contract_acceptances","contract_documents"):
+                    await owner.execute(
+                        f"REVOKE SELECT ON public.{table} "
+                        f"FROM {contract_acl_role}"
+                    )
+                for table,column in contract_acl_columns:
+                    await owner.execute(
+                        f"REVOKE SELECT ({column}) ON public.{table} "
+                        f"FROM {contract_acl_role}"
+                    )
+                    assert await owner.fetchval(
+                        "SELECT NOT has_column_privilege($1,"
+                        "$2,$3,'SELECT')",
+                        contract_acl_role,"public."+table,column
+                    ) is True
+                contract_acl_prestate=await contract_acl_receipt()
+                for table,column in contract_acl_columns:
+                    await owner.execute(
+                        f"GRANT SELECT ({column}) ON public.{table} "
+                        f"TO {contract_acl_role}"
+                    )
+                    assert await owner.fetchval(
+                        "SELECT has_column_privilege($1,"
+                        "$2,$3,'SELECT')",
+                        contract_acl_role,"public."+table,column
+                    ) is True
+                    assert await owner.fetchval(
+                        "SELECT NOT has_table_privilege($1,"
+                        "$2,'SELECT')",
+                        contract_acl_role,"public."+table
+                    ) is True
+                for table,column in contract_acl_columns:
+                    await owner.execute(
+                        f"REVOKE SELECT ({column}) ON public.{table} "
+                        f"FROM {contract_acl_role}"
+                    )
+                    assert await owner.fetchval(
+                        "SELECT NOT has_column_privilege($1,"
+                        "$2,$3,'SELECT')",
+                        contract_acl_role,"public."+table,column
+                    ) is True
+                assert await contract_acl_receipt()==contract_acl_prestate
+            finally:
+                await owner.execute("ROLLBACK")
+            assert await contract_acl_receipt()==contract_acl_original
+            print("R105C205_CONTRACT_COLUMN_ACL_PRIMITIVES=PASS")
             await owner.execute(quota_candidate)
             quota_candidate_applied=True
             quota_oid=await owner.fetchval(
