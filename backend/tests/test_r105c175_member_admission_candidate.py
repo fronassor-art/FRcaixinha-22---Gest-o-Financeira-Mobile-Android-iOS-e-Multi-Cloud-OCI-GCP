@@ -37,3 +37,19 @@ def test_write_candidate_is_exercised_after_read_only_catalog():
                    "R105C175_ROLLBACK_EXACT_CATALOG_AND_COUNTS",
                    "R105C175_SEPARATE_WRITER_REPLAY_SCOPE_CAPACITY"):
         assert marker in harness
+
+
+def test_case_values_are_assigned_before_guard_expressions():
+    candidate = ROOT / "migrations" / "candidates"
+    for name in ("r105c175_member_admission_capacity_v23.sql",
+                 "r105c175_member_admission_capacity_v23_rollback.sql"):
+        script = (candidate / name).read_text()
+        assert "expected_digest := CASE" in script
+        assert "expected_grantee := CASE" in script
+        assert "expected_grant_count := CASE" in script
+        assert "<> CASE" not in script
+        assert "<>\n         CASE" not in script
+    harness = (ROOT / "tests" / "m41320_product_pg18_ci.py").read_text()
+    assert 'exc.sqlstate=="P0001" and str(exc).startswith(marker)' in harness
+    assert "R105C175_ROLLBACK_PRESTATE_ACCEPTED" in harness
+    assert "R105C175_DUPLICATE_APPLY_ACCEPTED" in harness

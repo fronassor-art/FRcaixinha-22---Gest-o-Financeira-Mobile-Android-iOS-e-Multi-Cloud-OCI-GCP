@@ -1030,6 +1030,7 @@ async def main():
             dashboard_candidate_applied=False
             quota_candidate_applied=False
             admission_candidate_applied=False
+            admission_was_applied=False
             admission_fixture_stripped=False
             admission_prestate=None
             admission_functions="public.fr_v23_admit_internal(uuid,uuid,uuid,uuid,date,integer),public.fr_v23_capacity_usage(uuid)"
@@ -1303,22 +1304,31 @@ async def main():
                     "REVOKE INSERT ON public.fr_v23_admission,public.contributions FROM frcaixinha_pg18_v23_owner_ci")
                 admission_fixture_stripped=True
                 admission_prestate=await admission_receipt()
+                async def assert_c175_rejected(script, marker, failure):
+                    try:
+                        await owner.execute(script)
+                    except asyncpg.PostgresError as exc:
+                        await owner.execute("ROLLBACK")
+                        # Syntax errors and unrelated catalog failures are not
+                        # evidence that the intended safety guard rejected input.
+                        assert exc.sqlstate=="P0001" and str(exc).startswith(marker), (
+                            failure, exc.sqlstate, type(exc).__name__, str(exc)[:160])
+                    else:
+                        raise AssertionError(failure)
                 await owner.execute("RESET frfinance.m41320_ci")
-                try:
-                    await owner.execute(admission_candidate)
-                except asyncpg.PostgresError:
-                    await owner.execute("ROLLBACK")
-                else:
-                    raise AssertionError("R105C175_IDENTITY_GUARD_ACCEPTED")
+                await assert_c175_rejected(admission_candidate,"R105C175_IDENTITY_BOUNDARY",
+                                           "R105C175_IDENTITY_GUARD_ACCEPTED")
+                await assert_c175_rejected(admission_reverse,"R105C175_IDENTITY_BOUNDARY",
+                                           "R105C175_ROLLBACK_IDENTITY_GUARD_ACCEPTED")
                 assert await admission_receipt()==admission_prestate
                 await owner.execute("SET frfinance.m41320_ci='DISPOSABLE_ONLY'")
+                await assert_c175_rejected(admission_reverse,"R105C175_FUNCTION_ACL_DRIFT",
+                                           "R105C175_ROLLBACK_PRESTATE_ACCEPTED")
+                assert await admission_receipt()==admission_prestate
                 await owner.execute("GRANT SELECT ON public.quotas TO frcaixinha_pg18_app")
                 try:
-                    await owner.execute(admission_candidate)
-                except asyncpg.PostgresError:
-                    await owner.execute("ROLLBACK")
-                else:
-                    raise AssertionError("R105C175_DIRECT_QUOTA_ACL_DRIFT_ACCEPTED")
+                    await assert_c175_rejected(admission_candidate,"R105C175_POSTSTATE",
+                                               "R105C175_DIRECT_QUOTA_ACL_DRIFT_ACCEPTED")
                 finally:
                     await owner.execute("REVOKE SELECT ON public.quotas FROM frcaixinha_pg18_app")
                 assert await admission_receipt()==admission_prestate
@@ -1328,6 +1338,11 @@ async def main():
                     await owner.execute("ROLLBACK")
                     raise
                 admission_candidate_applied=True
+                admission_was_applied=True
+                admission_poststate=await admission_receipt()
+                await assert_c175_rejected(admission_candidate,"R105C175_FUNCTION_ACL_DRIFT",
+                                           "R105C175_DUPLICATE_APPLY_ACCEPTED")
+                assert await admission_receipt()==admission_poststate
                 async with pool.acquire() as db:
                     actual=set(await db.fetchval("""SELECT array_agg(p.oid) FROM pg_proc p
                         JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public'
@@ -1385,7 +1400,8 @@ async def main():
                             "GRANT INSERT ON public.fr_v23_admission,public.contributions TO frcaixinha_pg18_v23_owner_ci")
                         assert await admission_receipt()==admission_fixture_before, "R105C175_FIXTURE_RESTORE_DRIFT"
                         assert await data_counts()==original_counts
-                        print("R105C175_ROLLBACK_EXACT_CATALOG_AND_COUNTS=PASS")
+                        print("R105C175_ROLLBACK_EXACT_CATALOG_AND_COUNTS=PASS" if admission_was_applied else
+                              "R105C175_FIXTURE_ONLY_RESTORATION=PASS")
                     admission_rollback_ok=await _run_cleanup_step(
                         "r105c175_restore_disposable_fixture",restore_admission_fixture,cleanup_failures)
                 quota_rollback_ok = admission_rollback_ok

@@ -13,3 +13,8 @@ Base: e313a4609af4741c1bc6fcab20a55f6d3a9780e9. CI principal 51323134684, job 15
 CP26-0062 / CTM-08 (RLS), CP26-0257 / TENANT_RLS (prova adversarial), CP26-0045 / CM-ANX-8-16 (migração/homologação), CP26-0050 / CM-ANX-9-21 (escopo de leitura): os arquivos candidatos, M42800, teste estático C175 e CI do novo SHA são evidência de desenvolvimento; estados da matriz 330/2310 permanecem pendentes. Não é evidência de produção.
 
 CI integral e PG18: pendentes até conclusão no SHA publicado. APK release anterior não substitui compilação/homologação nova. Não sincronizar antes da CI aprovada. Issue #5 permanece aberta; PR #2 Draft. Nenhuma conexão, migração, implantação, restart ou ativação real solicitada nesta rodada.
+
+
+## R105C187.1 — correção de sintaxe comprovada pela CI
+
+No SHA 64739ff1a83550afc9de80061246cce01cb023a5, run 51840347974, job 160269419214, M42800 aprovou o catálogo de leitura V2.3 e o isolamento de contribuições, mas falhou ao compilar o guardião C175 (`PostgresSyntaxError`, posição 2832). Os dois SQL agora atribuem os valores CASE a variáveis antes das expressões condicionais; os hashes e as condições de segurança são preservados. Os testes negativos exigem SQLSTATE P0001 e o marcador específico, e verificam inversa prematura e reaplicação indevida. A execução PG18 do novo SHA permanece pendente. Não é autorização de aplicação em Oracle.

@@ -18,6 +18,9 @@ DECLARE
   sig text;
   table_name text;
   policy_name text;
+  expected_digest text;
+  expected_grantee oid;
+  expected_grant_count integer;
   is_rollback constant boolean := true;
 BEGIN
   IF current_setting('server_version_num')::integer NOT BETWEEN 180000 AND 189999 THEN
@@ -53,6 +56,7 @@ BEGIN
      OR to_regprocedure('public.fr_v23_own_contracts(text,uuid)') IS NULL THEN
     RAISE EXCEPTION 'R105C175_PREDECESSORS_MISSING';
   END IF;
+  expected_grant_count := CASE WHEN is_rollback THEN 1 ELSE 0 END;
   -- Preserve the existing SECURITY DEFINER owner and the two private invoker
   -- owners. An invoker uses the outer definer's privileges, not its own owner's.
   FOREACH sig IN ARRAY ARRAY[
@@ -61,10 +65,11 @@ BEGIN
     'public.fr_v23_capacity_usage(uuid)'
   ] LOOP
     SELECT p.* INTO STRICT fn FROM pg_proc p WHERE p.oid=to_regprocedure(sig);
-    IF encode(sha256(convert_to(pg_get_functiondef(fn.oid),'UTF8')),'hex') <>
-         CASE WHEN sig LIKE 'public.fr_v23_admit(%' THEN '0ca4be4867e6c41918a7ef79f497b6cda1eb032ea8d41562fa8ad55be62f6353'
+    expected_digest := CASE WHEN sig LIKE 'public.fr_v23_admit(%' THEN '0ca4be4867e6c41918a7ef79f497b6cda1eb032ea8d41562fa8ad55be62f6353'
               WHEN sig LIKE 'public.fr_v23_admit_internal(%' THEN '44ce14c45585cf6a502573a282e4d3786514844380357de66f8f0af93648b4f4'
-              ELSE '68744cfb5ccb3a9f893d2eaf1765e387c62685456c80c2cb565a7792c57a0e55' END
+              ELSE '68744cfb5ccb3a9f893d2eaf1765e387c62685456c80c2cb565a7792c57a0e55' END;
+    expected_grantee := CASE WHEN sig LIKE 'public.fr_v23_admit(%' THEN app_oid ELSE v23_oid END;
+    IF encode(sha256(convert_to(pg_get_functiondef(fn.oid),'UTF8')),'hex') <> expected_digest
        OR fn.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp']
        OR EXISTS (SELECT 1 FROM aclexplode(coalesce(fn.proacl,acldefault('f',fn.proowner))) x
                   WHERE x.grantee=0)
@@ -76,10 +81,10 @@ BEGIN
             OR has_function_privilege(app_oid,fn.oid,'EXECUTE')
             OR has_function_privilege(v23_oid,fn.oid,'EXECUTE') IS DISTINCT FROM is_rollback))
        OR (SELECT count(*) FROM aclexplode(coalesce(fn.proacl,acldefault('f',fn.proowner))) x
-           WHERE x.grantee<>fn.proowner) <> CASE WHEN is_rollback THEN 1 ELSE 0 END
+           WHERE x.grantee<>fn.proowner) <> expected_grant_count
        OR EXISTS (SELECT 1 FROM aclexplode(coalesce(fn.proacl,acldefault('f',fn.proowner))) x
                   WHERE x.grantee<>fn.proowner AND
-                  (x.grantee<>CASE WHEN sig LIKE 'public.fr_v23_admit(%' THEN app_oid ELSE v23_oid END
+                  (x.grantee<>expected_grantee
                    OR x.grantor<>fn.proowner OR x.privilege_type<>'EXECUTE' OR x.is_grantable))
     THEN RAISE EXCEPTION 'R105C175_FUNCTION_ACL_DRIFT:%',sig; END IF;
   END LOOP;
@@ -97,7 +102,7 @@ BEGIN
           AND p.polroles=ARRAY[v23_oid] AND pg_get_expr(p.polqual,p.polrelid)='true')
          OR has_table_privilege(app_oid,rel.oid,'SELECT') IS DISTINCT FROM (NOT is_rollback)
          OR (SELECT count(*) FROM aclexplode(rel.relacl) x WHERE x.grantee=legacy_oid)
-            <> CASE WHEN is_rollback THEN 0 ELSE 1 END
+            <> (1 - expected_grant_count)
          OR EXISTS (SELECT 1 FROM aclexplode(rel.relacl) x WHERE x.grantee=legacy_oid
              AND (x.privilege_type<>'SELECT' OR x.grantor<>rel.relowner OR x.is_grantable))
       THEN RAISE EXCEPTION 'R105C175_QUOTA_ACL_DRIFT'; END IF;
@@ -107,7 +112,7 @@ BEGIN
       IF has_any_column_privilege(app_oid,rel.oid,'SELECT')
          OR has_table_privilege(v23_oid,rel.oid,'INSERT') IS DISTINCT FROM is_rollback
          OR (SELECT count(*) FROM aclexplode(rel.relacl) x
-             WHERE x.grantee=v23_oid AND x.privilege_type='INSERT') <> CASE WHEN is_rollback THEN 1 ELSE 0 END
+             WHERE x.grantee=v23_oid AND x.privilege_type='INSERT') <> expected_grant_count
          OR EXISTS (SELECT 1 FROM aclexplode(rel.relacl) x
              WHERE x.grantee=v23_oid AND x.privilege_type='INSERT'
                AND (x.grantor<>rel.relowner OR x.is_grantable))
