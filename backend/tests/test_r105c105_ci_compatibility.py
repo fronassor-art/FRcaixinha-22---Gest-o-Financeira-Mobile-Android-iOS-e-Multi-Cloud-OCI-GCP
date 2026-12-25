@@ -69,7 +69,7 @@ def test_only_three_candidate_sql_are_classified_without_historical_registry_cha
     if all(tree_blobs[path] == tracked[path] for path in plan.CANDIDATE_SQL):
         dossier = plan.build_plan(head)
         assert dossier["candidate_sql"] == rows
-        assert dossier["operational_candidates"] == operational
+        assert dossier["operational_candidates"] == operational + plan.r105c175_inventory(ROOT, tree_blobs)
         assert dossier["production"] == "BLOCKED"
         assert dossier["migrations_authorized"] is False
     else:
@@ -116,3 +116,32 @@ def test_unexpected_tracked_sql_path_is_rejected_before_catalog_read(monkeypatch
     monkeypatch.setattr(plan, "git", lambda *_args: unexpected)
     with pytest.raises(plan.PlanDenied, match="M42540_TREE"):
         plan.tracked_blobs(ROOT, "0" * 40)
+
+
+@pytest.mark.parametrize("drift", ["missing", "blob", "hash"])
+def test_r105c175_candidate_inventory(drift, monkeypatch):
+    head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT, text=True
+    ).strip()
+    tracked = plan.tracked_blobs(ROOT, head)
+    rows = plan.r105c175_inventory(ROOT, tracked)
+    assert len(rows) == 2
+    assert all(
+        row["classification"] == "CANDIDATE_ONLY"
+        and row["application"] == "DO_NOT_APPLY"
+        and row["apply_authorized"] is False
+        for row in rows
+    )
+    path = next(iter(plan.R105C175_OPERATIONAL_CANDIDATES))
+    if drift == "missing":
+        tracked.pop(path)
+    elif drift == "blob":
+        tracked[path] = "a" * 40
+    else:
+        monkeypatch.setitem(
+            plan.R105C175_OPERATIONAL_CANDIDATES,
+            path, "0" * 64
+        )
+    with pytest.raises(plan.PlanDenied):
+        plan.r105c175_inventory(ROOT, tracked)
