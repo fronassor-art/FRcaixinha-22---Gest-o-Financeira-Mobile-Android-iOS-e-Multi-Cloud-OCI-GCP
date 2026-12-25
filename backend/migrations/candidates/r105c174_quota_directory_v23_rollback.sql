@@ -1,4 +1,4 @@
--- Exact inverse: removes only C174 function ACL/object; table ACL untouched.
+-- Exact inverse: removes C174 functions and its operational column grants.
 BEGIN;
 SET LOCAL search_path=pg_catalog,pg_temp;
 DO $guard$
@@ -13,5 +13,19 @@ BEGIN
  EXECUTE format('REVOKE EXECUTE ON FUNCTION public.fr_v23_own_contracts(text,uuid) FROM %I',app_name);
  EXECUTE 'DROP FUNCTION public.fr_v23_own_contracts(text,uuid)';
  EXECUTE 'DROP FUNCTION public.fr_v23_quota_directory(text,uuid)';
+
+ IF current_database()='frcaixinha_aistudio_dev' THEN
+  IF NOT has_column_privilege(v23_name,'public.contract_acceptances','document_kind','SELECT')
+     OR NOT has_column_privilege(v23_name,'public.contract_documents','version_label','SELECT')
+     OR NOT has_column_privilege(v23_name,'public.contract_documents','source_reference','SELECT')
+  THEN RAISE EXCEPTION 'R105C205_CONTRACT_ACL_POSTSTATE'; END IF;
+  EXECUTE format('REVOKE SELECT (document_kind) ON public.contract_acceptances FROM %I',v23_name);
+  EXECUTE format('REVOKE SELECT (version_label) ON public.contract_documents FROM %I',v23_name);
+  EXECUTE format('REVOKE SELECT (source_reference) ON public.contract_documents FROM %I',v23_name);
+  IF has_column_privilege(v23_name,'public.contract_acceptances','document_kind','SELECT')
+     OR has_column_privilege(v23_name,'public.contract_documents','version_label','SELECT')
+     OR has_column_privilege(v23_name,'public.contract_documents','source_reference','SELECT')
+  THEN RAISE EXCEPTION 'R105C205_CONTRACT_ACL_ROLLBACK'; END IF;
+ END IF;
 END $guard$;
 COMMIT;

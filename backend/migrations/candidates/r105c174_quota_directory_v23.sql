@@ -11,6 +11,16 @@ BEGIN
  ELSE RAISE EXCEPTION 'R105C174_IDENTITY_BOUNDARY'; END IF;
  IF pg_catalog.to_regprocedure('public.fr_v23_dashboard(text,uuid)') IS NULL THEN RAISE EXCEPTION 'R105C174_C173_REQUIRED'; END IF;
  IF pg_catalog.to_regprocedure('public.fr_v23_quota_directory(text,uuid)') IS NOT NULL THEN RAISE EXCEPTION 'R105C174_ALREADY_INSTALLED'; END IF;
+
+ IF current_database()='frcaixinha_aistudio_dev' THEN
+  IF has_column_privilege(v23_name,'public.contract_acceptances','document_kind','SELECT')
+     OR has_column_privilege(v23_name,'public.contract_documents','version_label','SELECT')
+     OR has_column_privilege(v23_name,'public.contract_documents','source_reference','SELECT')
+  THEN RAISE EXCEPTION 'R105C205_CONTRACT_ACL_PRESTATE'; END IF;
+  EXECUTE format('GRANT SELECT (document_kind) ON public.contract_acceptances TO %I',v23_name);
+  EXECUTE format('GRANT SELECT (version_label) ON public.contract_documents TO %I',v23_name);
+  EXECUTE format('GRANT SELECT (source_reference) ON public.contract_documents TO %I',v23_name);
+ END IF;
 END $guard$;
 CREATE FUNCTION public.fr_v23_quota_directory(p_token text,p_tenant uuid)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$DECLARE a uuid; r text; result jsonb; item_count bigint;

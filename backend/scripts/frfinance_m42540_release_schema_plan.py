@@ -62,8 +62,8 @@ READONLY_AUTH_OPERATIONAL_CANDIDATES = {
 R105C173_174_OPERATIONAL_CANDIDATES = {
     "backend/migrations/candidates/r105c173_tenant_dashboard_v23.sql": "b76fa5cb901bcc24fe2df8f910854760e0dc4e6557f4ada46155fc62136f7fc8",
     "backend/migrations/candidates/r105c173_tenant_dashboard_v23_rollback.sql": "83bdfab14716732d15d4f1387e03edda48e346dc1c5d91f0d0952dc63d4004f3",
-    "backend/migrations/candidates/r105c174_quota_directory_v23.sql": "6d1b7753b46269b3c0c6d4867cbb695bf9437ac28783a5613dd356668fe77103",
-    "backend/migrations/candidates/r105c174_quota_directory_v23_rollback.sql": "feb46a7d18b53bc1808e916e813be64e2aa9c6b94ec4141f4d92c85f4bbe1c30",
+    "backend/migrations/candidates/r105c174_quota_directory_v23.sql": "f0dcfe045793e385e5fcd4a7b60338239f9dfd77f43845e27bb9964752864eb8",
+    "backend/migrations/candidates/r105c174_quota_directory_v23_rollback.sql": "a4774383577f302b683d06041b9db062126be84694c4a7136b8e6a217170e012",
 }
 
 

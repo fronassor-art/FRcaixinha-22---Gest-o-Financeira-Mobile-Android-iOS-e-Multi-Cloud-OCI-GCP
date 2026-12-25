@@ -55,3 +55,22 @@ def test_c174_candidate_sources_are_pinned_and_rollback_never_changes_table_acl(
     assert hashlib.sha256(contracts.encode()).hexdigest()==EXPECTED_R105C174_CONTRACTS_SOURCE_SHA256
     assert quota==QUOTA_DIRECTORY_PROSRC and contracts==OWN_CONTRACTS_PROSRC
     assert "GRANT ALL PRIVILEGES" not in rollback and "public.quotas" not in rollback
+
+
+@pytest.mark.parametrize("table,column",[
+    ("contract_acceptances","document_kind"),
+    ("contract_documents","version_label"),
+    ("contract_documents","source_reference"),
+])
+def test_r105c205_contract_column_acl_pair(table,column):
+    root=Path(__file__).resolve().parents[1]
+    base=root/"migrations/candidates"
+    forward=(base/"r105c174_quota_directory_v23.sql").read_text()
+    reverse=(base/"r105c174_quota_directory_v23_rollback.sql").read_text()
+    assert f"GRANT SELECT ({column}) ON public.{table} TO %I" in forward
+    assert f"REVOKE SELECT ({column}) ON public.{table} FROM %I" in reverse
+    assert "R105C205_CONTRACT_ACL_PRESTATE" in forward
+    assert "R105C205_CONTRACT_ACL_POSTSTATE" in reverse
+    assert "R105C205_CONTRACT_ACL_ROLLBACK" in reverse
+    assert "GRANT ALL" not in forward
+    assert "GRANT SELECT ON public.contract" not in forward
