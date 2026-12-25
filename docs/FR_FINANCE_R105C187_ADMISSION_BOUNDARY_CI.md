@@ -18,3 +18,9 @@ CI integral e PG18: pendentes até conclusão no SHA publicado. APK release ante
 ## R105C187.1 — correção de sintaxe comprovada pela CI
 
 No SHA 64739ff1a83550afc9de80061246cce01cb023a5, run 51840347974, job 160269419214, M42800 aprovou o catálogo de leitura V2.3 e o isolamento de contribuições, mas falhou ao compilar o guardião C175 (`PostgresSyntaxError`, posição 2832). Os dois SQL agora atribuem os valores CASE a variáveis antes das expressões condicionais; os hashes e as condições de segurança são preservados. Os testes negativos exigem SQLSTATE P0001 e o marcador específico, e verificam inversa prematura e reaplicação indevida. A execução PG18 do novo SHA permanece pendente. Não é autorização de aplicação em Oracle.
+
+## R105C187.2 — capacidade após restauração da fixture
+
+No SHA 9a0ab993b9f40ddc9570f0971738f8d9612d3840, run 51840968042, job 160271391981, M42800 comprovou `R105C175_SEPARATE_WRITER_REPLAY_SCOPE_CAPACITY=PASS`, `R105C175_ROLLBACK_EXACT_CATALOG_AND_COUNTS=PASS`, `M42915_CI_FUNCTION_ACL_RESTORED=PASS` e `R105C175_DISPOSABLE_QUOTA_FIXTURE_RESTORED=PASS`. O teste posterior M41400 falhou porque esperava HTTP 403 para o Admin, apesar de o PostgreSQL retornar SQLSTATE 23514 (capacity), corretamente mapeado para HTTP 409. A fixture já atingiu o teto de 40 cotas na corrida anterior.
+
+A correção mantém HTTP 403 para o Membro sem autoridade de admissão; exige teto efetivamente excedido, rejeição SQL específica, HTTP 409 para o Admin autenticado e igualdade de recibos de admissão/contribuições/capacidade antes e depois. A projeção do membro consentido deve continuar sem obrigações. Não altera SQL candidato, código de produção, RLS nem flags. O novo marcador depende da execução do M42800; CI integral e release permanecem pendentes. A prova C175 é exclusivamente descartável e não autoriza migração Oracle.

@@ -1510,7 +1510,33 @@ async def main():
             new_ws=await get(f"/cycles/{c}/workspace",new_headers)
             assert new_ws["membership_id"]==str(new_member) and new_ws["summary"] is None and new_ws["items"]==[]
             await get(f"/cycles/{c2}/workspace",new_headers,403)
-            await post(f"/cycles/{c}/admissions",dict(membership_id=str(new_member),joined="2027-01-10",quotas=2),h,403)
+            # Consent grants identity visibility, not additional financial capacity.
+            new_admission=dict(membership_id=str(new_member),joined="2027-01-10",quotas=2)
+            usage_before=tuple(await owner.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",t))
+            quota_limit=await owner.fetchval("SELECT quotas_limit FROM public.fr_v23_license($1,$2)",t,admin)
+            assert quota_limit==40 and usage_before[1]+new_admission["quotas"]>quota_limit
+            async def consented_member_receipt():
+                return (
+                    await owner.fetchval("SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=$1 AND membership_id=$2",UUID(c),new_member),
+                    await owner.fetchval("SELECT count(*) FROM public.contributions WHERE cycle_id=$1 AND membership_id=$2",UUID(c),new_member),
+                    tuple(await owner.fetchrow("SELECT * FROM public.fr_v23_capacity_usage($1)",t)),
+                )
+            consented_before=await consented_member_receipt()
+            assert consented_before==(0,0,usage_before)
+            await post(f"/cycles/{c}/admissions",new_admission,new_headers,403)
+            assert await consented_member_receipt()==consented_before
+            try:
+                async with owner.transaction():
+                    await owner.fetchval("SELECT public.fr_v23_admit($1,$2,$3,$4,$5,$6)",
+                        h["Authorization"].split()[1],t,UUID(c),new_member,date(2027,1,10),2)
+                    raise AssertionError("R105C187_2_CAPACITY_OVERFLOW_ACCEPTED")
+            except asyncpg.CheckViolationError as exc:
+                assert exc.sqlstate=="23514" and "capacity" in str(exc)
+            await post(f"/cycles/{c}/admissions",new_admission,h,409)
+            assert await consented_member_receipt()==consented_before
+            new_ws=await get(f"/cycles/{c}/workspace",new_headers)
+            assert new_ws["membership_id"]==str(new_member) and new_ws["summary"] is None and new_ws["items"]==[]
+            print("R105C187_2_CONSENTED_MEMBER_CAPACITY_409_NO_WRITES=PASS")
             # M41410: initial administrator, exact A, checkout and independent B.
             from m41410_admin_license_ci import exercise as exercise_admin, accept_b_and_member
             from hashlib import sha256
