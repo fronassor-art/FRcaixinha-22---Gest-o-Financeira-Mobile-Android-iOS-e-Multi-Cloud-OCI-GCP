@@ -72,3 +72,28 @@ def test_rollback_targets_only_new_function():
     assert ROLLBACK.count("DROP FUNCTION") == 1
     assert "DROP FUNCTION public.fr_v23_member_obligations(" in ROLLBACK
     assert "R105C208_ROLLBACK_PRESTATE" in ROLLBACK
+
+OPERATIONAL = (BASE / "r105c208_member_obligations_operational.sql").read_text()
+OPERATIONAL_ROLLBACK = (BASE / "r105c208_member_obligations_operational_rollback.sql").read_text()
+
+
+def test_operational_variant_has_distinct_guard_and_contract():
+    assert "frcaixinha_aistudio_dev" in OPERATIONAL
+    assert "session_user<>'frc_ai_owner'" in OPERATIONAL
+    assert "current_setting('port')::integer<>5433" in OPERATIONAL
+    assert "R105C208_OPERATIONAL_IDENTITY_BOUNDARY" in OPERATIONAL
+    assert "frc_ai_v23_owner" in OPERATIONAL
+    assert "GRANT EXECUTE" in OPERATIONAL
+    assert "frcaixinha_ci" not in OPERATIONAL
+    assert "DISPOSABLE_ONLY" not in OPERATIONAL
+    assert "R105C208_OPERATIONAL_POSTFLIGHT" in OPERATIONAL
+    assert OPERATIONAL.rstrip().endswith("COMMIT;")
+
+
+def test_operational_variant_preserves_ci_candidate_and_exact_inverse():
+    assert OPERATIONAL != FORWARD
+    assert "r105c208_member_obligations_ci_only" not in OPERATIONAL
+    assert OPERATIONAL_ROLLBACK.count("DROP FUNCTION") == 1
+    assert "R105C208_OPERATIONAL_ROLLBACK_PRESTATE" in OPERATIONAL_ROLLBACK
+    assert "REVOKE ALL ON FUNCTION" in OPERATIONAL_ROLLBACK
+    assert OPERATIONAL_ROLLBACK.rstrip().endswith("COMMIT;")
