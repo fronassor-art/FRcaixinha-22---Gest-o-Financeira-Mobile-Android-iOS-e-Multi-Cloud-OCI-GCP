@@ -1573,6 +1573,9 @@ async def main():
                 "VALUES($1,'TENANT_MEMBERSHIP',$2,$3,$4,'CI_VERIFIED_IDENTITY')",
                 doc, other_admin, other, "c"*64)
             c231_cycle_input = {**cycle, "request_id": str(uuid4())}
+            c231_raw_token = ho["Authorization"].split(" ", 1)[1]
+            assert await owner.fetchval("SELECT public.fr_v23_actor($1,$2,true)", c231_raw_token, other) == other_admin, "R105C231_SYNTHETIC_ADMIN_SESSION"
+            assert await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.contract_documents d JOIN public.contract_acceptances a ON a.document_id=d.id WHERE d.id=$1 AND d.document_kind=$4 AND d.published_at IS NOT NULL AND a.user_id=$2 AND a.tenant_id=$3 AND a.accepted_at>=d.published_at)", doc, other_admin, other, "TENANT_MEMBERSHIP"), "R105C231_SYNTHETIC_ADMIN_ACCEPTANCE"
             c231_prefix_v23 = f"{settings.API_V1_STR}/tenants/{other}/v23"
             c231_policy = await client.post(
                 c231_prefix_v23+"/policies/preview", json=c231_cycle_input, headers=ho)
