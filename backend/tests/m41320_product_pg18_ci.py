@@ -1715,6 +1715,7 @@ async def main():
                     c231_applied = False
             assert await owner.fetchval("SELECT to_regprocedure('public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)') IS NULL AND to_regprocedure('public.fr_v23_financial_integrity_preview(text,uuid,integer)') IS NULL") is True
             print("R105C231_SQL_MIGRATION_ROLLBACK=PASS")
+            await owner.execute("GRANT SELECT ON public.quotas TO frcaixinha_app_role")
             quota_oid=await owner.fetchval(
                 "SELECT 'public.fr_v23_quota_directory(text,uuid)'::regprocedure::oid")
             contract_oid=await owner.fetchval(
