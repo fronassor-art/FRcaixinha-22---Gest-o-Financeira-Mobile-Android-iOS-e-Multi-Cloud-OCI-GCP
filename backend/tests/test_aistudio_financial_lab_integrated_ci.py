@@ -31,7 +31,8 @@ from app.routers.member_cycle_previews import (
     get_my_cycle_risk_preview, get_admin_member_cycle_risk_preview,
 )
 from app.routers.member_obligations import (
-    get_my_member_obligations, get_admin_member_obligations,
+    _legacy_get_my_member_obligations as get_my_member_obligations,
+    _legacy_get_admin_member_obligations as get_admin_member_obligations,
 )
 
 from app.routers.financial_integrity_previews import (
