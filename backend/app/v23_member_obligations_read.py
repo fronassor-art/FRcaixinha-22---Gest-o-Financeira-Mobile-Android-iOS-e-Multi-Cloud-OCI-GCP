@@ -37,7 +37,7 @@ MONEY = frozenset(
 
 ENVELOPE = frozenset(
     "source tenant_id user_id role cycle_id membership_id "
-    "year contributions loans installments".split()
+    "year cycle_start cycle_end contributions loans installments".split()
 )
 
 
@@ -164,6 +164,19 @@ def decode_projection(
         if selected_member is not None and member != selected_member:
             _invalid()
 
+        boundaries = []
+        for key in ("cycle_start", "cycle_end"):
+            value = payload[key]
+            if type(value) is not str:
+                _invalid()
+            parsed = date.fromisoformat(value)
+            if parsed.isoformat() != value:
+                _invalid()
+            boundaries.append(parsed)
+        cycle_start, cycle_end = boundaries
+        if cycle_start.year != year or cycle_end < cycle_start:
+            _invalid()
+
         contributions = _rows(
             payload, "contributions", tenant, cycle, member
         )
@@ -174,7 +187,7 @@ def decode_projection(
         loan_ids = {row["id"] for row in loans}
         if any(row["loan_id"] not in loan_ids for row in installments):
             _invalid()
-        return cycle, member, contributions, loans, installments
+        return cycle, member, cycle_start, cycle_end, contributions, loans, installments
     except HTTPException:
         raise
     except (ValueError, TypeError, KeyError, ArithmeticError):
@@ -205,7 +218,7 @@ async def read_member_obligations(
     if row is None or set(row.keys()) != {"payload"}:
         _invalid()
 
-    cycle, member, contributions, loans, installments = decode_projection(
+    cycle, member, cycle_start, cycle_end, contributions, loans, installments = decode_projection(
         row["payload"],
         tenant=tenant,
         user=UUID(session.user_id),
@@ -217,4 +230,5 @@ async def read_member_obligations(
     return _build_report(
         tenant, cycle, member, year, as_of, session,
         contributions, loans, installments,
+        cycle_start, cycle_end,
     )

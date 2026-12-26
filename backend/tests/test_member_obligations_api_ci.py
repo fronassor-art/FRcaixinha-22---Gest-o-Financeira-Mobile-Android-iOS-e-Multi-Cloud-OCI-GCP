@@ -39,7 +39,7 @@ class ReadOnlyDB:
             assert "count(*) OVER ()" in sql and args[:2]==(T,2027)
             if args[2] not in (None,C):
                 return None
-            return {"id":C,"matched_cycles":1}
+            return {"id":C,"start_date":date(2027,1,1),"end_date":date(2027,12,31),"matched_cycles":1}
         if "FROM public.memberships" in sql:
             return {"id":M}
         raise AssertionError("Unexpected fetchrow: "+sql)

@@ -1259,7 +1259,7 @@ async def main():
                 # Verify required columns against the real PG18 schema.
                 c208_columns = {
                     "cycles": (
-                        "id", "tenant_id", "year",
+                        "id", "tenant_id", "year", "start_date", "end_date",
                     ),
                     "memberships": (
                         "id", "tenant_id", "user_id",
@@ -1509,7 +1509,7 @@ async def main():
                     c216_user = UUID(c216_payload["user_id"])
                     c216_role = c216_payload["role"]
 
-                    c216_cycle, c216_membership, c216_contrib, c216_loans, c216_installments = c216_decode(
+                    c216_cycle, c216_membership, c216_start, c216_end, c216_contrib, c216_loans, c216_installments = c216_decode(
                         json.dumps(c216_payload),
                         tenant=t,
                         user=c216_user,
@@ -1533,6 +1533,7 @@ async def main():
                         2026, date(2027, 2, 1),
                         c216_session, c216_contrib,
                         c216_loans, c216_installments,
+                        c216_start, c216_end,
                     )
 
                     assert c216_result.membership_id == str(ma)

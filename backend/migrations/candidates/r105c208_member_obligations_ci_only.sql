@@ -32,6 +32,8 @@ AS $$DECLARE
  a uuid;
  r text;
  c uuid;
+ cycle_start date;
+ cycle_end date;
  m uuid;
  n bigint;
  cr jsonb;
@@ -73,10 +75,17 @@ BEGIN
   RETURN jsonb_build_object('error','AMBIGUOUS_CYCLE');
  END IF;
 
- SELECT x.id INTO STRICT c
+ SELECT x.id,x.start_date,x.end_date
+ INTO STRICT c,cycle_start,cycle_end
  FROM public.cycles x
  WHERE x.tenant_id=p_tenant AND x.year=p_year
  AND (p_cycle IS NULL OR x.id=p_cycle);
+
+ IF cycle_start IS NULL OR cycle_end IS NULL
+ OR extract(year FROM cycle_start)::integer<>p_year
+ OR cycle_end<cycle_start THEN
+  RAISE EXCEPTION 'invalid cycle window' USING ERRCODE='22023';
+ END IF;
 
  SELECT count(*) INTO n
  FROM public.memberships x
@@ -174,6 +183,7 @@ BEGIN
  'source','POSTGRESQL_RLS',
  'tenant_id',p_tenant,'user_id',a,'role',r,
  'cycle_id',c,'membership_id',m,'year',p_year,
+ 'cycle_start',cycle_start,'cycle_end',cycle_end,
  'contributions',cr,'loans',lr,'installments',ir
  );
 END$$;

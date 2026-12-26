@@ -95,7 +95,7 @@ async def _snapshot(tenant_id: UUID, year: int, membership_id: UUID,
                     selected_cycle_id: UUID | None = None):
     _check(tenant_id, year, as_of, session)
     cycle = await conn.fetchrow(
-        "SELECT c.id, count(*) OVER () AS matched_cycles "
+        "SELECT c.id,c.start_date,c.end_date, count(*) OVER () AS matched_cycles "
         "FROM public.cycles c WHERE c.tenant_id=$1 AND c.year=$2 "
         "AND ($3::uuid IS NULL OR c.id=$3) ORDER BY c.id LIMIT 1",
         tenant_id, year, selected_cycle_id,
@@ -153,12 +153,14 @@ async def _snapshot(tenant_id: UUID, year: int, membership_id: UUID,
     return _build_report(
         tenant_id, cycle_id, membership_id, year,
         as_of, session, contrib, loan_rows, installment_rows,
+        cycle["start_date"], cycle["end_date"],
     )
 
 
 def _build_report(
     tenant_id, cycle_id, membership_id, year,
     as_of, session, contrib, loan_rows, installment_rows,
+    cycle_start=None, cycle_end=None,
 ):
     if any(len(rows)>MAX_ROWS for rows in (contrib,loan_rows,installment_rows)):
         raise HTTPException(503, detail="Histórico excede limite; relatório não pode ser truncado.")
@@ -185,6 +187,7 @@ def _build_report(
         ) for r in installment_rows)
         report = audit_member_obligations(
             tenant_id,cycle_id,membership_id,year,as_of,crows,lrows,irows,
+            cycle_start,cycle_end,
         )
     except (ValueError,TypeError,OverflowError) as exc:
         raise HTTPException(503, detail="Inconsistência cadastral; prévia bloqueada.") from exc

@@ -169,14 +169,14 @@ EXPECTED_R105C174_CONTRACTS_DEFINITION_SHA256 = "25c9248c38c2f142e9338dce820c52c
 R105C174_READ_EXECUTE = frozenset({QUOTA_DIRECTORY_SIGNATURE, OWN_CONTRACTS_SIGNATURE})
 
 R105C215_SIGNATURE = "fr_v23_member_obligations(text,uuid,integer,uuid,uuid)"
-R105C215_SOURCE_SHA256 = "639614ae352aa975fa3db0466632ff5ba3a33463c2e616107631f9b26f88f676"
-R105C215_DEFINITION_SHA256 = "47e825b2159c7bbf9b54abe094f7d5e3c0769bbbd24b419f8d71f8b5df4b0e51"
+R105C215_SOURCE_SHA256 = "d14b6237252f0831cebea473788fe8856b13a1a735d2cee9915b899bd1c0a268"
+R105C215_DEFINITION_SHA256 = "e07fb51a8798a31fe3070e0227fb0bd53cc7ead83a7b34856022b89f76ad5301"
 
 R105C215_REQUIRED_COLUMNS = {
     "sessions": frozenset(
         "active_role token_hash active_tenant_id user_id revoked_at expires_at".split()
     ),
-    "cycles": frozenset("id tenant_id year".split()),
+    "cycles": frozenset("id tenant_id year start_date end_date".split()),
     "memberships": frozenset("id tenant_id role user_id status".split()),
     "fr_v23_admission": frozenset("cycle_id membership_id".split()),
     "contributions": frozenset(

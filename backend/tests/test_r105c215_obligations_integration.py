@@ -31,6 +31,8 @@ def payload(role="TENANT_MEMBER"):
         "cycle_id": str(C),
         "membership_id": str(M),
         "year": 2027,
+        "cycle_start": "2027-01-01",
+        "cycle_end": "2027-12-31",
         "contributions": [{
             "id": str(P),
             "tenant_id": str(T),

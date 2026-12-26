@@ -258,3 +258,46 @@ def test_loan_with_disbursement_without_tz_rejected():
     with pytest.raises(ValueError):
         loan("DESEMBOLSADO").__class__(L,T,C,M,"DESEMBOLSADO",
                                          datetime(2027,1,20))
+
+
+def test_contractual_window_accepts_cross_year_and_rejects_outside():
+    cross_year = ContributionRecord(
+        UUID(int=701), T, C, M, "2027-01",
+        date(2027, 1, 10), 15000, 1, "PARCIAL",
+    )
+    result = audit_member_obligations(
+        T, C, M, 2026, date(2027, 1, 11),
+        (cross_year,), (), (),
+        date(2026, 12, 10), date(2027, 11, 10),
+    )
+    assert result.contribution_due_cents == 15000
+    assert result.contribution_paid_recorded_cents == 1
+    assert result.contribution_now_open_cents == 14999
+    for start, end in (
+        (date(2027, 1, 11), date(2027, 11, 10)),
+        (date(2026, 12, 10), date(2027, 1, 9)),
+        (date(2026, 1, 1), date(2026, 12, 31)),
+    ):
+        with pytest.raises(ValueError):
+            audit_member_obligations(
+                T, C, M, 2026, date(2027, 1, 11),
+                (cross_year,), (), (), start, end,
+            )
+    with pytest.raises(ValueError):
+        audit_member_obligations(
+            T, C, M, 2026, date(2027, 1, 11),
+            (replace(cross_year, membership_id=UUID(int=999)),),
+            (), (), date(2026, 12, 10), date(2027, 11, 10),
+        )
+
+
+def test_cycle_window_rejects_wrong_year_and_reverse_dates():
+    for start, end in (
+        (date(2027, 1, 1), date(2027, 12, 31)),
+        (date(2026, 12, 31), date(2026, 1, 1)),
+    ):
+        with pytest.raises(ValueError):
+            audit_member_obligations(
+                T, C, M, 2026, date(2027, 1, 11),
+                (), (), (), start, end,
+            )

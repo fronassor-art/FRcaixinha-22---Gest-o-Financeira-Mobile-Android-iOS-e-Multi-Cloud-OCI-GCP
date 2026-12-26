@@ -29,6 +29,8 @@ def test_authenticated_member_scope():
     assert "r='TENANT_ADMIN' AND p_member IS NULL" in FORWARD
     assert "x.user_id=a" in FORWARD
     assert "x.status='ATIVA'" in FORWARD
+    assert "x.start_date,x.end_date" in FORWARD
+    assert "'cycle_start',cycle_start,'cycle_end',cycle_end" in FORWARD
     assert "x.id=p_member" in FORWARD
     assert "ambiguous membership" in FORWARD
     assert "SELECT x.id INTO STRICT m" in FORWARD

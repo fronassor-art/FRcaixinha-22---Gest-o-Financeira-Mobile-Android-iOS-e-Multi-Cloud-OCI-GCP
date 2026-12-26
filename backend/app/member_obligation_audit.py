@@ -176,6 +176,7 @@ def audit_member_obligations(
     as_of: date, contributions: tuple[ContributionRecord, ...],
     loans: tuple[LoanRecord, ...],
     installments: tuple[InstallmentRecord, ...],
+    cycle_start: date | None = None, cycle_end: date | None = None,
 ) -> MemberObligationSnapshot:
     for value in (tenant_id, cycle_id, membership_id):
         _identity(value)
@@ -183,6 +184,11 @@ def audit_member_obligations(
         raise ValueError("Ano inválido")
     if type(as_of) is not date or not 2020 <= as_of.year <= 2100:
         raise ValueError("Data de análise inválida")
+    if cycle_start is None and cycle_end is None:
+        cycle_start, cycle_end = date(cycle_year, 1, 1), date(cycle_year, 12, 31)
+    if (type(cycle_start) is not date or type(cycle_end) is not date
+        or cycle_start.year != cycle_year or cycle_end < cycle_start):
+        raise ValueError("Janela contratual do ciclo inválida")
     if any(type(rows) is not tuple or len(rows) > MAX_ROWS
            for rows in (contributions, loans, installments)):
         raise ValueError("Relatório excede limite sem paginação")
@@ -194,7 +200,7 @@ def audit_member_obligations(
         if (not isinstance(c, ContributionRecord) or
             (c.tenant_id, c.cycle_id, c.membership_id) !=
             (tenant_id, cycle_id, membership_id) or
-            c.due_on.year != cycle_year):
+            not cycle_start <= c.due_on <= cycle_end):
             raise ValueError("Contribuição de outra identidade ou exercício")
         if c.id in seen_contrib or c.competence in seen_competence:
             raise ValueError("Contribuição duplicada")

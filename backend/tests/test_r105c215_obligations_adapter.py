@@ -20,6 +20,8 @@ def fixture():
         "cycle_id": str(C),
         "membership_id": str(M),
         "year": 2026,
+        "cycle_start": "2026-12-10",
+        "cycle_end": "2027-12-20",
         "contributions": [{
             "id": str(P),
             "tenant_id": str(T),
@@ -43,8 +45,8 @@ def decode(payload, **kwargs):
 
 
 def test_exact_money_and_cross_year():
-    cycle, member, rows, loans, installments = decode(fixture())
-    assert (cycle, member) == (C, M)
+    cycle, member, start, end, rows, loans, installments = decode(fixture())
+    assert (cycle, member, start, end) == (C, M, date(2026, 12, 10), date(2027, 12, 20))
     assert rows[0]["amount_due"] == Decimal("50.00")
     assert rows[0]["due_date"] == date(2027, 1, 10)
     assert loans == installments == []
@@ -120,6 +122,20 @@ def test_admin_explicit_scope():
 def test_row_ceiling():
     data = fixture()
     data["contributions"] *= 501
+    with pytest.raises(HTTPException) as err:
+        decode(data)
+    assert err.value.status_code == 503
+
+
+@pytest.mark.parametrize("key,value", [
+    ("cycle_start", "2027-01-01"),
+    ("cycle_end", "2026-12-09"),
+    ("cycle_end", "not-a-date"),
+    ("cycle_start", None),
+])
+def test_invalid_contractual_window(key, value):
+    data = fixture()
+    data[key] = value
     with pytest.raises(HTTPException) as err:
         decode(data)
     assert err.value.status_code == 503
