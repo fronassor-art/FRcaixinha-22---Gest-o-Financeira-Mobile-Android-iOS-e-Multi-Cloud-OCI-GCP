@@ -522,7 +522,7 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
             rows = await conn.fetch(
                 "SELECT id,competence,due_date,amount_due,amount_paid,payment_status,paid_at FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3 ORDER BY competence,id LIMIT 121",
                 tenant, cycle["id"], membership["id"])
-            return cycle["id"], membership["id"], cycle["start_date"], cycle["end_date"], cycle["is_owner_box"], [dict(row) for row in rows]
+            return cycle["id"], uuid.UUID(str(membership["id"])), cycle["start_date"], cycle["end_date"], cycle["is_owner_box"], [dict(row) for row in rows]
 
         async def integrity_projection_for_lab(*, token, tenant, year, user):
             conn = token
