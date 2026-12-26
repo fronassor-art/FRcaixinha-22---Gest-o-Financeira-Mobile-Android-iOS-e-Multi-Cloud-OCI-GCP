@@ -172,6 +172,8 @@ R105C215_SIGNATURE = "fr_v23_member_obligations(text,uuid,integer,uuid,uuid)"
 R105C231_MEMBER_SIGNATURE = "fr_v23_member_cycle_preview(text,uuid,integer,uuid)"
 R105C231_INTEGRITY_SIGNATURE = "fr_v23_financial_integrity_preview(text,uuid,integer)"
 R105C231_READ_EXECUTE = frozenset({R105C231_MEMBER_SIGNATURE, R105C231_INTEGRITY_SIGNATURE})
+R105C231_MEMBER_DEFINITION_SHA256 = "3ee0f4758e29ca7b7d78cb62e9c0c38b029eef537a54c23353cfbeeb87f826bb"
+R105C231_INTEGRITY_DEFINITION_SHA256 = "11a866c53ca495f14efbbe2942e50ab224822e4bdc8fe3097c6f69897004a357"
 R105C215_SOURCE_SHA256 = "d14b6237252f0831cebea473788fe8856b13a1a735d2cee9915b899bd1c0a268"
 R105C215_DEFINITION_SHA256 = "e07fb51a8798a31fe3070e0227fb0bd53cc7ead83a7b34856022b89f76ad5301"
 
@@ -502,8 +504,10 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
             expected[signature] = "SOURCE_PINNED"
         if R105C215_SIGNATURE in observed:
             expected[R105C215_SIGNATURE] = R105C215_DEFINITION_SHA256
-        for signature in R105C231_READ_EXECUTE.intersection(observed):
-            expected[signature] = "R105C231_SOURCE_PINNED"
+        if R105C231_MEMBER_SIGNATURE in observed:
+            expected[R105C231_MEMBER_SIGNATURE] = R105C231_MEMBER_DEFINITION_SHA256
+        if R105C231_INTEGRITY_SIGNATURE in observed:
+            expected[R105C231_INTEGRITY_SIGNATURE] = R105C231_INTEGRITY_DEFINITION_SHA256
         for signature, digest in expected.items():
             row = observed[signature]
             definition_digest = hashlib.sha256(row["definition"].encode("utf-8")).hexdigest()
