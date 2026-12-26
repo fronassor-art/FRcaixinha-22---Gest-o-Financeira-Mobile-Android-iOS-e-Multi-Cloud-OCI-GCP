@@ -145,3 +145,60 @@ def test_r105c175_candidate_inventory(drift, monkeypatch):
         )
     with pytest.raises(plan.PlanDenied):
         plan.r105c175_inventory(ROOT, tracked)
+
+
+def test_r105c208_closed_ci_inventory():
+    head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT, text=True
+    ).strip()
+
+    tracked = plan.tracked_blobs(ROOT, head)
+    rows = plan.r105c208_ci_inventory(ROOT, tracked)
+
+    assert len(rows) == 2
+    assert {r["path"] for r in rows} == set(
+        plan.R105C208_CI_ONLY_CANDIDATES
+    )
+
+    for row in rows:
+        assert row["classification"] == "CANDIDATE_ONLY"
+        assert row["execution_scope"] == "DISPOSABLE_CI_ONLY"
+        assert row["application"] == "DO_NOT_APPLY"
+        assert row["apply_authorized"] is False
+
+    dossier = plan.build_plan(head)
+    assert dossier["ci_only_candidates"] == rows
+
+    operational = {
+        r["path"] for r in dossier["operational_candidates"]
+    }
+    assert not operational.intersection(
+        plan.R105C208_CI_ONLY_CANDIDATES
+    )
+    assert dossier["production"] == "BLOCKED"
+    assert dossier["migrations_authorized"] is False
+
+
+@pytest.mark.parametrize("drift", ["missing", "blob", "hash"])
+def test_r105c208_inventory_rejects_drift(drift, monkeypatch):
+    head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT, text=True
+    ).strip()
+
+    tracked = plan.tracked_blobs(ROOT, head)
+    path = next(iter(plan.R105C208_CI_ONLY_CANDIDATES))
+
+    if drift == "missing":
+        tracked.pop(path)
+    elif drift == "blob":
+        tracked[path] = "0" * 40
+    else:
+        monkeypatch.setitem(
+            plan.R105C208_CI_ONLY_CANDIDATES,
+            path, "0" * 64
+        )
+
+    with pytest.raises(plan.PlanDenied, match="M42540_R105C208"):
+        plan.r105c208_ci_inventory(ROOT, tracked)
