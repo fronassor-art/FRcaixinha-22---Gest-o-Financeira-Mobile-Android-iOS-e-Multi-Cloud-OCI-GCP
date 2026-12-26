@@ -38,7 +38,10 @@ def test_no_silent_truncation():
     assert FORWARD.count("LIMIT 501") == 3
     for name in ("cr", "lr", "ir"):
         assert f"jsonb_array_length({name})>500" in FORWARD
-    assert "annual contract mismatch" in FORWARD
+    assert "annual contract mismatch" not in FORWARD
+    assert "extract(year FROM x.due_date)" not in FORWARD
+    assert "FROM public.fr_v23_admission ad" in FORWARD
+    assert "ad.cycle_id=c AND ad.membership_id=m" in FORWARD
 
 
 def test_exact_decimal_transport():

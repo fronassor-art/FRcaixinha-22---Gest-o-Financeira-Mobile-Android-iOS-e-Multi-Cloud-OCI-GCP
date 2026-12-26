@@ -1312,6 +1312,180 @@ async def main():
 
                 print("R105C208_SCHEMA_AND_CUSTODY=PASS")
 
+                # R105C211: exercise the candidate using the existing
+                # synthetic identities, without publishing operational ACL.
+                c211_role = "frcaixinha_pg18_v23_owner_ci"
+                c211_app = "frcaixinha_pg18_app"
+
+                assert await owner.fetchval(
+                    "SELECT current_database()"
+                ) == "frcaixinha_ci"
+
+                for table, columns in c208_columns.items():
+                    for column in columns:
+                        if not await owner.fetchval(
+                            "SELECT has_column_privilege($1,$2,$3,'SELECT')",
+                            c211_role, "public."+table, column
+                        ):
+                            await owner.execute(
+                                f"GRANT SELECT ({column}) ON "
+                                f"public.{table} TO {c211_role}"
+                            )
+
+                # The new relation requires an explicit CI-only
+                # owner read policy. All changes are rolled back.
+                await owner.execute(
+                    "CREATE POLICY r105c211_ci_owner_read "
+                    "ON public.loan_installments FOR SELECT "
+                    "TO frcaixinha_pg18_v23_owner_ci USING (true)"
+                )
+
+                await owner.execute(
+                    f"GRANT EXECUTE ON FUNCTION {c208_sig} "
+                    f"TO {c211_app}"
+                )
+
+                assert await owner.fetchval(
+                    "SELECT has_function_privilege($1,$2,'EXECUTE')",
+                    c211_app, c208_sig
+                )
+
+                assert not await owner.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM pg_proc p, "
+                    "LATERAL aclexplode(coalesce(p.proacl,"
+                    "acldefault('f',p.proowner))) a "
+                    "WHERE p.oid=to_regprocedure($1) "
+                    "AND a.grantee=0 AND a.privilege_type='EXECUTE')",
+                    c208_sig
+                )
+
+                # Validate actual SQL execution and authorization
+                # under the restricted effective role.
+                await owner.execute("SET LOCAL ROLE "+c211_app)
+
+                assert await owner.fetchval(
+                    "SELECT current_user"
+                ) == c211_app
+
+                c211_statement = (
+                    "SELECT public.fr_v23_member_obligations"
+                    "($1,$2,$3,$4,$5)::text"
+                )
+
+                async def c211_call(headers, tenant_id, year,
+                                    cycle_id=None, membership_id=None):
+                    raw = headers["Authorization"].split(" ",1)[1]
+                    return json.loads(await owner.fetchval(
+                        c211_statement, raw, tenant_id, year,
+                        cycle_id, membership_id
+                    ))
+
+                # A nonexistent year must not fabricate a cycle
+                # or financial information.
+                missing = await c211_call(ha,t,2099)
+                assert missing == {"error":"CYCLE_NOT_FOUND"}
+
+                # Each negative call uses a savepoint so a denied
+                # statement cannot abort the surrounding experiment.
+                async def c211_denied(label, headers, tenant_id,
+                                      membership_id=None):
+                    await owner.execute("SAVEPOINT c211_negative")
+                    try:
+                        await c211_call(
+                            headers,tenant_id,2099,
+                            membership_id=membership_id
+                        )
+                    except asyncpg.PostgresError as exc:
+                        assert exc.sqlstate == "42501", (
+                            label, exc.sqlstate
+                        )
+                    else:
+                        raise AssertionError(label+"_ACCEPTED")
+                    finally:
+                        await owner.execute(
+                            "ROLLBACK TO SAVEPOINT c211_negative"
+                        )
+                        await owner.execute(
+                            "RELEASE SAVEPOINT c211_negative"
+                        )
+                    print(label+"=PASS")
+
+                await c211_denied(
+                    "R105C211_MEMBER_OTHER_MEMBERSHIP",ha,t,mb
+                )
+                await c211_denied(
+                    "R105C211_CROSS_TENANT",ho,t,ma
+                )
+                await c211_denied(
+                    "R105C211_ADMIN_WITHOUT_MEMBER",h,t
+                )
+                await c211_denied(
+                    "R105C211_INVALID_TOKEN",
+                    {"Authorization":"Bearer "+"0"*64},t
+                )
+
+
+                # Existing admitted member: cycle begins in 2026,
+                # while the registered obligations mature in 2027.
+                member_result = await c211_call(
+                    ha,t,2026,UUID(c)
+                )
+                admin_result = await c211_call(
+                    h,t,2026,UUID(c),ma
+                )
+
+                assert member_result["source"] == "POSTGRESQL_RLS"
+                assert member_result["tenant_id"] == str(t)
+                assert member_result["membership_id"] == str(ma)
+                assert member_result["cycle_id"] == c
+                assert member_result["role"] == "TENANT_MEMBER"
+                assert admin_result["role"] == "TENANT_ADMIN"
+
+                for field in (
+                    "contributions","loans","installments"
+                ):
+                    assert member_result[field] == admin_result[field]
+
+                assert len(member_result["contributions"]) == 11
+
+                for row in member_result["contributions"]:
+                    assert row["tenant_id"] == str(t)
+                    assert row["cycle_id"] == c
+                    assert row["membership_id"] == str(ma)
+
+                assert any(
+                    row["due_date"].startswith("2027-")
+                    for row in member_result["contributions"]
+                )
+
+                ambiguous = await c211_call(ha,t,2026)
+                assert ambiguous == {"error":"AMBIGUOUS_CYCLE"}
+
+                await owner.execute("SAVEPOINT c211_unadmitted")
+                try:
+                    await c211_call(hb,t,2026,UUID(c))
+                except asyncpg.PostgresError as exc:
+                    assert exc.sqlstate == "42501"
+                else:
+                    raise AssertionError(
+                        "R105C211_UNADMITTED_MEMBER_ACCEPTED"
+                    )
+                finally:
+                    await owner.execute(
+                        "ROLLBACK TO SAVEPOINT c211_unadmitted"
+                    )
+                    await owner.execute(
+                        "RELEASE SAVEPOINT c211_unadmitted"
+                    )
+
+                print("R105C211_CROSS_YEAR_OBLIGATIONS=PASS")
+                print("R105C211_ADMIN_MEMBER_PARITY=PASS")
+                print("R105C211_UNADMITTED_MEMBER=DENIED")
+
+                await owner.execute("RESET ROLE")
+                print("R105C211_AUTHORIZATION_SQL=PASS")
+
+
             finally:
                 await owner.execute("ROLLBACK")
 

@@ -105,6 +105,14 @@ BEGIN
  OR (r='TENANT_ADMIN' AND x.id=p_member)
  );
 
+
+ IF NOT EXISTS (
+  SELECT 1 FROM public.fr_v23_admission ad
+  WHERE ad.cycle_id=c AND ad.membership_id=m
+ ) THEN
+  RAISE EXCEPTION 'denied' USING ERRCODE='42501';
+ END IF;
+
  SELECT coalesce(jsonb_agg(to_jsonb(x)),
  '[]'::jsonb) INTO cr
  FROM (
@@ -152,15 +160,7 @@ BEGIN
  LIMIT 501
  ) x;
 
- IF EXISTS (
- SELECT 1 FROM public.contributions x
- WHERE x.tenant_id=p_tenant
- AND x.cycle_id=c AND x.membership_id=m
- AND extract(year FROM x.due_date)<>p_year
- ) THEN
-  RAISE EXCEPTION 'annual contract mismatch'
-  USING ERRCODE='22023';
- END IF;
+ -- Cycle obligations may span calendar years.
 
  IF jsonb_array_length(cr)>500
  OR jsonb_array_length(lr)>500
@@ -171,7 +171,7 @@ BEGIN
  END IF;
 
  RETURN jsonb_build_object(
- 'source','POSTGRESQL_V23_ATTESTED',
+ 'source','POSTGRESQL_RLS',
  'tenant_id',p_tenant,'user_id',a,'role',r,
  'cycle_id',c,'membership_id',m,'year',p_year,
  'contributions',cr,'loans',lr,'installments',ir
