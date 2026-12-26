@@ -296,3 +296,52 @@ async def test_v23_contribution_route_is_no_store_and_returns_scoped_projection(
     assert response.headers["cache-control"] == "no-store"
     assert result["tenant_id"] == str(tenant)
     assert result["items"][0]["membership_id"] == str(member)
+
+
+@pytest.mark.parametrize("due,paid,status", [
+    (14999, 0, "PENDENTE"),
+    (15000, 1, "PENDENTE"),
+    (15000, 0, "PARCIAL"),
+    (15000, 15000, "PARCIAL"),
+    (15000, 14999, "QUITADA"),
+    (15000, 15001, "QUITADA"),
+    (15000, -1, "PARCIAL"),
+    (True, 0, "PENDENTE"),
+])
+def test_r105c206_invalid_contribution_amount(due, paid, status):
+    from app.v23_contribution_read import _validate_contribution_amount
+    with pytest.raises(HTTPException) as exc:
+        _validate_contribution_amount({
+            "due_cents": due,
+            "paid_cents": paid,
+            "payment_status": status,
+        })
+    assert exc.value.status_code == 503
+
+
+@pytest.mark.parametrize("due,paid,status", [
+    (15000, 0, "PENDENTE"),
+    (15000, 5000, "PARCIAL"),
+    (15000, 15000, "QUITADA"),
+    (25000, 0, "PENDENTE"),
+])
+def test_r105c206_valid_contribution_amount(due, paid, status):
+    from app.v23_contribution_read import _validate_contribution_amount
+    _validate_contribution_amount({
+        "due_cents": due,
+        "paid_cents": paid,
+        "payment_status": status,
+    })
+
+
+@pytest.mark.asyncio
+async def test_r105c206_annual_rejects_cross_tenant_before_sql():
+    tenant, other, user = (uuid.uuid4() for _ in range(3))
+    conn = ReadConnection([])
+    with pytest.raises(HTTPException) as exc:
+        await annual_contribution_totals(
+            conn, request(), tenant, 2026,
+            session(user, other)
+        )
+    assert exc.value.status_code == 403
+    assert conn.calls == []

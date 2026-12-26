@@ -14,6 +14,21 @@ _DIRECTORY = "SELECT public.fr_v23_cycle_directory($1,$2,$3)::text AS payload"
 _WORKSPACE = "SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload"
 _PAGE = 50
 _MAX_CONTRIBUTIONS = 10_000
+_MIN_CONTRIBUTION_CENTS = 15_000
+
+
+def _validate_contribution_amount(item):
+    due = item["due_cents"]
+    paid = item["paid_cents"]
+    status = item["payment_status"]
+    if (type(due) is not int or type(paid) is not int
+            or not _MIN_CONTRIBUTION_CENTS <= due
+            or not 0 <= paid <= due
+            or status not in ("PENDENTE", "PARCIAL", "QUITADA")
+            or (status == "QUITADA") != (paid == due)
+            or (status == "PENDENTE" and paid != 0)
+            or (status == "PARCIAL" and not 0 < paid < due)):
+        _blocked()
 
 
 def _blocked():
@@ -108,6 +123,7 @@ async def v23_contribution_list(conn, request, tenant_id: UUID,
                         or workspace.get("role") != session.role):
                     _blocked()
                 for item in workspace["items"]:
+                    _validate_contribution_amount(item)
                     ident = item["contribution_id"]
                     if ident in seen_rows or len(rows) >= _MAX_CONTRIBUTIONS:
                         _blocked()
@@ -147,6 +163,10 @@ async def annual_contribution_totals(conn, request, tenant_id: UUID, year: int,
             or not 2020 <= year <= 2100
             or type(session) is not AuthenticatedSession):
         raise HTTPException(422, "Consulta anual inválida.",
+                            headers={"Cache-Control": "no-store"})
+    if (session.role not in ("TENANT_ADMIN", "TENANT_MEMBER")
+            or session.tenant_id != str(tenant_id)):
+        raise HTTPException(403, "Consulta fora do escopo autorizado.",
                             headers={"Cache-Control": "no-store"})
     token = bearer_token(request)
     cycles, seen = [], set()
@@ -192,19 +212,20 @@ async def annual_contribution_totals(conn, request, tenant_id: UUID, year: int,
                     if (type(competence) is not str
                             or re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", competence) is None):
                         _blocked()
-                    if not competence.startswith(f"{year:04d}-"):
-                        continue
+                    _validate_contribution_amount(item)
                     ident = item["contribution_id"]
                     if ident in seen_items:
                         _blocked()
                     seen_items.add(ident)
+                    rows_seen += 1
+                    if rows_seen > 100_000:
+                        _blocked()
+                    if not competence.startswith(f"{year:04d}-"):
+                        continue
                     count += 1
                     pending += int(item["payment_status"] != "QUITADA")
                     due += item["due_cents"]
                     paid += item["paid_cents"]
-                    rows_seen += 1
-                    if rows_seen > 100_000:
-                        _blocked()
                 if not workspace["has_more"]:
                     break
                 offset += _PAGE
