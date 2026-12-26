@@ -1681,8 +1681,59 @@ async def main():
                 # the HTTP test override only substitutes the release dependency.
                 denied=await client.post(prefix+"/policies/preview",json=cycle,headers=h)
                 assert denied.status_code==403 and denied.headers["cache-control"]=="no-store"
-                denied=await client.post(prefix+"/manual-receipts",json=new_receipt(obligation2,1000),headers=h)
-                assert denied.status_code==403 and denied.headers["cache-control"]=="no-store"
+                receipt_probe = new_receipt(obligation2,1000)
+                from app.routers.product_v23 import ReceiptInput
+                from app.v23_transaction import _valid_call_shape, PRODUCT_SQL
+
+                validated_receipt = ReceiptInput.model_validate(receipt_probe)
+
+                receipt_statement = (
+                    "SELECT public.fr_v23_record($1,$2,$3,$4,$5,$6,$7,$8,$9) AS receipt_id"
+                )
+                receipt_args = (
+                    h["Authorization"].split()[1],
+                    t,
+                    validated_receipt.request_id,
+                    validated_receipt.contribution_id,
+                    validated_receipt.cents,
+                    validated_receipt.method,
+                    validated_receipt.occurred,
+                    validated_receipt.reference,
+                    validated_receipt.evidence_ref,
+                )
+
+                print(
+                    "R105C212_RECEIPT_STATEMENT_REGISTERED="
+                    + str(receipt_statement in PRODUCT_SQL)
+                )
+                print(
+                    "R105C212_RECEIPT_CALL_SHAPE="
+                    + str(_valid_call_shape(
+                        receipt_statement, receipt_args,
+                        read_only=False
+                    ))
+                )
+
+                denied = await client.post(
+                    prefix+"/manual-receipts",
+                    json=receipt_probe,
+                    headers=h
+                )
+
+                print(
+                    "R105C212_RECEIPT_HTTP_STATUS="
+                    + str(denied.status_code)
+                )
+                print(
+                    "R105C212_RECEIPT_NO_STORE="
+                    + str(denied.headers.get("cache-control")=="no-store")
+                )
+
+                assert denied.status_code==403 and denied.headers.get("cache-control")=="no-store", (
+                    "R105C212_RECEIPT_DENIAL_MISMATCH",
+                    denied.status_code,
+                    denied.headers.get("cache-control")=="no-store",
+                )
                 # Existing Android parsers consume actual HTTP readbacks under
                 # the restricted login. No synthetic payload substitution.
                 member_scope={"userId":str(member_a),"tenantId":str(t),"role":"TENANT_MEMBER"}
