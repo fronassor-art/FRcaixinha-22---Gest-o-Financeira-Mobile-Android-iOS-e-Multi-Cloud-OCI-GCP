@@ -25,18 +25,22 @@ def session(role="TENANT_ADMIN",tenant=T):
 
 
 class ReadDB:
-    def __init__(self, *, paid=True, missing_cycle=False):
+    def __init__(self, *, paid=True, missing_cycle=False, cycle_year=2027, start=None, end=None, competence="2027-01"):
         self.paid=paid
         self.missing_cycle=missing_cycle
+        self.cycle_year=cycle_year
+        self.start=start or date(cycle_year,1,1)
+        self.end=end or date(cycle_year,12,31)
+        self.competence=competence
         self.calls=[]
     async def fetchrow(self,query,*args):
         self.calls.append(("fetchrow",query,args))
         assert "FROM public.cycles" in query
-        assert args==(T,2027)
+        assert args==(T,self.cycle_year)
         if self.missing_cycle:
             return None
-        return dict(id=CID,year=2027,status="ABERTO",
-                    start_date=date(2027,1,1),end_date=date(2027,12,31))
+        return dict(id=CID,year=self.cycle_year,status="ABERTO",
+                    start_date=self.start,end_date=self.end)
     async def fetch(self,query,*args):
         self.calls.append(("fetch",query,args))
         assert args[0]==T
@@ -46,7 +50,7 @@ class ReadDB:
               dict(id=ADMIN,tenant_id=T,user_id=ADMIN,role="TENANT_ADMIN",status="ATIVA")]
         if "FROM public.contributions" in query:
             return [dict(id=PAY,tenant_id=T,cycle_id=CID,membership_id=MEM,
-                competence="2027-01",amount_due=Decimal("150.00"),
+                competence=self.competence,amount_due=Decimal("150.00"),
                 amount_paid=Decimal("150.00") if self.paid else Decimal("0.00"),
                 payment_status="QUITADA" if self.paid else "PENDENTE")]
         if "FROM public.policies" in query:
@@ -160,3 +164,17 @@ def test_route_is_get_only_and_session_protected():
       if getattr(route,"path","").endswith("/financial-integrity/preview")]
     assert len(matches)==1
     assert matches[0].methods=={"GET"}
+
+
+@pytest.mark.asyncio
+async def test_interannual_cycle_december_2026_through_december_2027_is_accepted():
+    db=ReadDB(cycle_year=2026,start=date(2026,12,1),end=date(2027,12,31),competence="2027-12")
+    result=await get_tenant_financial_integrity_preview(T,2026,session(),db)
+    assert result.status=="REGISTERED_INTEGRITY_ONLY" and result.registered_due_cents==15000
+
+@pytest.mark.asyncio
+async def test_interannual_cycle_rejects_competence_after_contract_window():
+    db=ReadDB(cycle_year=2026,start=date(2026,12,1),end=date(2027,12,31),competence="2028-01")
+    with pytest.raises(HTTPException) as err:
+        await get_tenant_financial_integrity_preview(T,2026,session(),db)
+    assert err.value.status_code==503

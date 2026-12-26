@@ -51,7 +51,7 @@ async def get_tenant_financial_integrity_preview(
         raise HTTPException(status_code=404,detail="Ciclo inexistente.")
     # Sem snapshot bancário. Se o ciclo estiver com datas inválidas, não
     # prosseguir sob hipótese de que um saldo possa ser fechamento.
-    if (cycle["start_date"].year!=year or cycle["end_date"].year!=year or
+    if (cycle["start_date"].year!=year or
         cycle["start_date"]>cycle["end_date"]):
         raise HTTPException(status_code=503,detail="Período de ciclo inconsistente.")
     mid=await conn.fetch(
@@ -106,6 +106,7 @@ async def get_tenant_financial_integrity_preview(
     try:
         data=analyze_financial_integrity(
             tenant_id=tenant_id,cycle_id=_uid(cycle["id"]),year=year,
+            cycle_start=cycle["start_date"],cycle_end=cycle["end_date"],
             cycle_status=cycle["status"],
             members=tuple(MemberFact(
                 _uid(row["id"]),_uid(row["tenant_id"]),

@@ -1,5 +1,6 @@
 """M601–M760: invariantes de escrituração versus cadastro (zero dinheiro real)."""
 from dataclasses import replace
+from datetime import date
 from decimal import Decimal
 from uuid import UUID
 import pytest
@@ -21,7 +22,7 @@ ACCOUNTS=("1.1.1","1.2.1","2.1.1","2.2.1","4.1.1")
 
 def make(*,amounts=(15000,7500,0),ledger_change=0,extra_members=0,
          policy_count=1,owner=T,year=2027,cycle_status="ABERTO",
-         account_codes=ACCOUNTS):
+         account_codes=ACCOUNTS,cycle_start=None,cycle_end=None):
     members=[MemberFact(A,owner,UUID(int=88),"TENANT_ADMIN","ATIVA"),
              MemberFact(M1,owner,UUID(int=88),"TENANT_MEMBER","ATIVA"),
              MemberFact(M2,owner,UUID(int=89),"TENANT_MEMBER","ATIVA")]
@@ -45,6 +46,8 @@ def make(*,amounts=(15000,7500,0),ledger_change=0,extra_members=0,
                  Decimal("15.00"),Decimal("85.00"),15000,"ACTIVE")
                  for j in range(policy_count))
     return dict(tenant_id=T,cycle_id=CYCLE,year=year,
+        cycle_start=cycle_start or date(year,1,1),
+        cycle_end=cycle_end or date(year,12,31),
         cycle_status=cycle_status,members=tuple(members),
         contributions=tuple(rows),ledger=tuple(postings),
         policies=policies,account_codes=tuple(account_codes))
@@ -273,3 +276,18 @@ def test_response_limit_prevents_truncated_all_member_report():
     assert len(d["members"])>500
     with pytest.raises(ValueError):
         analyze_financial_integrity(**d)
+
+
+def test_interannual_contract_accepts_competencies_inside_actual_window():
+    args=make(amounts=(15000,7500,0),year=2026,cycle_start=date(2026,12,1),cycle_end=date(2027,12,31))
+    args["contributions"]=tuple(replace(row,competence=competence) for row,competence in zip(args["contributions"],("2026-12","2027-01","2027-12")))
+    result=analyze_financial_integrity(**args)
+    assert result.registered_due_cents==45000 and result.registered_paid_cents==22500
+    assert result.status=="REGISTERED_INTEGRITY_ONLY"
+
+
+def test_interannual_contract_rejects_competence_outside_window():
+    args=make(amounts=(15000,),year=2026,cycle_start=date(2026,12,1),cycle_end=date(2027,12,31))
+    args["contributions"]=(replace(args["contributions"][0],competence="2028-01"),)
+    with pytest.raises(ValueError,match="competência válida"):
+        analyze_financial_integrity(**args)

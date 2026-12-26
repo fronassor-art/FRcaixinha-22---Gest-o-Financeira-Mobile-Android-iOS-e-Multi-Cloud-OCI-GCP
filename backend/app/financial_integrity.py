@@ -5,6 +5,7 @@ do PostgreSQL. NUNCA identifica extrato bancário, webhook, lucro disponível
 ou autorização de fechamento. Nenhum INSERT/UPDATE/DELETE nem Pix.
 """
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
@@ -109,6 +110,7 @@ class AuditResult:
 
 def analyze_financial_integrity(
     *, tenant_id: UUID, cycle_id: UUID, year: int, cycle_status: str,
+    cycle_start: date | None = None, cycle_end: date | None = None,
     members: tuple[MemberFact, ...],
     contributions: tuple[ContributionFact, ...],
     ledger: tuple[LedgerFact, ...],
@@ -120,6 +122,13 @@ def analyze_financial_integrity(
         type(year) is not int or not 2020 <= year <= 2100 or
         cycle_status not in ("ABERTO","CONGELADO","EM_APURACAO","LIQUIDADO")):
         raise ValueError("Ciclo inválido")
+    cycle_start = cycle_start or date(year, 1, 1)
+    cycle_end = cycle_end or date(year, 12, 31)
+    if (type(cycle_start) is not date or type(cycle_end) is not date or
+        cycle_start.year != year or cycle_start > cycle_end):
+        raise ValueError("Janela contratual do ciclo inválida")
+    first_month = cycle_start.year * 12 + cycle_start.month - 1
+    last_month = cycle_end.year * 12 + cycle_end.month - 1
     for records in (members,contributions,ledger,policies,account_codes):
         if type(records) is not tuple or len(records)>MAX_RECORDS:
             raise ValueError("Relatório excede limite, não pode ser truncado")
@@ -191,8 +200,9 @@ def analyze_financial_integrity(
             c.cycle_id!=cycle_id or c.membership_id not in member_role_ids or
             type(c.id) is not UUID or
             not isinstance(c.competence,str) or len(c.competence)!=7 or
-            c.competence[:5]!=f"{year}-" or
-            not c.competence[5:].isdigit() or not 1<=int(c.competence[5:])<=12):
+            not c.competence[:4].isdigit() or c.competence[4]!="-" or
+            not c.competence[5:].isdigit() or not 1<=int(c.competence[5:])<=12 or
+            not first_month <= int(c.competence[:4])*12 + int(c.competence[5:])-1 <= last_month):
             raise ValueError("Contribuição sem vínculo de membro, ciclo ou competência válida")
         if c.id in seen_contrib or (c.membership_id,c.competence) in competence_keys:
             raise ValueError("Obrigação duplicada")

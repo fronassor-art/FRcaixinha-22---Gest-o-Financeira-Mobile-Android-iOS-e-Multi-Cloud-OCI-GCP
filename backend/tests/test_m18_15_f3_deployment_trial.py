@@ -20,6 +20,10 @@ R95_RECEIPT_BLOB = "efbe8a3a05133ebee088119a844a2b6d3214d54a"
 R94_MEMBER_PATH = "backend/app/cycle_identity_registration_ci.py"
 R92_MEMBER_BLOB = "e280a746a40c1ce04408c52b9809e2d3623ecc37"
 R94_MEMBER_BLOB = "d3a67ec82b5c17410bb8735a10e96a7cb69e9216"
+R105C230_FINANCIAL_BLOB = "910b2868e5995b1b8ccf03583335b1fbf39cc202"
+R105C230_FINANCIAL_ROUTER_BLOB = "a3a40a287e9e2d97f0e28dcfc8004dce0d3dd87d"
+FINANCIAL_PATH = "backend/app/financial_integrity.py"
+FINANCIAL_ROUTER_PATH = "backend/app/routers/financial_integrity_previews.py"
 
 def current_expected():
     pins = f.expected()
@@ -27,7 +31,9 @@ def current_expected():
         raise AssertionError("historical source contract changed")
     if pins.get(R94_MEMBER_PATH) != R92_MEMBER_BLOB:
         raise AssertionError("historical member source contract changed")
-    return dict(pins, **{R93_PATH: R95_RECEIPT_BLOB, R94_MEMBER_PATH: R94_MEMBER_BLOB})
+    return dict(pins, **{R93_PATH: R95_RECEIPT_BLOB, R94_MEMBER_PATH: R94_MEMBER_BLOB,
+        FINANCIAL_PATH: R105C230_FINANCIAL_BLOB,
+        FINANCIAL_ROUTER_PATH: R105C230_FINANCIAL_ROUTER_BLOB})
 
 class Trial(unittest.TestCase):
     def test_exact_delta(self):
@@ -40,7 +46,8 @@ class Trial(unittest.TestCase):
         head=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip()
         old,new=f.expected(),current_expected()
         self.assertEqual(set(old),set(new))
-        self.assertEqual({n for n in old if old[n]!=new[n]},{R93_PATH,R94_MEMBER_PATH})
+        self.assertEqual({n for n in old if old[n]!=new[n]},
+            {R93_PATH,R94_MEMBER_PATH,FINANCIAL_PATH,FINANCIAL_ROUTER_PATH})
         previous=dict(old, **{R93_PATH:R93_BLOB})
         with self.assertRaisesRegex(f.r8.Blocked,"F3C_LOCAL_TRACKED_SCOPE"):
             f.verify_checkout(root,head,shutil.which("git"),previous)
