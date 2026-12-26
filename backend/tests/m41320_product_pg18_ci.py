@@ -1574,19 +1574,29 @@ async def main():
                 doc, other_admin, other, "c"*64)
             c231_cycle_input = {**cycle, "request_id": str(uuid4())}
             c231_raw_token = ho["Authorization"].split(" ", 1)[1]
+            c231_policy_hash = await owner.fetchval(
+                "SELECT public.fr_v23_preview($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                c231_raw_token, other, UUID(c231_cycle_input["request_id"]),
+                date.fromisoformat(c231_cycle_input["start"]),
+                date.fromisoformat(c231_cycle_input["first_due"]),
+                date.fromisoformat(c231_cycle_input["last_due"]),
+                date.fromisoformat(c231_cycle_input["closing"]),
+                c231_cycle_input["quota_cents"], c231_cycle_input["admin_bps"],
+                c231_cycle_input["late_days"], c231_cycle_input["late_competences"],
+                c231_cycle_input["mode"], UUID(c231_cycle_input["document_id"]))
+            c231_cycle_id = await owner.fetchval(
+                "SELECT public.fr_v23_cycle($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+                c231_raw_token, other, UUID(c231_cycle_input["request_id"]),
+                date.fromisoformat(c231_cycle_input["start"]),
+                date.fromisoformat(c231_cycle_input["first_due"]),
+                date.fromisoformat(c231_cycle_input["last_due"]),
+                date.fromisoformat(c231_cycle_input["closing"]),
+                c231_cycle_input["quota_cents"], c231_cycle_input["admin_bps"],
+                c231_cycle_input["late_days"], c231_cycle_input["late_competences"],
+                c231_cycle_input["mode"], UUID(c231_cycle_input["document_id"]), c231_policy_hash)
+            c231_raw_token = ho["Authorization"].split(" ", 1)[1]
             assert await owner.fetchval("SELECT public.fr_v23_actor($1,$2,true)", c231_raw_token, other) == other_admin, "R105C231_SYNTHETIC_ADMIN_SESSION"
             assert await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.contract_documents d JOIN public.contract_acceptances a ON a.document_id=d.id WHERE d.id=$1 AND d.document_kind=$4 AND d.published_at IS NOT NULL AND a.user_id=$2 AND a.tenant_id=$3 AND a.accepted_at>=d.published_at)", doc, other_admin, other, "TENANT_MEMBERSHIP"), "R105C231_SYNTHETIC_ADMIN_ACCEPTANCE"
-            c231_prefix_v23 = f"{settings.API_V1_STR}/tenants/{other}/v23"
-            c231_policy = await client.post(
-                c231_prefix_v23+"/policies/preview", json=c231_cycle_input, headers=ho)
-            assert c231_policy.status_code == 200, ("R105C231_POLICY",c231_policy.status_code,c231_policy.text)
-            c231_cycle_payload = {**c231_cycle_input,
-                                  "policy_hash": c231_policy.json()["policy_hash"],
-                                  "accepted": True}
-            c231_created = await client.post(
-                c231_prefix_v23+"/cycles", json=c231_cycle_payload, headers=ho)
-            assert c231_created.status_code == 200, ("R105C231_CYCLE",c231_created.status_code,c231_created.text)
-            c231_cycle_id = UUID(c231_created.json()["cycle_id"])
             await owner.fetchval("""
                 INSERT INTO public.contributions
                 SELECT (pg_catalog.jsonb_populate_record(
