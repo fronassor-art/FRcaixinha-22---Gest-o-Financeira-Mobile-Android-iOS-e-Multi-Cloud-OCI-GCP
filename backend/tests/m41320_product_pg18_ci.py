@@ -1564,6 +1564,7 @@ async def main():
             ) is None
 
             print("R105C208_TRANSACTION_ROLLBACK=PASS")
+            assert await data_counts()==original_counts
             # C231 uses the second synthetic tenant, which has exactly one
             # 2026-start cycle. The primary tenant intentionally has two
             # same-year cycles to prove ambiguity handling in earlier tests.
@@ -1618,6 +1619,7 @@ async def main():
             c231_paid = await owner.fetchval(
                 "SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3",
                 other, c231_cycle_id, c231_member_id)
+            original_counts=await data_counts()
             c231_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c231_authenticated_previews_operational.sql"
             c231_reverse_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c231_authenticated_previews_operational_rollback.sql"
             c231_sql = c231_path.read_text()
