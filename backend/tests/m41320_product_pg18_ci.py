@@ -468,8 +468,10 @@ async def main():
             await get(mine,ho,403)
             assert (await get(mine,ha))["membership_id"]==str(ma)
             obligation2=await owner.fetchval("SELECT id FROM public.contributions WHERE cycle_id=$1 AND membership_id=$2 ORDER BY due_date LIMIT 1",UUID(c2),ma)
+            receipt_template = dict(row)
+
             def new_receipt(ob,cents):
-                return {**row,"request_id":str(uuid4()),"reference":"CI-"+uuid4().hex,"contribution_id":str(ob),"cents":cents}
+                return {**receipt_template,"request_id":str(uuid4()),"reference":"CI-"+uuid4().hex,"contribution_id":str(ob),"cents":cents}
             rid1=(await post("/manual-receipts",new_receipt(obligation,3000)))["receipt_id"]
             rid2=(await post("/manual-receipts",new_receipt(obligation2,7000)))["receipt_id"]
             assert (await get(first))["manual_pending_cents"]==3000
@@ -1448,10 +1450,10 @@ async def main():
 
                 assert len(member_result["contributions"]) == 11
 
-                for row in member_result["contributions"]:
-                    assert row["tenant_id"] == str(t)
-                    assert row["cycle_id"] == c
-                    assert row["membership_id"] == str(ma)
+                for contribution_row in member_result["contributions"]:
+                    assert contribution_row["tenant_id"] == str(t)
+                    assert contribution_row["cycle_id"] == c
+                    assert contribution_row["membership_id"] == str(ma)
 
                 assert any(
                     row["due_date"].startswith("2027-")
