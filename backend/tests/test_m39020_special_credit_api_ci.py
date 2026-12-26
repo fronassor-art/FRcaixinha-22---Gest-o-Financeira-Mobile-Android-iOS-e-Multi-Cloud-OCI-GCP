@@ -126,3 +126,42 @@ def test_m40953_campaign_requires_meaningful_clean_text(changes):
               "expires_at":"2027-01-10T00:00:00+00:00",
               "request_id":str(uuid4()),**changes})
     assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_special_simulation_uses_attested_policy_projection(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from starlette.requests import Request
+    from backend.app.v23_transaction import V23ReadTransaction
+
+    tenant = __import__("uuid").UUID(TENANT_A)
+    member = AuthenticatedSession(str(uuid4()), "TENANT_MEMBER", TENANT_A,
+                                  "member@example.invalid", "Membro", False)
+    now = datetime.now(timezone.utc)
+    row = {"id": uuid4(), "status": "ACTIVE",
+           "expires_at": now + timedelta(days=1), "ceiling_brl": Decimal("1000.00"),
+           "member_status": "ATIVA", "start_date": (now.date()-timedelta(days=365)),
+           "end_date": (now.date()+timedelta(days=365)), "cycle_status": "ABERTO",
+           "cycle_id": uuid4()}
+    class Connection:
+        def __init__(self): self.calls = []
+        async def fetchrow(self, statement, *args):
+            self.calls.append(statement)
+            return row
+    conn = Connection()
+    async def policy(read_conn, token, requested_tenant, cycle_id):
+        assert isinstance(read_conn, V23ReadTransaction)
+        assert token == "synthetic-token-0123456789abcdef"
+        assert requested_tenant == tenant and cycle_id == row["cycle_id"]
+        return {"monthly_interest_rate": Decimal("0.15"), "max_installments": 3}
+    monkeypatch.setattr(module, "_authorize", lambda *args: None)
+    monkeypatch.setattr(module, "fetch_member_loan_inputs", policy)
+    req = Request({"type":"http", "method":"POST", "path":"/simulate",
+                   "headers":[(b"authorization",b"Bearer synthetic-token-0123456789abcdef")]})
+    answer = await module.simulate_special(tenant, module.SpecialSimulation(
+        grant_id=row["id"], principal=Decimal("500.00"), term_months=3), req, member, conn)
+    assert answer["approved"] is False and answer["reserved"] is False
+    assert answer["disbursed"] is False
+    assert len(answer["simulation"].schedule) == 3
+    assert len(conn.calls) == 1 and "public.policies" not in conn.calls[0]
