@@ -1576,7 +1576,7 @@ async def main():
                 DO $c231_ci_acl$
                 DECLARE r text; c text; app_grantee text;
                 BEGIN
-                  FOREACH r IN ARRAY ARRAY['sessions','tenants','cycles','memberships','contributions','policies','ledger_accounts','ledger_transactions','ledger_entries'] LOOP
+                  FOREACH r IN ARRAY ARRAY['contract_acceptances','contract_documents','contributions','cycles','fr_v23_admission','fr_v23_cycle_invite_revocations','fr_v23_cycle_invites','fr_v23_events','fr_v23_expense_events','fr_v23_member_consent','fr_v23_policy','fr_v23_receipts','fr_v23_reservation_events','ledger_accounts','ledger_entries','ledger_transactions','loan_installments','loans','member_lifecycle_requests','memberships','pix_payment_intents','policies','quotas','sessions','tenants','users'] LOOP
                     EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM PUBLIC',r);
                     FOR app_grantee IN
                       SELECT rolname FROM pg_catalog.pg_roles
@@ -1652,14 +1652,6 @@ async def main():
                     c231_applied = False
             assert await owner.fetchval("SELECT to_regprocedure('public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)') IS NULL AND to_regprocedure('public.fr_v23_financial_integrity_preview(text,uuid,integer)') IS NULL") is True
             print("R105C231_SQL_MIGRATION_ROLLBACK=PASS")
-            # Restore the broad legacy fixture ACLs after proving the candidate;
-            # this is disposable fixture cleanup and does not alter an Oracle ACL.
-            await owner.execute("""
-                GRANT SELECT ON public.sessions,public.tenants,public.cycles,
-                  public.memberships,public.contributions,public.policies,
-                  public.ledger_accounts,public.ledger_transactions,public.ledger_entries
-                TO frcaixinha_pg18_app
-            """)
             quota_oid=await owner.fetchval(
                 "SELECT 'public.fr_v23_quota_directory(text,uuid)'::regprocedure::oid")
             contract_oid=await owner.fetchval(
