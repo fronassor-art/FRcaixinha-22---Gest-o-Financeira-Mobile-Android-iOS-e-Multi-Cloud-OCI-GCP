@@ -1577,24 +1577,24 @@ async def main():
                 DECLARE r text; c text; app_grantee text;
                 BEGIN
                   FOREACH r IN ARRAY ARRAY['sessions','tenants','cycles','memberships','contributions','policies','ledger_accounts','ledger_transactions','ledger_entries'] LOOP
-                    EXECUTE format('REVOKE SELECT ON TABLE public.%I FROM PUBLIC',r);
+                    EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM PUBLIC',r);
                     FOR app_grantee IN
                       SELECT rolname FROM pg_catalog.pg_roles
                       WHERE oid='frcaixinha_pg18_app'::regrole
                          OR pg_catalog.pg_has_role('frcaixinha_pg18_app',oid,'MEMBER')
                     LOOP
-                      EXECUTE format('REVOKE SELECT ON TABLE public.%I FROM %I',r,app_grantee);
+                      EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM %I',r,app_grantee);
                     END LOOP;
                     FOR c IN SELECT a.attname FROM pg_catalog.pg_attribute a
                       WHERE a.attrelid=to_regclass('public.'||r) AND a.attnum>0 AND NOT a.attisdropped
                     LOOP
-                      EXECUTE format('REVOKE SELECT (%I) ON TABLE public.%I FROM PUBLIC',c,r);
+                      EXECUTE format('REVOKE ALL PRIVILEGES (%I) ON TABLE public.%I FROM PUBLIC',c,r);
                       FOR app_grantee IN
                         SELECT rolname FROM pg_catalog.pg_roles
                         WHERE oid='frcaixinha_pg18_app'::regrole
                            OR pg_catalog.pg_has_role('frcaixinha_pg18_app',oid,'MEMBER')
                       LOOP
-                        EXECUTE format('REVOKE SELECT (%I) ON TABLE public.%I FROM %I',c,r,app_grantee);
+                        EXECUTE format('REVOKE ALL PRIVILEGES (%I) ON TABLE public.%I FROM %I',c,r,app_grantee);
                       END LOOP;
                     END LOOP;
                     EXECUTE format('GRANT SELECT ON TABLE public.%I TO frcaixinha_pg18_v23_owner_ci',r);
