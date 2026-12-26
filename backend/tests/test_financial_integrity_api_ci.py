@@ -18,6 +18,33 @@ TX=UUID(int=10007)
 POL=UUID(int=10008)
 
 
+
+@pytest.fixture(autouse=True)
+def authenticated_projection_adapter(monkeypatch):
+    from app.v23_transaction import V23ReadTransaction
+    from app.v23_previews_read import INTEGRITY_STATEMENT
+    import json
+    async def fetchrow(_self, statement, token, tenant, year):
+        assert statement == INTEGRITY_STATEMENT
+        db=token
+        cycle=await db.fetchrow("SELECT c.id,c.year,c.status,c.start_date,c.end_date FROM public.cycles c",T,year)
+        if cycle is None:
+            return {"payload":json.dumps({"error":"CYCLE_NOT_FOUND"})}
+        members=await db.fetch("SELECT id,tenant_id,user_id,role,status FROM public.memberships WHERE tenant_id=$1",T)
+        contributions=await db.fetch("SELECT id,tenant_id,cycle_id,membership_id,competence,amount_due,amount_paid,payment_status FROM public.contributions WHERE tenant_id=$1",T)
+        policies=await db.fetch("SELECT id,tenant_id,cycle_id,version,admin_pct,member_pct,contribution_per_quota,status FROM public.policies WHERE tenant_id=$1",T)
+        accounts=await db.fetch("SELECT account_code FROM public.ledger_accounts WHERE tenant_id=$1",T)
+        ledger=await db.fetch("SELECT t.id,t.tenant_id,t.reference_id,count(e.id) FROM public.ledger_transactions t WHERE t.tenant_id=$1",T)
+        def encode(row):
+            return {k:(str(v) if isinstance(v,UUID) else str(v) if isinstance(v,Decimal) else v.isoformat() if hasattr(v,"isoformat") else v) for k,v in row.items()}
+        payload={"source":"POSTGRESQL_RLS","tenant_id":str(T),"user_id":str(ADMIN),"role":"TENANT_ADMIN",
+          "cycle":{"id":str(CID),"year":year,"status":cycle["status"],"start_date":cycle["start_date"].isoformat(),"end_date":cycle["end_date"].isoformat()},
+          "members":[encode(x) for x in members],"contributions":[encode(x) for x in contributions],
+          "policies":[encode(x) for x in policies],"account_codes":[x["account_code"] for x in accounts],
+          "ledger":[encode(x) for x in ledger]}
+        return {"payload":json.dumps(payload)}
+    monkeypatch.setattr(V23ReadTransaction,"fetchrow",fetchrow)
+
 def session(role="TENANT_ADMIN",tenant=T):
     return AuthenticatedSession(str(ADMIN),role,
         str(tenant) if tenant else None,"admin@example.invalid",
@@ -164,6 +191,10 @@ def test_route_is_get_only_and_session_protected():
       if getattr(route,"path","").endswith("/financial-integrity/preview")]
     assert len(matches)==1
     assert matches[0].methods=={"GET"}
+    from pathlib import Path
+    source=(Path(__file__).resolve().parents[1]/"app"/"routers"/"financial_integrity_previews.py").read_text()
+    for relation in ("cycles","memberships","contributions","policies","ledger_accounts","ledger_transactions","ledger_entries"):
+        assert f"FROM public.{relation}" not in source
 
 
 @pytest.mark.asyncio

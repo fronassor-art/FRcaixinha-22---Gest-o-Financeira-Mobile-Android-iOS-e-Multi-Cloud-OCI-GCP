@@ -18,6 +18,7 @@ from .database import get_db_pool
 from .m40800_financial_dsn_guard import FinancialDSNBlocked, require_financial_dsn_shape
 from .v23_sql_contract import PRODUCT_SQL
 from .v23_member_obligations_read import STATEMENT as R105C215_READ_SQL
+from .v23_previews_read import MEMBER_STATEMENT as R105C231_MEMBER_READ_SQL, INTEGRITY_STATEMENT as R105C231_INTEGRITY_READ_SQL
 from .member_read_contracts import CONTRACT_SQL as R105C138_READ_SQL
 from .v23_read_boundary import READ_EXECUTE, R105C138_READ_EXECUTE, R105C174_READ_EXECUTE, verify_v23_read_catalog
 
@@ -173,7 +174,7 @@ V23_READ_STATEMENTS = frozenset(
     if any(f"public.{signature.split('(', 1)[0]}(" in statement
            for signature in READ_EXECUTE)
 )
-V23_READ_STATEMENTS_SUCCESSOR = V23_READ_STATEMENTS | frozenset({R105C215_READ_SQL, R105C138_READ_SQL, "SELECT public.fr_v23_quota_directory($1,$2)::text AS payload", "SELECT public.fr_v23_own_contracts($1,$2)::text AS payload"})
+V23_READ_STATEMENTS_SUCCESSOR = V23_READ_STATEMENTS | frozenset({R105C215_READ_SQL, R105C138_READ_SQL, R105C231_MEMBER_READ_SQL, R105C231_INTEGRITY_READ_SQL, "SELECT public.fr_v23_quota_directory($1,$2)::text AS payload", "SELECT public.fr_v23_own_contracts($1,$2)::text AS payload"})
 
 _READ_SIGNATURE_BY_NAME = {
     signature.split("(", 1)[0]: tuple(item.strip() for item in signature.split("(", 1)[1][:-1].split(","))
@@ -184,6 +185,8 @@ _READ_SIGNATURE_BY_NAME = {
 _READ_SIGNATURE_BY_NAME["fr_v23_member_obligations"] = (
     "text", "uuid", "integer", "uuid", "uuid",
 )
+_READ_SIGNATURE_BY_NAME["fr_v23_member_cycle_preview"] = ("text", "uuid", "integer", "uuid")
+_READ_SIGNATURE_BY_NAME["fr_v23_financial_integrity_preview"] = ("text", "uuid", "integer")
 _READ_ARGUMENT_TYPES = {"text": str, "uuid": UUID, "integer": int, "date": date}
 _READ_BOUND_SIGNATURES = {
     "SELECT public.fr_v23_form_options($1,$2,NULL::uuid,'DOCUMENT',$3)::text AS payload": ("text", "uuid", "integer"),
@@ -207,6 +210,14 @@ def _valid_call_shape(statement, args, *, read_only):
         if not read_only:
             return False
         expected = 5
+    if statement == R105C231_MEMBER_READ_SQL:
+        if not read_only:
+            return False
+        expected = 4
+    if statement == R105C231_INTEGRITY_READ_SQL:
+        if not read_only:
+            return False
+        expected = 3
     if expected is None or len(args) != expected or expected < 2:
         return False
     token, tenant = args[0], args[1]
@@ -221,12 +232,13 @@ def _valid_call_shape(statement, args, *, read_only):
     signature = _READ_BOUND_SIGNATURES.get(statement, signature)
     if signature is None or len(signature) != len(args):
         return False
-    if statement == R105C215_READ_SQL:
-        if type(args[2]) is not int or not 2020 <= args[2] <= 2100:
+    if statement in (R105C215_READ_SQL, R105C231_MEMBER_READ_SQL, R105C231_INTEGRITY_READ_SQL):
+        year_index = 2
+        if type(args[year_index]) is not int or not 2020 <= args[year_index] <= 2100:
             return False
     for index, (type_name, value) in enumerate(zip(signature, args)):
-        if (statement == R105C215_READ_SQL
-                and index in (3, 4) and value is None):
+        if ((statement == R105C215_READ_SQL and index in (3, 4) or
+             statement == R105C231_MEMBER_READ_SQL and index == 3) and value is None):
             continue
         if (type_name == "uuid" and value is None and index == 2
                 and ("form_options" in statement or "member_loan_simulation_inputs" in statement)):

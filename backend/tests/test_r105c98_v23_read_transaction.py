@@ -242,3 +242,15 @@ def test_r105c138_successor_read_is_not_in_historical_or_write_contract():
     with pytest.raises(HTTPException) as error:
         asyncio.run(transaction.V23Transaction().fetchrow(CONTRACT_SQL, *args))
     assert error.value.status_code == 503
+
+
+def test_r105c231_preview_projection_shapes_are_readonly_and_tenant_bound():
+    from app.v23_previews_read import MEMBER_STATEMENT, INTEGRITY_STATEMENT
+    tenant=uuid4()
+    token="a"*64
+    assert transaction._valid_call_shape(MEMBER_STATEMENT,(token,tenant,2026,None),read_only=True)
+    assert transaction._valid_call_shape(MEMBER_STATEMENT,(token,tenant,2026,uuid4()),read_only=True)
+    assert transaction._valid_call_shape(INTEGRITY_STATEMENT,(token,tenant,2026),read_only=True)
+    assert not transaction._valid_call_shape(MEMBER_STATEMENT,(token,tenant,2101,None),read_only=True)
+    assert not transaction._valid_call_shape(MEMBER_STATEMENT,(token,tenant,2026,None),read_only=False)
+    assert not transaction._valid_call_shape(INTEGRITY_STATEMENT,(token,UUID(int=0),2026),read_only=True)

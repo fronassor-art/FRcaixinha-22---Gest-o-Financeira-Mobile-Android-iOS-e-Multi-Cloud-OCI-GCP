@@ -1564,6 +1564,53 @@ async def main():
             ) is None
 
             print("R105C208_TRANSACTION_ROLLBACK=PASS")
+            c231_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c231_authenticated_previews_operational.sql"
+            c231_reverse_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c231_authenticated_previews_operational_rollback.sql"
+            c231_sql = c231_path.read_text()
+            c231_reverse = c231_reverse_path.read_text()
+            c231_applied = False
+            await owner.execute(c231_sql)
+            c231_applied = True
+            try:
+                c231_api_prefix = f"{settings.API_V1_STR}/tenants/{t}/cycles/2026"
+                member_preview = await client.get(c231_api_prefix + "/member-risk/me?as_of=2027-12-15", headers=ha)
+                assert member_preview.status_code == 200, ("R105C231_MEMBER_HTTP", member_preview.status_code, member_preview.text)
+                member_body = member_preview.json()
+                assert member_body["membership_id"] == str(ma)
+                assert member_body["bank_reconciled"] is False
+                expected_member_due = await owner.fetchval("SELECT coalesce(sum((amount_due*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3", t, c, ma)
+                expected_member_paid = await owner.fetchval("SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3", t, c, ma)
+                assert member_body["registered_due_cents"] == expected_member_due
+                assert member_body["registered_paid_cents"] == expected_member_paid
+                integrity_preview = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=h)
+                assert integrity_preview.status_code == 200, ("R105C231_INTEGRITY_HTTP", integrity_preview.status_code, integrity_preview.text)
+                integrity_body = integrity_preview.json()
+                assert integrity_body["year"] == 2026 and integrity_body["bank_reconciled"] is False
+                assert integrity_body["registered_due_cents"] >= integrity_body["registered_paid_cents"]
+                expected_tenant_due = await owner.fetchval("SELECT coalesce(sum((amount_due*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2", t, c)
+                expected_tenant_paid = await owner.fetchval("SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2", t, c)
+                assert integrity_body["registered_due_cents"] == expected_tenant_due
+                assert integrity_body["registered_paid_cents"] == expected_tenant_paid
+                assert await owner.fetchval("SELECT NOT has_table_privilege('frcaixinha_pg18_app','public.contributions','SELECT') AND NOT has_table_privilege('frcaixinha_pg18_app','public.policies','SELECT')") is True
+                assert await owner.fetchval("SELECT bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['public.sessions'::regclass,'public.tenants'::regclass,'public.cycles'::regclass,'public.memberships'::regclass,'public.contributions'::regclass,'public.policies'::regclass,'public.ledger_accounts'::regclass,'public.ledger_transactions'::regclass,'public.ledger_entries'::regclass])") is True
+                bad_token_headers = {"Authorization": "Bearer " + ("x" * 64)}
+                rejected = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=bad_token_headers)
+                assert rejected.status_code == 401, ("R105C231_INVALID_BEARER", rejected.status_code)
+                revoked_headers = await token(t, member_a, "TENANT_MEMBER")
+                await owner.execute("UPDATE public.sessions SET revoked_at=clock_timestamp() WHERE token_hash=encode(public.digest($1,'sha256'),'hex')", revoked_headers["Authorization"].split()[1])
+                rejected = await client.get(c231_api_prefix + "/member-risk/me", headers=revoked_headers)
+                assert rejected.status_code == 401, ("R105C231_REVOKED_BEARER", rejected.status_code)
+                isolated = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=ho)
+                assert isolated.status_code == 403, ("R105C231_TENANT_ISOLATION", isolated.status_code)
+                print("R105C231_PG18_FASTAPI_AUTHENTICATED_PREVIEWS=PASS")
+                print("R105C231_INTERANNUAL_RLS_ACL_CENTS_AND_NOT_BANK_RECONCILED=PASS")
+                print("R105C231_INVALID_REVOKED_BEARER_AND_TENANT_ISOLATION=PASS")
+            finally:
+                if c231_applied:
+                    await owner.execute(c231_reverse)
+                    c231_applied = False
+            assert await owner.fetchval("SELECT to_regprocedure('public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)') IS NULL AND to_regprocedure('public.fr_v23_financial_integrity_preview(text,uuid,integer)') IS NULL") is True
+            print("R105C231_SQL_MIGRATION_ROLLBACK=PASS")
             quota_oid=await owner.fetchval(
                 "SELECT 'public.fr_v23_quota_directory(text,uuid)'::regprocedure::oid")
             contract_oid=await owner.fetchval(

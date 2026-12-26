@@ -14,12 +14,14 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..dependencies import (
-    AuthenticatedSession, get_current_session, require_tenant_access,
+    AuthenticatedSession, bearer_token, get_current_session, require_tenant_access,
 )
-from ..database import get_rls_db_connection
 from ..member_cycle_rules import MonthlyDueProof, first_three_unpaid_trigger
 from ..member_risk_review_signals import registered_review_signals
 from ..models import MemberCycleRiskPreviewResponse
+from ..v23_previews_read import MEMBER_STATEMENT, decode_member_preview
+from ..v23_transaction import V23ReadTransaction
+from .product_v23 import call
 
 router = APIRouter(
     prefix="/tenants/{tenant_id}/cycles/{year}/member-risk",
@@ -48,46 +50,23 @@ def _check_access(tenant_id: UUID, session: AuthenticatedSession, *,
 
 
 async def _load_preview(
-    tenant_id: UUID, year: int, member_id: UUID, *,
-    as_of: date, session: AuthenticatedSession, conn,
+    tenant_id: UUID, year: int, member_id: UUID | None, *,
+    as_of: date, session: AuthenticatedSession, token: str,
 ) -> MemberCycleRiskPreviewResponse:
     _check_access(tenant_id, session)
     if type(year) is not int or not 2020 <= year <= 2100:
         raise HTTPException(status_code=422, detail="Ano fora do intervalo permitido.")
     if type(as_of) is not date:
         raise HTTPException(status_code=422, detail="Data de referência inválida.")
-    cycle = await conn.fetchrow(
-        "SELECT c.id, c.start_date, c.end_date, t.is_owner_box "
-        "FROM public.cycles c JOIN public.tenants t ON t.id=c.tenant_id "
-        "WHERE c.tenant_id=$1 AND c.year=$2 AND t.id=$1",
-        tenant_id, year,
-    )
-    if cycle is None:
-        raise HTTPException(status_code=404, detail="Ciclo não encontrado.")
-    # Nunca aceitar 'admin' do cliente como identidade; sempre sessão validada.
-    if session.role == "TENANT_MEMBER":
-        found = await conn.fetchrow(
-            "SELECT m.id FROM public.memberships m "
-            "WHERE m.id=$1 AND m.tenant_id=$2 AND m.user_id=$3 "
-            "AND m.role='TENANT_MEMBER' AND m.status='ATIVA'",
-            member_id, tenant_id, UUID(session.user_id),
-        )
-    else:
-        found = await conn.fetchrow(
-            "SELECT m.id FROM public.memberships m "
-            "WHERE m.id=$1 AND m.tenant_id=$2 AND m.role='TENANT_MEMBER'",
-            member_id, tenant_id,
-        )
-    if found is None:
-        raise HTTPException(status_code=404, detail="Vínculo não encontrado.")
-
-    rows = await conn.fetch(
-        "SELECT c.id, c.competence, c.due_date, c.amount_due, "
-        "c.amount_paid, c.payment_status, c.paid_at "
-        "FROM public.contributions c "
-        "WHERE c.tenant_id=$1 AND c.cycle_id=$2 AND c.membership_id=$3 "
-        "ORDER BY c.competence ASC LIMIT 121",
-        tenant_id, cycle["id"], member_id,
+    row = await call(V23ReadTransaction().fetchrow(
+        MEMBER_STATEMENT, token, tenant_id, year,
+        None if session.role == "TENANT_MEMBER" else member_id,
+    ))
+    if set(row) != {"payload"}:
+        raise HTTPException(status_code=503, detail="Projeção autenticada da prévia inválida.")
+    cycle_id, selected_member, cycle_start, cycle_end, owner_box, rows = decode_member_preview(
+        row["payload"], tenant=tenant_id, year=year, member=member_id,
+        user=UUID(session.user_id), role=session.role,
     )
     if len(rows) > LIMIT:
         raise HTTPException(status_code=503, detail="Histórico excede limite da prévia.")
@@ -95,9 +74,18 @@ async def _load_preview(
     due_total = paid_total = 0
     oldest_overdue = 0
     for row in rows:
-        if (not isinstance(row["competence"], str)
-                or not row["competence"].startswith(f"{year:04d}-")):
+        if (not isinstance(row["competence"], str) or len(row["competence"]) != 7
+                or row["competence"][4] != "-"
+                or not row["competence"][:4].isdigit()
+                or not row["competence"][5:].isdigit()):
             raise HTTPException(status_code=503, detail="Competência fora do ciclo.")
+        competence_month = int(row["competence"][:4]) * 12 + int(row["competence"][5:]) - 1
+        first_month = cycle_start.year * 12 + cycle_start.month - 1
+        last_month = cycle_end.year * 12 + cycle_end.month - 1
+        if not 1 <= int(row["competence"][5:]) <= 12 or not first_month <= competence_month <= last_month:
+            raise HTTPException(status_code=503, detail="Competência fora do ciclo.")
+        if row["due_date"] < cycle_start or row["due_date"] > cycle_end:
+            raise HTTPException(status_code=503, detail="Vencimento fora do ciclo.")
         due_cents = _int_cents(row["amount_due"])
         paid_cents = _int_cents(row["amount_paid"])
         if due_cents == 0 or paid_cents > due_cents:
@@ -118,7 +106,7 @@ async def _load_preview(
         settled = paid_at.astimezone(BELEM).date() if status == "QUITADA" else None
         try:
             proof = MonthlyDueProof(
-                tenant_id, member_id, row["competence"], row["due_date"],
+                tenant_id, selected_member, row["competence"], row["due_date"],
                 due_cents, paid_cents, settled, f"DB-REGISTERED-{row['id']}"
             )
         except ValueError as exc:
@@ -130,7 +118,7 @@ async def _load_preview(
     # exclusão de lucro, bloqueio operacional ou restituição.
     try:
         potential = first_three_unpaid_trigger(
-            tenant_id, member_id, tuple(proofs), as_of,
+            tenant_id, selected_member, tuple(proofs), as_of,
         )
     except ValueError as exc:
         raise HTTPException(status_code=503, detail="Sequência histórica inconsistente.") from exc
@@ -156,11 +144,11 @@ async def _load_preview(
         raise HTTPException(status_code=503, detail="Sinais de revisão inconsistentes.") from exc
     return MemberCycleRiskPreviewResponse(
         tenant_id=str(tenant_id), cycle_year=year,
-        membership_id=str(member_id), as_of=as_of,
+        membership_id=str(selected_member), as_of=as_of,
         source="POSTGRESQL_RLS_REGISTERED_NOT_BANK_RECONCILED",
         scope=("SELF_READ_ONLY" if session.role == "TENANT_MEMBER"
                else "TENANT_ADMIN_READ_ONLY"),
-        owner_box=bool(cycle["is_owner_box"]),
+        owner_box=owner_box,
         registered_contributions_count=len(rows),
         registered_due_cents=due_total, registered_paid_cents=paid_total,
         registered_open_cents=due_total-paid_total,
@@ -185,20 +173,12 @@ async def _load_preview(
 async def get_my_cycle_risk_preview(
     tenant_id: UUID, year: int, as_of: date | None = Query(default=None),
     session: AuthenticatedSession = Depends(get_current_session),
-    conn = Depends(get_rls_db_connection),
+    token: str = Depends(bearer_token),
 ):
     _check_access(tenant_id, session, only_role="TENANT_MEMBER")
-    mid = await conn.fetchrow(
-        "SELECT m.id FROM public.memberships m "
-        "WHERE m.tenant_id=$1 AND m.user_id=$2 "
-        "AND m.role='TENANT_MEMBER' AND m.status='ATIVA'",
-        tenant_id, UUID(session.user_id),
-    )
-    if mid is None:
-        raise HTTPException(status_code=404, detail="Vínculo não encontrado.")
     return await _load_preview(
-        tenant_id, year, UUID(str(mid["id"])), 
-        as_of=as_of or datetime.now(BELEM).date(), session=session, conn=conn,
+        tenant_id, year, None,
+        as_of=as_of or datetime.now(BELEM).date(), session=session, token=token,
     )
 
 
@@ -207,10 +187,10 @@ async def get_admin_member_cycle_risk_preview(
     tenant_id: UUID, year: int, member_id: UUID,
     as_of: date | None = Query(default=None),
     session: AuthenticatedSession = Depends(get_current_session),
-    conn = Depends(get_rls_db_connection),
+    token: str = Depends(bearer_token),
 ):
     _check_access(tenant_id, session, only_role="TENANT_ADMIN")
     return await _load_preview(
         tenant_id, year, member_id,
-        as_of=as_of or datetime.now(BELEM).date(), session=session, conn=conn,
+        as_of=as_of or datetime.now(BELEM).date(), session=session, token=token,
     )

@@ -19,6 +19,29 @@ M=UUID("00000000-0000-4000-8000-0000000000a3")
 C=UUID("00000000-0000-4000-8000-0000000000a4")
 
 
+
+@pytest.fixture(autouse=True)
+def authenticated_projection_adapter(monkeypatch):
+    from app.v23_transaction import V23ReadTransaction
+    from app.v23_previews_read import MEMBER_STATEMENT
+    import json
+    async def fetchrow(_self, statement, token, tenant, year, selected_member):
+        assert statement == MEMBER_STATEMENT
+        db=token
+        cycle=await db.fetchrow("SELECT c.id,c.start_date,c.end_date,t.is_owner_box FROM public.cycles c",tenant,year)
+        if cycle is None:
+            return {"payload":json.dumps({"error":"CYCLE_NOT_FOUND"})}
+        member=await db.fetchrow("SELECT m.id FROM public.memberships m",M,tenant,UUID(str(U)))
+        if member is None:
+            return {"payload":json.dumps({"error":"MEMBER_NOT_FOUND"})}
+        rows=await db.fetch("SELECT c.id,c.competence,c.due_date,c.amount_due,c.amount_paid,c.payment_status,c.paid_at FROM public.contributions c WHERE c.tenant_id=$1 AND c.cycle_id=$2 AND c.membership_id=$3",T,C,M)
+        payload={"source":"POSTGRESQL_RLS","tenant_id":str(T),"user_id":str(U),"role":"TENANT_MEMBER" if selected_member is None else "TENANT_ADMIN",
+          "cycle":{"id":str(C),"year":year,"start_date":cycle["start_date"].isoformat(),"end_date":cycle["end_date"].isoformat(),"owner_box":cycle["is_owner_box"]},
+          "membership":{"id":str(M),"tenant_id":str(T),"user_id":str(U),"role":"TENANT_MEMBER","status":"ATIVA"},
+          "contributions":[{**row,"id":str(row["id"]),"due_date":row["due_date"].isoformat(),"amount_due":str(row["amount_due"]),"amount_paid":str(row["amount_paid"]),"paid_at":row["paid_at"].isoformat() if row["paid_at"] else None} for row in rows]}
+        return {"payload":json.dumps(payload)}
+    monkeypatch.setattr(V23ReadTransaction,"fetchrow",fetchrow)
+
 def actor(role="TENANT_MEMBER", tenant=T):
     return AuthenticatedSession(str(U),role,str(tenant) if tenant else None,
       "teste@example.invalid","Pessoa Fictícia",role=="MASTER")
@@ -199,5 +222,10 @@ def test_routes_are_registered_with_auth_and_no_post_methods():
     targets=[(p,m) for p,m in routes if "/member-risk/" in p]
     assert len(targets)==2
     assert all(methods=={"GET"} for _,methods in targets)
+    from pathlib import Path
+    source=(Path(__file__).resolve().parents[1]/"app"/"routers"/"member_cycle_previews.py").read_text()
+    assert "FROM public.cycles" not in source
+    assert "FROM public.memberships" not in source
+    assert "FROM public.contributions" not in source
     assert any(p.endswith("/me") for p,_ in targets)
     assert any(p.endswith("/members/{member_id}") for p,_ in targets)
