@@ -1,0 +1,7 @@
+# M42340 — shared Master/Admin key ownership protocol, disposable CI
+
+Baseline 676241d8199cc5b1e816471ca1f80d98bc4c7eef. CP26-0019/0061/0067/0074/0263; issue #5; V2.3. AT-47 historical applicability remains unconfirmed.
+
+Reuse existing M42330 lock namespace and ownership scans across primary, recovery and historical key records. Extract shared attested CI helper, integrate Master approval, initial recovery enrollment, reset issuance/execution and authenticator replacement, preserve Admin calls. Move existing two credential catalog fixture tables to M42240 setup and existing reset challenge to M42260 setup (not new tables or operational SQL). Master approval and replacement lock participating identities in stable order; Master budget locks identity before session. Require verified reviewer email for approval, reset and rotation. Master rotation consumes pending Master password reset challenges atomically. No new production route, role, schema, service, migration or account.
+
+21 extra cases: 6 approval aliases, 8 new key aliases, 2 Master/Admin races, 2 reset invalidation/rollback, 3 unverified reviewer cases. Existing suites remain. No matrix acceptance promoted. CI outcome pending. The protocol covers cooperating fixture writers only; privileged writes, initial primary-key issuance, role transitions across historical workflows, pre-proof abuse, human reviewer independence, real session adapter, key custody and recovery after losing both factors remain open. No authorization for production.

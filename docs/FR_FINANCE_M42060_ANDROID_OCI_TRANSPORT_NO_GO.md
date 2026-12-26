@@ -1,0 +1,15 @@
+# FR Finance M42060 — Android/OCI: origem, transporte e atualização (NO-GO)
+
+Base bdeed8b3b487f5265149cb6cd20741f475090fb4; M42050 CI 146/146, principal 7/7, M40600/M40941 confirmados pelo operador. Caderno Mestre e Contrato Técnico Mestre V2.3, 13.1/13.6, CTM-22, CP26-0022/0076/0264/0274, issue #5. Preservar 330 IDs e 2310 etapas.
+
+- A política de origem rejeita reparos silenciosos do parser URL (normalização de caminhos, query/fragmento vazios, autoridade escapada, IP loopback abreviado, portas não canônicas). Perfil OCI HTTPS usa o mesmo classificador, restringindo porta a 443. Portas HTTPS alternativas continuam possíveis no perfil genérico existente; não autorizam staging. A sintaxe não prova resolução DNS, titularidade, IP público ou TLS efetivo.
+- Login, sessão, recuperação, cliente financeiro, notificações e fronteira Crédito Especial recusam redirecionamento HTTP pelo transporte Fetch; mantém fence de sessão e não repete POST. Não atesta comportamento de toda WebView nem cobertura de todos os clientes.
+- Workflow manual OCI staging anterior usava github.run_number independente, incompatível com a série instalada. Agora checkout do SHA e histórico completo, branch/repositório autorizados, helper de versionCode compartilhado, piso do candidato M42050 (4000048), verificação da identidade, versão e certificado persistente antes/depois da compilação. Continua debug, não release. O mesmo SHA tem mesma versão, independentemente do perfil; para troca local/remoto de mesmo SHA, validar o procedimento no aparelho sem downgrade, sem apagar dados. Não despachar workflow de staging nesta rodada; exige origem OCI atestada e aprovação operacional.
+- Testes existentes M37974/M21700/M21900 e auth_context_security ampliados, inclusive tentativa de redirect e regressão de login. Evidência CI a vincular ao SHA exato; a compilação debug local não prova o build remoto manual nem TLS da VM.
+- Sem SQL, escrita em banco, reinício, recarga, deploy, mudança de DNS/IAM/firewall ou flags. PIX_REAL/PAGAMENTOS_REAIS/ATIVACAO_REAL/comunicações reais OFF. M40840/M40930, issue #5 e PRODUCTION=BLOCKED.
+
+CP26-0076 -> apiOriginPolicy.ts/capacitor.config.ts/workflow staging -> testes M37974/M21900/M21700 -> SHA/run -> build remoto autorizado + assinatura/versionCode + atualização física e rede/TLS comprovados -> aceite humano. CP26-0022/0264/0274 permanecem pendentes de prova independente. Não alterar a matriz por evidência apenas de fonte.
+
+## Correção M42060 — importação nativa ESM
+
+O SHA f26fc6433ebf24ef0199fc727608dcf9bd39d0bd teve 144/146 workflows e CI principal 6/7. As duas falhas ocorreram na leitura de capacitor.config.ts pelo Node ESM (ERR_MODULE_NOT_FOUND para import sem extensão), não no motor financeiro. Runs 46190772980 e 46190774518, jobs 141122510669 e 141120814418. Importação explícita .ts, permitida pelo tsconfig existente, preserva o classificador compartilhado. Novo teste executa import nativo com Node 22 em processos isolados, sem tsx, 11 perfis positivos/negativos, sem rede. O CI normal continua exigindo ambos os APKs reais. Sem aprovação antecipada; nova CI integral no SHA corrigido.

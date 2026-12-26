@@ -1,0 +1,6 @@
+# M42650 — histórico HTTP e corrida de credenciais (CI only)
+Base M42640 bc28fb7ec998f2c0aee02aa0a75c156a0860881b. Caderno e Contrato Técnico V2.3, issue #5 e matriz 330/2310 preservados.
+- CP26-0019/0061/0063/0074/0263: /ci/m42610/history exige Bearer da nova sessão, senha, assinatura Ed25519 vinculada ao comando original, nonce e validade. Somente evidência terminal; sem reemissão, privilégios, exposição de token ou nova decisão. Testes HTTP positivos, negativos e replay.
+- CP26-0019/0061/0074/0263: os executores descartáveis de troca/recuperação de credencial Master e Admin usam a mesma revogação por identidade, na transação existente; emissão de sessão e mutação de credencial cooperam pelo bloqueio de identidade. Testes de ordem login-first/change-first e concorrência real com emissor HTTP candidato, revogação e histórico.
+- CP26-0020/0072/0254/0255/0256: evidência parcial em CI apenas; sem promoção da matriz nem fechamento da issue #5. Não equivale a MFA real, emissão operacional ou custódia independente.
+- Sem schema/migração, ACL, role, serviço, rota operacional ou alteração financeira. Banco descartável existente somente. M40840 NO-GO e M40930 HTTP 503 preservados; PIX_REAL/PAGAMENTOS_REAIS/ATIVACAO_REAL OFF por política, PRODUCTION BLOCKED. Homologação externa, runtime, staging, LGPD e autorização continuam pendentes.

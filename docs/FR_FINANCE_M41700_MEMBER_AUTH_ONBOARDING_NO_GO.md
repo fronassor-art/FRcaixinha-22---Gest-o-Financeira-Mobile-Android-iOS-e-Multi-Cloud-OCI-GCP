@@ -1,0 +1,9 @@
+# M41700 — Jornada de ingresso com autenticação de membro (NO-GO)
+
+Base 1000931bafb7ab1d7139c6742f259388232fd571, M41660 sincronizado pelo operador (M40941 PASS_SOURCE_ONLY_NO_GO; 146/146 CI). Branch e PR #2 Draft preservadas.
+
+O teste integrado M41410 já percorre convite Master, identidade, A, licença mensal/anual sintética, reautenticação administrativa, B, ciclo e convite do membro. A lacuna desta rodada era a sessão do membro novo inserida pelo fixture. O candidato substitui essa inserção no fluxo M41410 por senha, prova de uso único e promoção da sessão pelos papéis CI separados já existentes, com vínculo ativo, identidade verificada e consentimento B/política do tenant. Não cria novo papel, tabela ou SQL. O membro não ganha autoridade administrativa nem obrigações antes da admissão. A suspensão SaaS não é critério de revogação automática do acesso do membro existente.
+
+Rotas candidatas POST /v23/onboarding/member/reauthenticate e /tenants/{tenant}/member-logout, ambas sob o executor incondicional 503 padrão. Validação mobile estrita de papel, escopo, validade e descarte da sessão somente em memória, sem integração com authService nem execução POST no app. Testes previstos: senha incorreta, tenant errado, escalada para admin, logout cruzado, replay de token revogado, leitura antes/depois de admissão, onze competências e segregação dos membros. Reutiliza CI geral M41320/M41420/M41460; resultados somente após CI no SHA exato.
+
+Rastreabilidade: AT-45, AT-48, isolamento de identidade/contratos e etapas 330/2310 sem promoção. Não autoriza novo contrato, conta, ciclo ou licença reais. Custódia e segurança SQL issue #5 continuam bloqueantes, assim como staging, publicação jurídica, prova externa de e-mail/provedor e homologação física. Nenhum acesso ao banco original, migração, restart ou reload. M40840 NO_GO, M40930 HTTP503, PIX_REAL/PAGAMENTOS_REAIS/ATIVACAO_REAL/comunicações OFF; PRODUCTION BLOCKED.
