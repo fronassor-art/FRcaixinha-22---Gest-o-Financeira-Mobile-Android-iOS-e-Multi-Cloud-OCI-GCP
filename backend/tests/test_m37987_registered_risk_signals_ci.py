@@ -60,7 +60,8 @@ def test_api_requires_review_fields_and_readonly_routes():
             "app/routers/member_cycle_previews.py").read_text()
     assert "registered_review_signals(" in source
     assert "Depends(get_current_session)" in source
-    assert "Depends(get_rls_db_connection)" in source
+    assert "read_member_preview(" in source
+    assert "Depends(get_rls_db_connection)" not in source
     assert "@router.post(" not in source
     assert "@router.delete(" not in source
     assert "@router.put(" not in source
