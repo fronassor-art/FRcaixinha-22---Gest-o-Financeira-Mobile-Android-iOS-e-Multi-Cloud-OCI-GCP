@@ -2280,6 +2280,7 @@ async def main():
                   END LOOP;
                 END $c231_ci_acl$;
             """)
+            await owner.execute("SET frfinance.m41320_ci='DISPOSABLE_ONLY'")
             await owner.execute(c231_sql)
             c231_applied = True
             try:
