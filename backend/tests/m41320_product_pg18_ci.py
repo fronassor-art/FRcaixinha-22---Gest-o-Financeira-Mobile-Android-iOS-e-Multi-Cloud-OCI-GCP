@@ -1564,6 +1564,47 @@ async def main():
             ) is None
 
             print("R105C208_TRANSACTION_ROLLBACK=PASS")
+            # C231 uses the second synthetic tenant, which has exactly one
+            # 2026-start cycle. The primary tenant intentionally has two
+            # same-year cycles to prove ambiguity handling in earlier tests.
+            c231_member_id = await member(other, member_a)
+            await owner.execute(
+                "INSERT INTO public.contract_acceptances(document_id,document_kind,user_id,tenant_id,evidence_hash,evidence_method) "
+                "VALUES($1,'TENANT_MEMBERSHIP',$2,$3,$4,'CI_VERIFIED_IDENTITY')",
+                doc, other_admin, other, "c"*64)
+            c231_cycle_input = {**cycle, "request_id": str(uuid4())}
+            c231_prefix_v23 = f"{settings.API_V1_STR}/tenants/{other}/v23"
+            c231_policy = await client.post(
+                c231_prefix_v23+"/policies/preview", json=c231_cycle_input, headers=ho)
+            assert c231_policy.status_code == 200, ("R105C231_POLICY",c231_policy.status_code,c231_policy.text)
+            c231_cycle_payload = {**c231_cycle_input,
+                                  "policy_hash": c231_policy.json()["policy_hash"],
+                                  "accepted": True}
+            c231_created = await client.post(
+                c231_prefix_v23+"/cycles", json=c231_cycle_payload, headers=ho)
+            assert c231_created.status_code == 200, ("R105C231_CYCLE",c231_created.status_code,c231_created.text)
+            c231_cycle_id = UUID(c231_created.json()["cycle_id"])
+            await owner.fetchval("""
+                INSERT INTO public.contributions
+                SELECT (pg_catalog.jsonb_populate_record(
+                    NULL::public.contributions,
+                    pg_catalog.to_jsonb(src) || pg_catalog.jsonb_build_object(
+                        'id',pg_catalog.gen_random_uuid(),
+                        'tenant_id',$1,'cycle_id',$2,'membership_id',$3
+                    )
+                )).*
+                FROM public.contributions src
+                WHERE src.tenant_id=$4 AND src.cycle_id=$5
+                ORDER BY src.competence,src.id LIMIT 1
+                RETURNING id
+            """, other, c231_cycle_id, c231_member_id, t, UUID(c))
+            c231_member_headers = await token(other, member_a, "TENANT_MEMBER")
+            c231_due = await owner.fetchval(
+                "SELECT coalesce(sum((amount_due*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3",
+                other, c231_cycle_id, c231_member_id)
+            c231_paid = await owner.fetchval(
+                "SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3",
+                other, c231_cycle_id, c231_member_id)
             c231_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c231_authenticated_previews_operational.sql"
             c231_reverse_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c231_authenticated_previews_operational_rollback.sql"
             c231_sql = c231_path.read_text()
@@ -1622,23 +1663,21 @@ async def main():
                         "SELECT pg_catalog.pg_get_functiondef($1::regprocedure)", c231_signature)
                     print("R105C231_DEFINITION_SHA256="+c231_signature+"="+
                           c231_hashlib.sha256(c231_definition.encode("utf-8")).hexdigest())
-                c231_api_prefix = f"{settings.API_V1_STR}/tenants/{t}/cycles/2026"
-                member_preview = await client.get(c231_api_prefix + "/member-risk/me?as_of=2027-12-15", headers=ha)
+                c231_api_prefix = f"{settings.API_V1_STR}/tenants/{other}/cycles/2026"
+                member_preview = await client.get(c231_api_prefix + "/member-risk/me?as_of=2027-12-15", headers=c231_member_headers)
                 assert member_preview.status_code == 200, ("R105C231_MEMBER_HTTP", member_preview.status_code, member_preview.text)
                 member_body = member_preview.json()
-                assert member_body["membership_id"] == str(ma)
+                assert member_body["membership_id"] == str(c231_member_id)
                 assert member_body["bank_reconciled"] is False
-                expected_member_due = await owner.fetchval("SELECT coalesce(sum((amount_due*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3", t, c, ma)
-                expected_member_paid = await owner.fetchval("SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3", t, c, ma)
-                assert member_body["registered_due_cents"] == expected_member_due
-                assert member_body["registered_paid_cents"] == expected_member_paid
-                integrity_preview = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=h)
+                assert member_body["registered_due_cents"] == c231_due
+                assert member_body["registered_paid_cents"] == c231_paid
+                integrity_preview = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=ho)
                 assert integrity_preview.status_code == 200, ("R105C231_INTEGRITY_HTTP", integrity_preview.status_code, integrity_preview.text)
                 integrity_body = integrity_preview.json()
                 assert integrity_body["year"] == 2026 and integrity_body["bank_reconciled"] is False
                 assert integrity_body["registered_due_cents"] >= integrity_body["registered_paid_cents"]
-                expected_tenant_due = await owner.fetchval("SELECT coalesce(sum((amount_due*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2", t, c)
-                expected_tenant_paid = await owner.fetchval("SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2", t, c)
+                expected_tenant_due = await owner.fetchval("SELECT coalesce(sum((amount_due*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2", other, c231_cycle_id)
+                expected_tenant_paid = await owner.fetchval("SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2", other, c231_cycle_id)
                 assert integrity_body["registered_due_cents"] == expected_tenant_due
                 assert integrity_body["registered_paid_cents"] == expected_tenant_paid
                 assert await owner.fetchval("SELECT NOT has_table_privilege('frcaixinha_pg18_app','public.contributions','SELECT') AND NOT has_table_privilege('frcaixinha_pg18_app','public.policies','SELECT')") is True
@@ -1646,11 +1685,11 @@ async def main():
                 bad_token_headers = {"Authorization": "Bearer " + ("x" * 64)}
                 rejected = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=bad_token_headers)
                 assert rejected.status_code == 401, ("R105C231_INVALID_BEARER", rejected.status_code)
-                revoked_headers = await token(t, member_a, "TENANT_MEMBER")
+                revoked_headers = c231_member_headers
                 await owner.execute("UPDATE public.sessions SET revoked_at=clock_timestamp() WHERE token_hash=encode(public.digest($1,'sha256'),'hex')", revoked_headers["Authorization"].split()[1])
                 rejected = await client.get(c231_api_prefix + "/member-risk/me", headers=revoked_headers)
                 assert rejected.status_code == 401, ("R105C231_REVOKED_BEARER", rejected.status_code)
-                isolated = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=ho)
+                isolated = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=h)
                 assert isolated.status_code == 403, ("R105C231_TENANT_ISOLATION", isolated.status_code)
                 print("R105C231_PG18_FASTAPI_AUTHENTICATED_PREVIEWS=PASS")
                 print("R105C231_INTERANNUAL_RLS_ACL_CENTS_AND_NOT_BANK_RECONCILED=PASS")
