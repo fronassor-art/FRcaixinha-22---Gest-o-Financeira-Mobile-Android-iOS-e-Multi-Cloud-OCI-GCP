@@ -1565,159 +1565,6 @@ async def main():
 
             print("R105C208_TRANSACTION_ROLLBACK=PASS")
             assert await data_counts()==original_counts
-            # C231 uses the second synthetic tenant, which has exactly one
-            # 2026-start cycle. The primary tenant intentionally has two
-            # same-year cycles to prove ambiguity handling in earlier tests.
-            c231_member_id = await member(other, member_a)
-            await owner.execute(
-                "INSERT INTO public.contract_acceptances(document_id,document_kind,user_id,tenant_id,evidence_hash,evidence_method) "
-                "VALUES($1,'TENANT_MEMBERSHIP',$2,$3,$4,'CI_VERIFIED_IDENTITY')",
-                doc, other_admin, other, "c"*64)
-            c231_cycle_input = {**cycle, "request_id": str(uuid4())}
-            c231_raw_token = ho["Authorization"].split(" ", 1)[1]
-            c231_policy_hash = await owner.fetchval(
-                "SELECT public.fr_v23_preview($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
-                c231_raw_token, other, UUID(c231_cycle_input["request_id"]),
-                date.fromisoformat(c231_cycle_input["start"]),
-                date.fromisoformat(c231_cycle_input["first_due"]),
-                date.fromisoformat(c231_cycle_input["last_due"]),
-                date.fromisoformat(c231_cycle_input["closing"]),
-                c231_cycle_input["quota_cents"], c231_cycle_input["admin_bps"],
-                c231_cycle_input["late_days"], c231_cycle_input["late_competences"],
-                c231_cycle_input["mode"], UUID(c231_cycle_input["document_id"]))
-            c231_cycle_id = await owner.fetchval(
-                "SELECT public.fr_v23_cycle($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
-                c231_raw_token, other, UUID(c231_cycle_input["request_id"]),
-                date.fromisoformat(c231_cycle_input["start"]),
-                date.fromisoformat(c231_cycle_input["first_due"]),
-                date.fromisoformat(c231_cycle_input["last_due"]),
-                date.fromisoformat(c231_cycle_input["closing"]),
-                c231_cycle_input["quota_cents"], c231_cycle_input["admin_bps"],
-                c231_cycle_input["late_days"], c231_cycle_input["late_competences"],
-                c231_cycle_input["mode"], UUID(c231_cycle_input["document_id"]), c231_policy_hash)
-            c231_raw_token = ho["Authorization"].split(" ", 1)[1]
-            assert await owner.fetchval("SELECT public.fr_v23_actor($1,$2,true)", c231_raw_token, other) == other_admin, "R105C231_SYNTHETIC_ADMIN_SESSION"
-            assert await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.contract_documents d JOIN public.contract_acceptances a ON a.document_id=d.id WHERE d.id=$1 AND d.document_kind=$4 AND d.published_at IS NOT NULL AND a.user_id=$2 AND a.tenant_id=$3 AND a.accepted_at>=d.published_at)", doc, other_admin, other, "TENANT_MEMBERSHIP"), "R105C231_SYNTHETIC_ADMIN_ACCEPTANCE"
-            await owner.fetchval("""
-                INSERT INTO public.contributions
-                SELECT (pg_catalog.jsonb_populate_record(
-                    NULL::public.contributions,
-                    pg_catalog.to_jsonb(src) || pg_catalog.jsonb_build_object(
-                        'id',pg_catalog.gen_random_uuid(),
-                        'tenant_id',$1::uuid,'cycle_id',$2::uuid,'membership_id',$3::uuid
-                    )
-                )).*
-                FROM public.contributions src
-                WHERE src.tenant_id=$4 AND src.cycle_id=$5
-                ORDER BY src.competence,src.id LIMIT 1
-                RETURNING id
-            """, other, c231_cycle_id, c231_member_id, t, UUID(c))
-            c231_member_headers = await token(other, member_a, "TENANT_MEMBER")
-            c231_due = await owner.fetchval(
-                "SELECT coalesce(sum((amount_due*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3",
-                other, c231_cycle_id, c231_member_id)
-            c231_paid = await owner.fetchval(
-                "SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3",
-                other, c231_cycle_id, c231_member_id)
-            original_counts=await data_counts()
-            c231_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c231_authenticated_previews_operational.sql"
-            c231_reverse_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c231_authenticated_previews_operational_rollback.sql"
-            c231_sql = c231_path.read_text()
-            c231_reverse = c231_reverse_path.read_text()
-            c231_applied = False
-            # Model the operational read profile only inside this disposable
-            # database: the app role has no direct SELECT on any C231 relation.
-            # The candidate guard remains unchanged and validates the profile.
-            await owner.execute("""
-                DO $c231_ci_acl$
-                DECLARE r text; c text; app_grantee text;
-                BEGIN
-                  FOREACH r IN ARRAY ARRAY['contract_acceptances','contract_documents','contributions','cycles','fr_v23_admission','fr_v23_cycle_invite_revocations','fr_v23_cycle_invites','fr_v23_events','fr_v23_expense_events','fr_v23_member_consent','fr_v23_policy','fr_v23_receipts','fr_v23_reservation_events','ledger_accounts','ledger_entries','ledger_transactions','loan_installments','loans','member_lifecycle_requests','memberships','pix_payment_intents','policies','quotas','sessions','tenants','users'] LOOP
-                    EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM PUBLIC',r);
-                    FOR app_grantee IN
-                      SELECT rolname FROM pg_catalog.pg_roles
-                      WHERE oid='frcaixinha_pg18_app'::regrole
-                         OR pg_catalog.pg_has_role('frcaixinha_pg18_app',oid,'MEMBER')
-                    LOOP
-                      EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM %I',r,app_grantee);
-                    END LOOP;
-                    FOR c IN SELECT a.attname FROM pg_catalog.pg_attribute a
-                      WHERE a.attrelid=to_regclass('public.'||r) AND a.attnum>0 AND NOT a.attisdropped
-                    LOOP
-                      EXECUTE format('REVOKE ALL PRIVILEGES (%I) ON TABLE public.%I FROM PUBLIC',c,r);
-                      FOR app_grantee IN
-                        SELECT rolname FROM pg_catalog.pg_roles
-                        WHERE oid='frcaixinha_pg18_app'::regrole
-                           OR pg_catalog.pg_has_role('frcaixinha_pg18_app',oid,'MEMBER')
-                      LOOP
-                        EXECUTE format('REVOKE ALL PRIVILEGES (%I) ON TABLE public.%I FROM %I',c,r,app_grantee);
-                      END LOOP;
-                    END LOOP;
-                    EXECUTE format('GRANT SELECT ON TABLE public.%I TO frcaixinha_pg18_v23_owner_ci',r);
-                    IF NOT EXISTS (
-                      SELECT 1 FROM pg_catalog.pg_policy p
-                      WHERE p.polrelid=to_regclass('public.'||r) AND p.polcmd IN ('r','*')
-                        AND p.polpermissive
-                        AND 'frcaixinha_pg18_v23_owner_ci'::regrole=ANY(p.polroles)
-                        AND coalesce(pg_catalog.pg_get_expr(p.polqual,p.polrelid),'true') IN ('true','(true)')
-                    ) THEN
-                      EXECUTE format('CREATE POLICY c231_ci_owner_read ON public.%I FOR SELECT TO frcaixinha_pg18_v23_owner_ci USING (true)',r);
-                    END IF;
-                  END LOOP;
-                END $c231_ci_acl$;
-            """)
-            await owner.execute(c231_sql)
-            c231_applied = True
-            try:
-                import hashlib as c231_hashlib
-                for c231_signature in (
-                    "public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)",
-                    "public.fr_v23_financial_integrity_preview(text,uuid,integer)",
-                ):
-                    c231_definition = await owner.fetchval(
-                        "SELECT pg_catalog.pg_get_functiondef($1::regprocedure)", c231_signature)
-                    print("R105C231_DEFINITION_SHA256="+c231_signature+"="+
-                          c231_hashlib.sha256(c231_definition.encode("utf-8")).hexdigest())
-                c231_api_prefix = f"{settings.API_V1_STR}/tenants/{other}/cycles/2026"
-                member_preview = await client.get(c231_api_prefix + "/member-risk/me?as_of=2027-12-15", headers=c231_member_headers)
-                assert member_preview.status_code == 200, ("R105C231_MEMBER_HTTP", member_preview.status_code, member_preview.text)
-                member_body = member_preview.json()
-                assert member_body["membership_id"] == str(c231_member_id)
-                assert member_body["bank_reconciled"] is False
-                assert member_body["registered_due_cents"] == c231_due
-                assert member_body["registered_paid_cents"] == c231_paid
-                integrity_preview = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=ho)
-                assert integrity_preview.status_code == 200, ("R105C231_INTEGRITY_HTTP", integrity_preview.status_code, integrity_preview.text)
-                integrity_body = integrity_preview.json()
-                assert integrity_body["year"] == 2026 and integrity_body["bank_reconciled"] is False
-                assert integrity_body["registered_due_cents"] >= integrity_body["registered_paid_cents"]
-                expected_tenant_due = await owner.fetchval("SELECT coalesce(sum((amount_due*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2", other, c231_cycle_id)
-                expected_tenant_paid = await owner.fetchval("SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2", other, c231_cycle_id)
-                assert integrity_body["registered_due_cents"] == expected_tenant_due
-                assert integrity_body["registered_paid_cents"] == expected_tenant_paid
-                assert await owner.fetchval("SELECT NOT has_table_privilege('frcaixinha_pg18_app','public.contributions','SELECT') AND NOT has_table_privilege('frcaixinha_pg18_app','public.policies','SELECT')") is True
-                assert await owner.fetchval("SELECT bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['public.sessions'::regclass,'public.tenants'::regclass,'public.cycles'::regclass,'public.memberships'::regclass,'public.contributions'::regclass,'public.policies'::regclass,'public.ledger_accounts'::regclass,'public.ledger_transactions'::regclass,'public.ledger_entries'::regclass])") is True
-                bad_token_headers = {"Authorization": "Bearer " + ("x" * 64)}
-                rejected = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=bad_token_headers)
-                assert rejected.status_code == 401, ("R105C231_INVALID_BEARER", rejected.status_code)
-                revoked_headers = c231_member_headers
-                await owner.execute("UPDATE public.sessions SET revoked_at=clock_timestamp() WHERE token_hash=encode(public.digest($1,'sha256'),'hex')", revoked_headers["Authorization"].split()[1])
-                rejected = await client.get(c231_api_prefix + "/member-risk/me", headers=revoked_headers)
-                assert rejected.status_code == 401, ("R105C231_REVOKED_BEARER", rejected.status_code)
-                isolated = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=h)
-                assert isolated.status_code == 403, ("R105C231_TENANT_ISOLATION", isolated.status_code)
-                print("R105C231_PG18_FASTAPI_AUTHENTICATED_PREVIEWS=PASS")
-                print("R105C231_INTERANNUAL_RLS_ACL_CENTS_AND_NOT_BANK_RECONCILED=PASS")
-                print("R105C231_INVALID_REVOKED_BEARER_AND_TENANT_ISOLATION=PASS")
-            finally:
-                if c231_applied:
-                    await owner.execute(c231_reverse)
-                    c231_applied = False
-            assert await owner.fetchval("SELECT to_regprocedure('public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)') IS NULL AND to_regprocedure('public.fr_v23_financial_integrity_preview(text,uuid,integer)') IS NULL") is True
-            print("R105C231_SQL_MIGRATION_ROLLBACK=PASS")
-            c231_acl_restore_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c102_restore_legacy_app_read_acl.sql"
-            await owner.execute(c231_acl_restore_path.read_text())
-            await owner.execute("GRANT SELECT,INSERT,UPDATE,DELETE ON public.quotas TO frcaixinha_app_role")
             quota_oid=await owner.fetchval(
                 "SELECT 'public.fr_v23_quota_directory(text,uuid)'::regprocedure::oid")
             contract_oid=await owner.fetchval(
@@ -2330,21 +2177,172 @@ async def main():
             product_v23.read_only_transaction, product_v23.unreleased_transaction,
         ))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://ci.invalid") as client:
-            # Preview is a registered write route and actually depends on the
-            # release gate. Its valid request must be rejected before SQL runs.
+            app.dependency_overrides[product_v23.read_only_transaction] = lambda: product_v23.V23Transaction()
+            # C231 integration test: authenticated reads under the operational SQL profile.
+            # C231 uses the second synthetic tenant, which has exactly one
+            # 2026-start cycle. The primary tenant intentionally has two
+            # same-year cycles to prove ambiguity handling in earlier tests.
+            c231_member_id = await member(other, member_a)
+            await owner.execute(
+                "INSERT INTO public.contract_acceptances(document_id,document_kind,user_id,tenant_id,evidence_hash,evidence_method) "
+                "VALUES($1,'TENANT_MEMBERSHIP',$2,$3,$4,'CI_VERIFIED_IDENTITY')",
+                doc, other_admin, other, "c"*64)
+            c231_cycle_input = {**cycle, "request_id": str(uuid4())}
+            c231_raw_token = ho["Authorization"].split(" ", 1)[1]
+            c231_policy_hash = await owner.fetchval(
+                "SELECT public.fr_v23_preview($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                c231_raw_token, other, UUID(c231_cycle_input["request_id"]),
+                date.fromisoformat(c231_cycle_input["start"]),
+                date.fromisoformat(c231_cycle_input["first_due"]),
+                date.fromisoformat(c231_cycle_input["last_due"]),
+                date.fromisoformat(c231_cycle_input["closing"]),
+                c231_cycle_input["quota_cents"], c231_cycle_input["admin_bps"],
+                c231_cycle_input["late_days"], c231_cycle_input["late_competences"],
+                c231_cycle_input["mode"], UUID(c231_cycle_input["document_id"]))
+            c231_cycle_id = await owner.fetchval(
+                "SELECT public.fr_v23_cycle($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+                c231_raw_token, other, UUID(c231_cycle_input["request_id"]),
+                date.fromisoformat(c231_cycle_input["start"]),
+                date.fromisoformat(c231_cycle_input["first_due"]),
+                date.fromisoformat(c231_cycle_input["last_due"]),
+                date.fromisoformat(c231_cycle_input["closing"]),
+                c231_cycle_input["quota_cents"], c231_cycle_input["admin_bps"],
+                c231_cycle_input["late_days"], c231_cycle_input["late_competences"],
+                c231_cycle_input["mode"], UUID(c231_cycle_input["document_id"]), c231_policy_hash)
+            c231_raw_token = ho["Authorization"].split(" ", 1)[1]
+            assert await owner.fetchval("SELECT public.fr_v23_actor($1,$2,true)", c231_raw_token, other) == other_admin, "R105C231_SYNTHETIC_ADMIN_SESSION"
+            assert await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.contract_documents d JOIN public.contract_acceptances a ON a.document_id=d.id WHERE d.id=$1 AND d.document_kind=$4 AND d.published_at IS NOT NULL AND a.user_id=$2 AND a.tenant_id=$3 AND a.accepted_at>=d.published_at)", doc, other_admin, other, "TENANT_MEMBERSHIP"), "R105C231_SYNTHETIC_ADMIN_ACCEPTANCE"
+            await owner.fetchval("""
+                INSERT INTO public.contributions
+                SELECT (pg_catalog.jsonb_populate_record(
+                    NULL::public.contributions,
+                    pg_catalog.to_jsonb(src) || pg_catalog.jsonb_build_object(
+                        'id',pg_catalog.gen_random_uuid(),
+                        'tenant_id',$1::uuid,'cycle_id',$2::uuid,'membership_id',$3::uuid
+                    )
+                )).*
+                FROM public.contributions src
+                WHERE src.tenant_id=$4 AND src.cycle_id=$5
+                ORDER BY src.competence,src.id LIMIT 1
+                RETURNING id
+            """, other, c231_cycle_id, c231_member_id, t, UUID(c))
+            c231_member_headers = await token(other, member_a, "TENANT_MEMBER")
+            c231_due = await owner.fetchval(
+                "SELECT coalesce(sum((amount_due*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3",
+                other, c231_cycle_id, c231_member_id)
+            c231_paid = await owner.fetchval(
+                "SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3",
+                other, c231_cycle_id, c231_member_id)
+            original_counts=await data_counts()
+            c231_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c231_authenticated_previews_operational.sql"
+            c231_reverse_path = Path(__file__).resolve().parents[1] / "migrations" / "candidates" / "r105c231_authenticated_previews_operational_rollback.sql"
+            c231_sql = c231_path.read_text()
+            c231_reverse = c231_reverse_path.read_text()
+            c231_applied = False
+            # Model the operational read profile only inside this disposable
+            # database: the app role has no direct SELECT on any C231 relation.
+            # The candidate guard remains unchanged and validates the profile.
+            await owner.execute("""
+                DO $c231_ci_acl$
+                DECLARE r text; c text; app_grantee text;
+                BEGIN
+                  FOREACH r IN ARRAY ARRAY['contract_acceptances','contract_documents','contributions','cycles','fr_v23_admission','fr_v23_cycle_invite_revocations','fr_v23_cycle_invites','fr_v23_events','fr_v23_expense_events','fr_v23_member_consent','fr_v23_policy','fr_v23_receipts','fr_v23_reservation_events','ledger_accounts','ledger_entries','ledger_transactions','loan_installments','loans','member_lifecycle_requests','memberships','pix_payment_intents','policies','quotas','sessions','tenants','users'] LOOP
+                    EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM PUBLIC',r);
+                    FOR app_grantee IN
+                      SELECT rolname FROM pg_catalog.pg_roles
+                      WHERE oid='frcaixinha_pg18_app'::regrole
+                         OR pg_catalog.pg_has_role('frcaixinha_pg18_app',oid,'MEMBER')
+                    LOOP
+                      EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM %I',r,app_grantee);
+                    END LOOP;
+                    FOR c IN SELECT a.attname FROM pg_catalog.pg_attribute a
+                      WHERE a.attrelid=to_regclass('public.'||r) AND a.attnum>0 AND NOT a.attisdropped
+                    LOOP
+                      EXECUTE format('REVOKE ALL PRIVILEGES (%I) ON TABLE public.%I FROM PUBLIC',c,r);
+                      FOR app_grantee IN
+                        SELECT rolname FROM pg_catalog.pg_roles
+                        WHERE oid='frcaixinha_pg18_app'::regrole
+                           OR pg_catalog.pg_has_role('frcaixinha_pg18_app',oid,'MEMBER')
+                      LOOP
+                        EXECUTE format('REVOKE ALL PRIVILEGES (%I) ON TABLE public.%I FROM %I',c,r,app_grantee);
+                      END LOOP;
+                    END LOOP;
+                    EXECUTE format('GRANT SELECT ON TABLE public.%I TO frcaixinha_pg18_v23_owner_ci',r);
+                    IF NOT EXISTS (
+                      SELECT 1 FROM pg_catalog.pg_policy p
+                      WHERE p.polrelid=to_regclass('public.'||r) AND p.polcmd IN ('r','*')
+                        AND p.polpermissive
+                        AND 'frcaixinha_pg18_v23_owner_ci'::regrole=ANY(p.polroles)
+                        AND coalesce(pg_catalog.pg_get_expr(p.polqual,p.polrelid),'true') IN ('true','(true)')
+                    ) THEN
+                      EXECUTE format('CREATE POLICY c231_ci_owner_read ON public.%I FOR SELECT TO frcaixinha_pg18_v23_owner_ci USING (true)',r);
+                    END IF;
+                  END LOOP;
+                END $c231_ci_acl$;
+            """)
+            await owner.execute(c231_sql)
+            c231_applied = True
+            try:
+                import hashlib as c231_hashlib
+                for c231_signature in (
+                    "public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)",
+                    "public.fr_v23_financial_integrity_preview(text,uuid,integer)",
+                ):
+                    c231_definition = await owner.fetchval(
+                        "SELECT pg_catalog.pg_get_functiondef($1::regprocedure)", c231_signature)
+                    print("R105C231_DEFINITION_SHA256="+c231_signature+"="+
+                          c231_hashlib.sha256(c231_definition.encode("utf-8")).hexdigest())
+                c231_api_prefix = f"{settings.API_V1_STR}/tenants/{other}/cycles/2026"
+                member_preview = await client.get(c231_api_prefix + "/member-risk/me?as_of=2027-12-15", headers=c231_member_headers)
+                assert member_preview.status_code == 200, ("R105C231_MEMBER_HTTP", member_preview.status_code, member_preview.text)
+                member_body = member_preview.json()
+                assert member_body["membership_id"] == str(c231_member_id)
+                assert member_body["bank_reconciled"] is False
+                assert member_body["registered_due_cents"] == c231_due
+                assert member_body["registered_paid_cents"] == c231_paid
+                integrity_preview = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=ho)
+                assert integrity_preview.status_code == 200, ("R105C231_INTEGRITY_HTTP", integrity_preview.status_code, integrity_preview.text)
+                integrity_body = integrity_preview.json()
+                assert integrity_body["year"] == 2026 and integrity_body["bank_reconciled"] is False
+                assert integrity_body["registered_due_cents"] >= integrity_body["registered_paid_cents"]
+                expected_tenant_due = await owner.fetchval("SELECT coalesce(sum((amount_due*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2", other, c231_cycle_id)
+                expected_tenant_paid = await owner.fetchval("SELECT coalesce(sum((amount_paid*100)::bigint),0) FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2", other, c231_cycle_id)
+                assert integrity_body["registered_due_cents"] == expected_tenant_due
+                assert integrity_body["registered_paid_cents"] == expected_tenant_paid
+                assert await owner.fetchval("SELECT NOT has_table_privilege('frcaixinha_pg18_app','public.contributions','SELECT') AND NOT has_table_privilege('frcaixinha_pg18_app','public.policies','SELECT')") is True
+                assert await owner.fetchval("SELECT bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['public.sessions'::regclass,'public.tenants'::regclass,'public.cycles'::regclass,'public.memberships'::regclass,'public.contributions'::regclass,'public.policies'::regclass,'public.ledger_accounts'::regclass,'public.ledger_transactions'::regclass,'public.ledger_entries'::regclass])") is True
+                bad_token_headers = {"Authorization": "Bearer " + ("x" * 64)}
+                rejected = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=bad_token_headers)
+                assert rejected.status_code == 401, ("R105C231_INVALID_BEARER", rejected.status_code)
+                revoked_headers = c231_member_headers
+                await owner.execute("UPDATE public.sessions SET revoked_at=clock_timestamp() WHERE token_hash=encode(public.digest($1,'sha256'),'hex')", revoked_headers["Authorization"].split()[1])
+                rejected = await client.get(c231_api_prefix + "/member-risk/me", headers=revoked_headers)
+                assert rejected.status_code == 401, ("R105C231_REVOKED_BEARER", rejected.status_code)
+                isolated = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=hb)
+                assert isolated.status_code == 403, ("R105C231_TENANT_ISOLATION", isolated.status_code)
+                print("R105C231_PG18_FASTAPI_AUTHENTICATED_PREVIEWS=PASS")
+                print("R105C231_INTERANNUAL_RLS_ACL_CENTS_AND_NOT_BANK_RECONCILED=PASS")
+                print("R105C231_INVALID_REVOKED_BEARER_AND_TENANT_ISOLATION=PASS")
+            finally:
+                if c231_applied:
+                    await owner.execute(c231_reverse)
+                    c231_applied = False
+            assert await owner.fetchval("SELECT to_regprocedure('public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)') IS NULL AND to_regprocedure('public.fr_v23_financial_integrity_preview(text,uuid,integer)') IS NULL") is True
+            print("R105C231_SQL_MIGRATION_ROLLBACK=PASS")
+            # The registered write route remains behind the V2.3 release gate.
             blocked_write=await client.post(race_prefix+"/policies/preview",
                 json=race_form,headers=race_headers)
             assert blocked_write.status_code==503 and blocked_write.headers["cache-control"]=="no-store"
             assert blocked_write.json()=={"detail":"Integração V2.3 aguarda instalação e aceite da fronteira SQL."}
             print("R105C136_WRITE_RELEASE_GATE_503=PASS")
-            # ACL restoration intentionally returns the fixture to its legacy
-            # state. The real read transaction must reject that catalog.
+            # The C231 profile still denies direct table SELECT after its SQL rollback.
+            # Missing C231 functions must leave authenticated reads fail-closed.
             from app.v23_read_boundary import V23ReadAttestationError, verify_v23_read_catalog
             async with pool.acquire() as db:
                 async with db.transaction(isolation="serializable", readonly=True, deferrable=True):
                     assert await db.fetchval(
                         "SELECT pg_catalog.has_table_privilege(current_user,"
-                        "'public.contributions','SELECT')") is True
+                        "'public.contributions','SELECT')") is False
                     try:
                         await verify_v23_read_catalog(db,
                             owner_name="frcaixinha_pg18_v23_owner_ci",
