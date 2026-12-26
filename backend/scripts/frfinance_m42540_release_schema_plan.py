@@ -73,7 +73,7 @@ R105C175_OPERATIONAL_CANDIDATES = {
 }
 
 R105C208_CI_ONLY_CANDIDATES = {'backend/migrations/candidates/r105c208_member_obligations_ci_only.sql': '36b810f61d1a59d8cb86f9704c60e59c5f97713b8c7a7ba3b59585d3d3feb027', 'backend/migrations/candidates/r105c208_member_obligations_ci_only_rollback.sql': 'a8551900bd09e446e8ba0338acf415a2e6bf6ad463916f89b33e37f1c9358efa'}
-R105C208_OPERATIONAL_CANDIDATES = {'backend/migrations/candidates/r105c208_member_obligations_operational.sql': '58a9ed781da1df809f75c6cce7ebc9ae0f753449947e72b411191b9edbb4accd', 'backend/migrations/candidates/r105c208_member_obligations_operational_rollback.sql': '39fe1e65b136c7c4c3202df09e4f78318360046e51db3a180a3ac7c6e39e51d8'}
+R105C208_OPERATIONAL_CANDIDATES = {'backend/migrations/candidates/r105c208_member_obligations_operational.sql': '97decc035be4d59bbfed6fc5aa965d5904f4b7b1754689e283f7236c78bd828b', 'backend/migrations/candidates/r105c208_member_obligations_operational_rollback.sql': '39fe1e65b136c7c4c3202df09e4f78318360046e51db3a180a3ac7c6e39e51d8'}
 
 def member_contract_inventory(root=ROOT, tracked=None):
     """Classify source-only member contracts without making them applicable."""

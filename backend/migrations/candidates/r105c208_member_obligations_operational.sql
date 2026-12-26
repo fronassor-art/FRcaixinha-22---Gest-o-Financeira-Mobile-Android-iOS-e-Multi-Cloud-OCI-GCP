@@ -24,6 +24,27 @@ BEGIN
  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='frc_ai_v23_owner' AND NOT rolsuper AND NOT rolbypassrls)
  OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='frc_ai_app' AND rolcanlogin AND NOT rolsuper AND NOT rolbypassrls)
  THEN RAISE EXCEPTION 'R105C208_OPERATIONAL_ROLE_DRIFT'; END IF;
+ -- R105C215 requires SELECT for the definer on each projected column and rejects effective SELECT for the API login.
+ -- Do not mutate legacy ACLs: require the reviewed consumer cutover before installing the projection.
+ IF EXISTS (
+   SELECT 1 FROM (VALUES
+    ('sessions','active_role'),('sessions','token_hash'),('sessions','active_tenant_id'),('sessions','user_id'),('sessions','revoked_at'),('sessions','expires_at'),
+    ('cycles','id'),('cycles','tenant_id'),('cycles','year'),('cycles','start_date'),('cycles','end_date'),
+    ('memberships','id'),('memberships','tenant_id'),('memberships','role'),('memberships','user_id'),('memberships','status'),
+    ('fr_v23_admission','cycle_id'),('fr_v23_admission','membership_id'),
+    ('contributions','id'),('contributions','tenant_id'),('contributions','cycle_id'),('contributions','membership_id'),('contributions','competence'),('contributions','due_date'),('contributions','amount_due'),('contributions','amount_paid'),('contributions','payment_status'),
+    ('loans','id'),('loans','tenant_id'),('loans','cycle_id'),('loans','borrower_membership_id'),('loans','status'),('loans','disbursed_at'),
+    ('loan_installments','id'),('loan_installments','tenant_id'),('loan_installments','loan_id'),('loan_installments','installment_number'),('loan_installments','due_date'),('loan_installments','principal_due'),('loan_installments','interest_due'),('loan_installments','total_due'),('loan_installments','paid_principal'),('loan_installments','paid_interest'),('loan_installments','paid_mora'),('loan_installments','paid_fine'),('loan_installments','status')
+   ) AS q(rel,col)
+   LEFT JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass('public.'||q.rel)
+   LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attname=q.col AND a.attnum>0 AND NOT a.attisdropped
+   WHERE c.oid IS NULL OR a.attnum IS NULL OR NOT c.relrowsecurity OR NOT c.relforcerowsecurity
+     OR NOT pg_catalog.has_column_privilege('frc_ai_v23_owner',c.oid,a.attnum,'SELECT')
+     OR pg_catalog.has_column_privilege('frc_ai_app',c.oid,a.attnum,'SELECT')
+     OR NOT EXISTS(SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid AND p.polcmd IN ('r','*') AND p.polpermissive
+       AND (SELECT oid FROM pg_catalog.pg_roles WHERE rolname='frc_ai_v23_owner')=ANY(p.polroles)
+       AND COALESCE(pg_catalog.pg_get_expr(p.polqual,p.polrelid),'true') IN ('true','(true)'))
+ ) THEN RAISE EXCEPTION 'R105C208_OPERATIONAL_COLUMN_ACL_PRESTATE'; END IF;
 END $preflight$;
 
 CREATE FUNCTION public.fr_v23_member_obligations(
@@ -215,5 +236,20 @@ BEGIN
  IF has_function_privilege('public','public.fr_v23_member_obligations(text,uuid,integer,uuid,uuid)','EXECUTE')
  OR NOT has_function_privilege('frc_ai_app','public.fr_v23_member_obligations(text,uuid,integer,uuid,uuid)','EXECUTE')
  THEN RAISE EXCEPTION 'R105C208_OPERATIONAL_POSTFLIGHT'; END IF;
+ IF EXISTS (
+   SELECT 1 FROM (VALUES
+    ('sessions','active_role'),('sessions','token_hash'),('sessions','active_tenant_id'),('sessions','user_id'),('sessions','revoked_at'),('sessions','expires_at'),
+    ('cycles','id'),('cycles','tenant_id'),('cycles','year'),('cycles','start_date'),('cycles','end_date'),
+    ('memberships','id'),('memberships','tenant_id'),('memberships','role'),('memberships','user_id'),('memberships','status'),
+    ('fr_v23_admission','cycle_id'),('fr_v23_admission','membership_id'),
+    ('contributions','id'),('contributions','tenant_id'),('contributions','cycle_id'),('contributions','membership_id'),('contributions','competence'),('contributions','due_date'),('contributions','amount_due'),('contributions','amount_paid'),('contributions','payment_status'),
+    ('loans','id'),('loans','tenant_id'),('loans','cycle_id'),('loans','borrower_membership_id'),('loans','status'),('loans','disbursed_at'),
+    ('loan_installments','id'),('loan_installments','tenant_id'),('loan_installments','loan_id'),('loan_installments','installment_number'),('loan_installments','due_date'),('loan_installments','principal_due'),('loan_installments','interest_due'),('loan_installments','total_due'),('loan_installments','paid_principal'),('loan_installments','paid_interest'),('loan_installments','paid_mora'),('loan_installments','paid_fine'),('loan_installments','status')
+   ) AS q(rel,col)
+   JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass('public.'||q.rel)
+   JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attname=q.col AND a.attnum>0 AND NOT a.attisdropped
+   WHERE NOT pg_catalog.has_column_privilege('frc_ai_v23_owner',c.oid,a.attnum,'SELECT')
+      OR pg_catalog.has_column_privilege('frc_ai_app',c.oid,a.attnum,'SELECT')
+ ) THEN RAISE EXCEPTION 'R105C208_OPERATIONAL_COLUMN_ACL_POSTFLIGHT'; END IF;
 END $postflight$;
 COMMIT;

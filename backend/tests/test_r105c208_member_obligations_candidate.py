@@ -87,6 +87,13 @@ def test_operational_variant_has_distinct_guard_and_contract():
     assert "frcaixinha_ci" not in OPERATIONAL
     assert "DISPOSABLE_ONLY" not in OPERATIONAL
     assert "R105C208_OPERATIONAL_POSTFLIGHT" in OPERATIONAL
+    assert "R105C208_OPERATIONAL_COLUMN_ACL_PRESTATE" in OPERATIONAL
+    assert "R105C208_OPERATIONAL_COLUMN_ACL_POSTFLIGHT" in OPERATIONAL
+    assert "has_column_privilege('frc_ai_v23_owner'" in OPERATIONAL
+    assert "has_column_privilege('frc_ai_app'" in OPERATIONAL
+    for relation in ("sessions", "cycles", "memberships", "fr_v23_admission",
+                     "contributions", "loans", "loan_installments"):
+        assert "('" + relation + "','" in OPERATIONAL
     assert OPERATIONAL.rstrip().endswith("COMMIT;")
 
 
