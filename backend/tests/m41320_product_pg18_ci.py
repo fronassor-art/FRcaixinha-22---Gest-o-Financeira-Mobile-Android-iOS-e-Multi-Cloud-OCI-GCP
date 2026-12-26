@@ -2285,6 +2285,8 @@ async def main():
             c231_applied = True
             try:
                 import hashlib as c231_hashlib
+                c231_signatures = await owner.fetch("SELECT p.proname||$$($$||pg_catalog.oidvectortypes(p.proargtypes)||$$)$$ AS signature, pg_catalog.pg_get_userbyid(p.proowner) AS owner_name, p.prosecdef AS security_definer, pg_catalog.has_function_privilege($$frcaixinha_pg18_app$$,p.oid,$$EXECUTE$$) AS app_execute FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$$public$$ AND p.proname LIKE $$fr_v23_%$$ ORDER BY 1")
+                print("R105C231_PROFILE_SIGNATURES=" + repr([(row["signature"], row["owner_name"], row["security_definer"], row["app_execute"]) for row in c231_signatures]))
                 for c231_signature in (
                     "public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)",
                     "public.fr_v23_financial_integrity_preview(text,uuid,integer)",
