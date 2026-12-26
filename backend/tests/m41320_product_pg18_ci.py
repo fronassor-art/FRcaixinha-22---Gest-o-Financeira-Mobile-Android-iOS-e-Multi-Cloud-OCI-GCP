@@ -1170,6 +1170,156 @@ async def main():
             print("R105C205_CONTRACT_COLUMN_ACL_PRIMITIVES=PASS")
             await owner.execute(quota_candidate)
             quota_candidate_applied=True
+
+            # R105C208: isolated SQL compilation and custody test.
+            # The entire experiment is rolled back before other V2.3 tests.
+            assert await owner.fetchval(
+                "SELECT current_database()"
+            ) == "frcaixinha_ci"
+            assert await owner.fetchval(
+                "SELECT session_user"
+            ) == "postgres"
+            assert await owner.fetchval(
+                "SELECT current_user"
+            ) == "postgres"
+            assert await owner.fetchval(
+                "SELECT current_setting('frfinance.m41320_ci',true)"
+            ) == "DISPOSABLE_ONLY"
+
+            c208_sig = (
+                "public.fr_v23_member_obligations"
+                "(text,uuid,integer,uuid,uuid)"
+            )
+            c208_path = (
+                Path(__file__).resolve().parents[1]
+                / "migrations" / "candidates"
+                / "r105c208_member_obligations_ci_only.sql"
+            )
+            c208_sql = c208_path.read_text()
+
+            assert await owner.fetchval(
+                "SELECT to_regprocedure($1)::text", c208_sig
+            ) is None
+
+            # Remove only the explicit outer transaction delimiters.
+            # Preserve the identity guard and all function statements.
+            assert c208_sql.count("BEGIN;") == 1
+            assert c208_sql.count("COMMIT;") == 1
+            c208_sql = c208_sql.replace("BEGIN;", "", 1)
+            c208_sql = c208_sql.replace("COMMIT;", "", 1)
+
+            await owner.execute("BEGIN")
+            try:
+                await owner.execute(c208_sql)
+
+                c208_meta = await owner.fetchrow(
+                    """
+                    SELECT p.prosecdef AS definer,
+                           pg_get_userbyid(p.proowner) AS owner_name,
+                           p.proconfig AS config,
+                           p.prosrc AS source,
+                           pg_get_functiondef(p.oid) AS definition,
+                           has_function_privilege(
+                               'frcaixinha_pg18_app',
+                               p.oid,'EXECUTE'
+                           ) AS app_execute
+                    FROM pg_proc p
+                    WHERE p.oid=to_regprocedure($1)
+                    """,
+                    c208_sig,
+                )
+
+                assert c208_meta is not None
+                assert c208_meta["definer"] is True
+                assert c208_meta["owner_name"] == (
+                    "frcaixinha_pg18_v23_owner_ci"
+                )
+                assert c208_meta["config"] == [
+                    "search_path=pg_catalog, pg_temp"
+                ]
+                assert c208_meta["app_execute"] is False
+
+                import hashlib as c208_hashlib
+
+                print(
+                    "R105C208_PROSRC_SHA256=" +
+                    c208_hashlib.sha256(
+                        c208_meta["source"].encode()
+                    ).hexdigest()
+                )
+                print(
+                    "R105C208_DEFINITION_SHA256=" +
+                    c208_hashlib.sha256(
+                        c208_meta["definition"].encode()
+                    ).hexdigest()
+                )
+
+                # Verify required columns against the real PG18 schema.
+                c208_columns = {
+                    "cycles": (
+                        "id", "tenant_id", "year",
+                    ),
+                    "memberships": (
+                        "id", "tenant_id", "user_id",
+                        "role", "status",
+                    ),
+                    "contributions": (
+                        "id", "tenant_id", "cycle_id",
+                        "membership_id", "competence",
+                        "due_date", "amount_due",
+                        "amount_paid", "payment_status",
+                    ),
+                    "loans": (
+                        "id", "tenant_id", "cycle_id",
+                        "borrower_membership_id",
+                        "status", "disbursed_at",
+                    ),
+                    "loan_installments": (
+                        "id", "tenant_id", "loan_id",
+                        "installment_number", "due_date",
+                        "principal_due", "interest_due",
+                        "total_due", "paid_principal",
+                        "paid_interest", "paid_mora",
+                        "paid_fine", "status",
+                    ),
+                }
+
+                for table, required in c208_columns.items():
+                    observed = await owner.fetch(
+                        """
+                        SELECT a.attname
+                        FROM pg_attribute a
+                        WHERE a.attrelid=to_regclass($1)
+                        AND a.attnum>0
+                        AND NOT a.attisdropped
+                        """,
+                        "public." + table,
+                    )
+                    assert set(required) <= {
+                        row["attname"] for row in observed
+                    }, ("R105C208_SCHEMA_MISMATCH", table)
+
+                    custody = await owner.fetchrow(
+                        """
+                        SELECT relrowsecurity,relforcerowsecurity
+                        FROM pg_class
+                        WHERE oid=to_regclass($1)
+                        """,
+                        "public." + table,
+                    )
+                    assert custody["relrowsecurity"] is True
+                    assert custody["relforcerowsecurity"] is True
+
+                print("R105C208_SCHEMA_AND_CUSTODY=PASS")
+
+            finally:
+                await owner.execute("ROLLBACK")
+
+            assert await owner.fetchval(
+                "SELECT to_regprocedure($1)::text", c208_sig
+            ) is None
+
+            print("R105C208_TRANSACTION_ROLLBACK=PASS")
             quota_oid=await owner.fetchval(
                 "SELECT 'public.fr_v23_quota_directory(text,uuid)'::regprocedure::oid")
             contract_oid=await owner.fetchval(
