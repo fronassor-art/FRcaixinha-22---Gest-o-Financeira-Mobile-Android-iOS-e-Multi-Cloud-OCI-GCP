@@ -1574,15 +1574,39 @@ async def main():
             # The candidate guard remains unchanged and validates the profile.
             await owner.execute("""
                 DO $c231_ci_acl$
-                DECLARE r text; c text;
+                DECLARE r text; c text; app_grantee text;
                 BEGIN
                   FOREACH r IN ARRAY ARRAY['sessions','tenants','cycles','memberships','contributions','policies','ledger_accounts','ledger_transactions','ledger_entries'] LOOP
-                    EXECUTE format('REVOKE SELECT ON TABLE public.%I FROM frcaixinha_pg18_app, PUBLIC',r);
+                    EXECUTE format('REVOKE SELECT ON TABLE public.%I FROM PUBLIC',r);
+                    FOR app_grantee IN
+                      SELECT rolname FROM pg_catalog.pg_roles
+                      WHERE oid='frcaixinha_pg18_app'::regrole
+                         OR pg_catalog.pg_has_role('frcaixinha_pg18_app',oid,'MEMBER')
+                    LOOP
+                      EXECUTE format('REVOKE SELECT ON TABLE public.%I FROM %I',r,app_grantee);
+                    END LOOP;
                     FOR c IN SELECT a.attname FROM pg_catalog.pg_attribute a
                       WHERE a.attrelid=to_regclass('public.'||r) AND a.attnum>0 AND NOT a.attisdropped
                     LOOP
-                      EXECUTE format('REVOKE SELECT (%I) ON TABLE public.%I FROM frcaixinha_pg18_app, PUBLIC',c,r);
+                      EXECUTE format('REVOKE SELECT (%I) ON TABLE public.%I FROM PUBLIC',c,r);
+                      FOR app_grantee IN
+                        SELECT rolname FROM pg_catalog.pg_roles
+                        WHERE oid='frcaixinha_pg18_app'::regrole
+                           OR pg_catalog.pg_has_role('frcaixinha_pg18_app',oid,'MEMBER')
+                      LOOP
+                        EXECUTE format('REVOKE SELECT (%I) ON TABLE public.%I FROM %I',c,r,app_grantee);
+                      END LOOP;
                     END LOOP;
+                    EXECUTE format('GRANT SELECT ON TABLE public.%I TO frcaixinha_pg18_v23_owner_ci',r);
+                    IF NOT EXISTS (
+                      SELECT 1 FROM pg_catalog.pg_policy p
+                      WHERE p.polrelid=to_regclass('public.'||r) AND p.polcmd IN ('r','*')
+                        AND p.polpermissive
+                        AND 'frcaixinha_pg18_v23_owner_ci'::regrole=ANY(p.polroles)
+                        AND coalesce(pg_catalog.pg_get_expr(p.polqual,p.polrelid),'true') IN ('true','(true)')
+                    ) THEN
+                      EXECUTE format('CREATE POLICY c231_ci_owner_read ON public.%I FOR SELECT TO frcaixinha_pg18_v23_owner_ci USING (true)',r);
+                    END IF;
                   END LOOP;
                 END $c231_ci_acl$;
             """)
