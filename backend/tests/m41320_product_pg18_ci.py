@@ -1569,6 +1569,23 @@ async def main():
             c231_sql = c231_path.read_text()
             c231_reverse = c231_reverse_path.read_text()
             c231_applied = False
+            # Model the operational read profile only inside this disposable
+            # database: the app role has no direct SELECT on any C231 relation.
+            # The candidate guard remains unchanged and validates the profile.
+            await owner.execute("""
+                DO $c231_ci_acl$
+                DECLARE r text; c text;
+                BEGIN
+                  FOREACH r IN ARRAY ARRAY['sessions','tenants','cycles','memberships','contributions','policies','ledger_accounts','ledger_transactions','ledger_entries'] LOOP
+                    EXECUTE format('REVOKE SELECT ON TABLE public.%I FROM frcaixinha_pg18_app, PUBLIC',r);
+                    FOR c IN SELECT a.attname FROM pg_catalog.pg_attribute a
+                      WHERE a.attrelid=to_regclass('public.'||r) AND a.attnum>0 AND NOT a.attisdropped
+                    LOOP
+                      EXECUTE format('REVOKE SELECT (%I) ON TABLE public.%I FROM frcaixinha_pg18_app, PUBLIC',c,r);
+                    END LOOP;
+                  END LOOP;
+                END $c231_ci_acl$;
+            """)
             await owner.execute(c231_sql)
             c231_applied = True
             try:
@@ -1611,6 +1628,14 @@ async def main():
                     c231_applied = False
             assert await owner.fetchval("SELECT to_regprocedure('public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)') IS NULL AND to_regprocedure('public.fr_v23_financial_integrity_preview(text,uuid,integer)') IS NULL") is True
             print("R105C231_SQL_MIGRATION_ROLLBACK=PASS")
+            # Restore the broad legacy fixture ACLs after proving the candidate;
+            # this is disposable fixture cleanup and does not alter an Oracle ACL.
+            await owner.execute("""
+                GRANT SELECT ON public.sessions,public.tenants,public.cycles,
+                  public.memberships,public.contributions,public.policies,
+                  public.ledger_accounts,public.ledger_transactions,public.ledger_entries
+                TO frcaixinha_pg18_app
+            """)
             quota_oid=await owner.fetchval(
                 "SELECT 'public.fr_v23_quota_directory(text,uuid)'::regprocedure::oid")
             contract_oid=await owner.fetchval(
