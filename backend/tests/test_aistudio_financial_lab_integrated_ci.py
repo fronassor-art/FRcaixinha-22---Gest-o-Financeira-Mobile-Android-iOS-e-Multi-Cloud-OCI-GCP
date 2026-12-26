@@ -496,6 +496,75 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
               "OWNER_LEGAL_GATE=BLOCKED; OWNER_PRINCIPAL_CENTS=22500; "
               "VOLUNTARY_EXIT=PENDING_REVIEW; "
               "TENANT_CROSS_POLICY=BLOCKED; REAL_PAYOUT=0")
+        # This broad legacy financial lab keeps testing the existing algorithms
+        # under its RLS connection. Authenticated V2.3 SQL execution is exercised
+        # separately by the R105C231 disposable-PG18 HTTP integration.
+        from app.routers import member_cycle_previews as member_router
+        from app.routers import financial_integrity_previews as integrity_router
+
+        async def member_projection_for_lab(*, token, tenant, year, selected_member, user, role):
+            conn = token
+            cycle = await conn.fetchrow(
+                "SELECT c.id,c.start_date,c.end_date,t.is_owner_box FROM public.cycles c JOIN public.tenants t ON t.id=c.tenant_id WHERE c.tenant_id=$1 AND c.year=$2",
+                tenant, year)
+            if cycle is None:
+                raise HTTPException(404, "Registro inacessível.")
+            if selected_member is None:
+                membership = await conn.fetchrow(
+                    "SELECT id,tenant_id,user_id,role,status FROM public.memberships WHERE tenant_id=$1 AND user_id=$2 AND role='TENANT_MEMBER' AND status='ATIVA'",
+                    tenant, user)
+            else:
+                membership = await conn.fetchrow(
+                    "SELECT id,tenant_id,user_id,role,status FROM public.memberships WHERE tenant_id=$1 AND id=$2 AND role='TENANT_MEMBER'",
+                    tenant, selected_member)
+            if membership is None:
+                raise HTTPException(404, "Registro inacessível.")
+            rows = await conn.fetch(
+                "SELECT id,competence,due_date,amount_due,amount_paid,payment_status,paid_at FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 AND membership_id=$3 ORDER BY competence,id LIMIT 121",
+                tenant, cycle["id"], membership["id"])
+            return cycle["id"], membership["id"], cycle["start_date"], cycle["end_date"], cycle["is_owner_box"], [dict(row) for row in rows]
+
+        async def integrity_projection_for_lab(*, token, tenant, year, user):
+            conn = token
+            cycle = await conn.fetchrow(
+                "SELECT id,year,status,start_date,end_date FROM public.cycles WHERE tenant_id=$1 AND year=$2",
+                tenant, year)
+            if cycle is None:
+                raise HTTPException(404, "Ciclo inexistente.")
+            members = await conn.fetch(
+                "SELECT id,tenant_id,user_id,role,status FROM public.memberships WHERE tenant_id=$1 ORDER BY id LIMIT 501", tenant)
+            contributions = await conn.fetch(
+                "SELECT id,tenant_id,cycle_id,membership_id,competence,amount_due,amount_paid,payment_status FROM public.contributions WHERE tenant_id=$1 AND cycle_id=$2 ORDER BY id LIMIT 501",
+                tenant, cycle["id"])
+            policies = await conn.fetch(
+                "SELECT id,tenant_id,cycle_id,version,admin_pct,member_pct,contribution_per_quota,status FROM public.policies WHERE tenant_id=$1 AND cycle_id=$2 ORDER BY version LIMIT 501",
+                tenant, cycle["id"])
+            account_codes = await conn.fetch(
+                "SELECT account_code FROM public.ledger_accounts WHERE tenant_id=$1 ORDER BY account_code LIMIT 501", tenant)
+            ledger = await conn.fetch("""
+                SELECT t.id,t.tenant_id,t.reference_id,count(e.id)::integer AS entries,
+                  count(e.id) FILTER (WHERE e.entry_type='DR')::integer AS dr_entries,
+                  count(e.id) FILTER (WHERE e.entry_type='CR')::integer AS cr_entries,
+                  coalesce(sum(e.amount_cents) FILTER (WHERE e.entry_type='DR'),0)::bigint AS dr_cents,
+                  coalesce(sum(e.amount_cents) FILTER (WHERE e.entry_type='CR'),0)::bigint AS cr_cents,
+                  coalesce(sum(e.amount_cents) FILTER (WHERE e.entry_type='DR' AND a.account_code='1.1.1'),0)::bigint AS cash_dr_cents,
+                  coalesce(sum(e.amount_cents) FILTER (WHERE e.entry_type='CR' AND a.account_code='2.1.1'),0)::bigint AS capital_cr_cents,
+                  count(e.id) FILTER (WHERE e.amount_cents IS NULL OR e.amount_cents<=0 OR a.id IS NULL OR e.entry_type NOT IN ('DR','CR'))::integer AS invalid_entries
+                FROM public.ledger_transactions t LEFT JOIN public.ledger_entries e
+                  ON e.tenant_id=t.tenant_id AND e.transaction_id=t.id
+                LEFT JOIN public.ledger_accounts a ON a.tenant_id=t.tenant_id AND a.id=e.account_id
+                WHERE t.tenant_id=$1 AND (t.transaction_date AT TIME ZONE 'America/Belem')::date BETWEEN $2 AND $3
+                GROUP BY t.id,t.tenant_id,t.reference_id ORDER BY t.id LIMIT 501
+            """, tenant, cycle["start_date"], cycle["end_date"])
+            payload = {"members":[dict(row) for row in members],
+                       "contributions":[dict(row) for row in contributions],
+                       "policies":[dict(row) for row in policies],
+                       "account_codes":[row["account_code"] for row in account_codes],
+                       "ledger":[dict(row) for row in ledger]}
+            return cycle["id"], cycle["status"], cycle["start_date"], cycle["end_date"], payload
+
+        monkeypatch.setattr(member_router, "read_member_preview", member_projection_for_lab)
+        monkeypatch.setattr(integrity_router, "read_integrity_preview", integrity_projection_for_lab)
         # M531: endpoints reais de consulta pela sessão + RLS do PostgreSQL.
         own_risk=await as_actor("member_a2","a","TENANT_MEMBER",
             lambda s,c: get_my_cycle_risk_preview(
