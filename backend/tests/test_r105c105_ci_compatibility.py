@@ -69,7 +69,7 @@ def test_only_three_candidate_sql_are_classified_without_historical_registry_cha
     if all(tree_blobs[path] == tracked[path] for path in plan.CANDIDATE_SQL):
         dossier = plan.build_plan(head)
         assert dossier["candidate_sql"] == rows
-        assert dossier["operational_candidates"] == (operational + plan.r105c175_inventory(ROOT, tree_blobs) + plan.r105c208_operational_inventory(ROOT, tree_blobs))
+        assert dossier["operational_candidates"] == (operational + plan.r105c175_inventory(ROOT, tree_blobs) + plan.r105c208_operational_inventory(ROOT, tree_blobs) + plan.r105c231_operational_inventory(ROOT, tree_blobs))
         assert dossier["production"] == "BLOCKED"
         assert dossier["migrations_authorized"] is False
     else:
@@ -146,6 +146,16 @@ def test_r105c175_candidate_inventory(drift, monkeypatch):
     with pytest.raises(plan.PlanDenied):
         plan.r105c175_inventory(ROOT, tracked)
 
+
+
+def test_r105c231_operational_inventory_is_hash_pinned_and_not_authorized():
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    tracked = plan.tracked_blobs(ROOT, head)
+    rows = plan.r105c231_operational_inventory(ROOT, tracked)
+    assert {row["path"] for row in rows} == set(plan.R105C231_OPERATIONAL_CANDIDATES)
+    assert all(row["apply_authorized"] is False for row in rows)
+    assert all(row["application"] == "OWNER_AUTHORIZATION_REQUIRED" for row in rows)
+    assert all(row["execution_scope"] == "ORACLE_OPERATIONAL_GUARDED" for row in rows)
 
 def test_r105c208_closed_ci_inventory():
     head = subprocess.check_output(

@@ -19,9 +19,7 @@ from ..dependencies import (
 from ..member_cycle_rules import MonthlyDueProof, first_three_unpaid_trigger
 from ..member_risk_review_signals import registered_review_signals
 from ..models import MemberCycleRiskPreviewResponse
-from ..v23_previews_read import MEMBER_STATEMENT, decode_member_preview
-from ..v23_transaction import V23ReadTransaction
-from .product_v23 import call
+from ..v23_previews_read import read_member_preview
 
 router = APIRouter(
     prefix="/tenants/{tenant_id}/cycles/{year}/member-risk",
@@ -58,14 +56,9 @@ async def _load_preview(
         raise HTTPException(status_code=422, detail="Ano fora do intervalo permitido.")
     if type(as_of) is not date:
         raise HTTPException(status_code=422, detail="Data de referência inválida.")
-    row = await call(V23ReadTransaction().fetchrow(
-        MEMBER_STATEMENT, token, tenant_id, year,
-        None if session.role == "TENANT_MEMBER" else member_id,
-    ))
-    if set(row) != {"payload"}:
-        raise HTTPException(status_code=503, detail="Projeção autenticada da prévia inválida.")
-    cycle_id, selected_member, cycle_start, cycle_end, owner_box, rows = decode_member_preview(
-        row["payload"], tenant=tenant_id, year=year, member=member_id,
+    cycle_id, selected_member, cycle_start, cycle_end, owner_box, rows = await read_member_preview(
+        token=token, tenant=tenant_id, year=year,
+        selected_member=None if session.role == "TENANT_MEMBER" else member_id,
         user=UUID(session.user_id), role=session.role,
     )
     if len(rows) > LIMIT:

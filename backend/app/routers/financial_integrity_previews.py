@@ -14,9 +14,7 @@ from ..financial_integrity import (
     analyze_financial_integrity, money_cents, MAX_RECORDS,
 )
 from ..models import FinancialIntegrityPreviewResponse
-from ..v23_previews_read import INTEGRITY_STATEMENT, decode_integrity_preview
-from ..v23_transaction import V23ReadTransaction
-from .product_v23 import call
+from ..v23_previews_read import read_integrity_preview
 
 router=APIRouter(prefix="/tenants/{tenant_id}/cycles/{year}/financial-integrity",
                  tags=["Auditoria financeira integrada — prévia não conciliada"])
@@ -44,12 +42,8 @@ async def get_tenant_financial_integrity_preview(
         raise HTTPException(status_code=403,detail="Auditoria consolidada exclusiva do administrador.")
     if type(year) is not int or not 2020<=year<=2100:
         raise HTTPException(status_code=422,detail="Ano fora do intervalo.")
-    raw=await call(V23ReadTransaction().fetchrow(
-        INTEGRITY_STATEMENT,token,tenant_id,year))
-    if set(raw)!={"payload"}:
-        raise HTTPException(status_code=503,detail="Projeção autenticada da auditoria inválida.")
-    cycle_id,cycle_status,cycle_start,cycle_end,payload=decode_integrity_preview(
-        raw["payload"],tenant=tenant_id,user=UUID(session.user_id),year=year)
+    cycle_id,cycle_status,cycle_start,cycle_end,payload=await read_integrity_preview(
+        token=token,tenant=tenant_id,user=UUID(session.user_id),year=year)
     try:
         members=tuple(MemberFact(
             _uid(row["id"]),_uid(row["tenant_id"]),

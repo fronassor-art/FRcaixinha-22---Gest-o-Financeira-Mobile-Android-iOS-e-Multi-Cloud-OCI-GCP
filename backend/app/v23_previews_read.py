@@ -139,3 +139,34 @@ def decode_integrity_preview(raw, *, tenant, user, year):
         raise
     except (ValueError, TypeError, KeyError, ArithmeticError):
         _invalid()
+
+
+async def read_member_preview(*, token, tenant, year, selected_member, user, role):
+    """Run the attested read transaction and validate its scoped payload."""
+    from .routers.product_v23 import call
+    from .v23_transaction import V23ReadTransaction
+
+    row = await call(V23ReadTransaction().fetchrow(
+        MEMBER_STATEMENT, token, tenant, year, selected_member,
+    ))
+    if set(row) != {"payload"}:
+        _invalid()
+    return decode_member_preview(
+        row["payload"], tenant=tenant, year=year, member=selected_member,
+        user=user, role=role,
+    )
+
+
+async def read_integrity_preview(*, token, tenant, year, user):
+    """Run the attested read transaction and validate its scoped payload."""
+    from .routers.product_v23 import call
+    from .v23_transaction import V23ReadTransaction
+
+    row = await call(V23ReadTransaction().fetchrow(
+        INTEGRITY_STATEMENT, token, tenant, year,
+    ))
+    if set(row) != {"payload"}:
+        _invalid()
+    return decode_integrity_preview(
+        row["payload"], tenant=tenant, user=user, year=year,
+    )
