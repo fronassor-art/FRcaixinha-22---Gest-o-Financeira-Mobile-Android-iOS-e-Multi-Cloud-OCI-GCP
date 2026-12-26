@@ -148,16 +148,19 @@ async def test_simulation_dependency_selects_attested_reader_without_legacy(monk
 
 
 @pytest.mark.asyncio
-async def test_simulation_dependency_never_acquires_legacy_connection(monkeypatch):
+async def test_legacy_simulation_dependency_closes_original_on_failure(monkeypatch):
     from app.routers import loans
-    from app.v23_transaction import V23ReadTransaction
     monkeypatch.setenv("FRFINANCE_MEMBER_READ_CONTRACTS", "0")
+    events = []
+    connection = object()
     async def legacy(*args):
-        raise AssertionError("legacy connection acquired")
-        yield
+        try:
+            yield connection
+        finally:
+            events.append("closed")
     monkeypatch.setattr(loans, "get_rls_db_connection", legacy)
     generator = loans.loan_simulation_connection(session(uuid4()), None)
-    reader = await anext(generator)
-    assert isinstance(reader, V23ReadTransaction)
-    with pytest.raises(StopAsyncIteration):
-        await anext(generator)
+    assert await anext(generator) is connection
+    with pytest.raises(RuntimeError):
+        await generator.athrow(RuntimeError("route failure"))
+    assert events == ["closed"]

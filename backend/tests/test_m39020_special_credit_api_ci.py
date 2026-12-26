@@ -155,6 +155,7 @@ async def test_special_simulation_uses_attested_policy_projection(monkeypatch):
         assert token == "synthetic-token-0123456789abcdef"
         assert requested_tenant == tenant and cycle_id == row["cycle_id"]
         return {"monthly_interest_rate": Decimal("0.15"), "max_installments": 3}
+    monkeypatch.setenv("FRFINANCE_MEMBER_READ_CONTRACTS", "1")
     monkeypatch.setattr(module, "_authorize", lambda *args: None)
     monkeypatch.setattr(module, "fetch_member_loan_inputs", policy)
     req = Request({"type":"http", "method":"POST", "path":"/simulate",

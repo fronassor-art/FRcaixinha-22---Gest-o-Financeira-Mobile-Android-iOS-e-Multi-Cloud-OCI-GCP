@@ -22,7 +22,7 @@ from ..special_credit_contract import (
     CHANNELS, SpecialCreditDenied, amount_brl, valid_expiry,
     validate_exception, request_is_permitted, public_push_preview,
 )
-from ..member_read_contracts import fetch_member_loan_inputs
+from ..member_read_contracts import fetch_member_loan_inputs, member_read_contracts_enabled
 from ..v23_transaction import V23ReadTransaction
 from .loans import compute_price_schedule
 
@@ -603,14 +603,21 @@ async def simulate_special(tenant_id: UUID, payload: SpecialSimulation, request:
         member_active=row["member_status"]=="ATIVA",
         cycle_open=row["cycle_status"]=="ABERTO"):
         raise HTTPException(403, "Autorização especial não é elegível.")
-    try:
-        policy = await fetch_member_loan_inputs(
-            V23ReadTransaction(), bearer_token(request), tenant_id, row["cycle_id"]
+    if member_read_contracts_enabled():
+        try:
+            policy = await fetch_member_loan_inputs(
+                V23ReadTransaction(), bearer_token(request), tenant_id, row["cycle_id"]
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, "Acesso à simulação não autorizado.") from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, "Contrato de leitura do membro indisponível.") from exc
+    else:
+        policy = await conn.fetchrow(
+            "SELECT monthly_interest_rate,max_installments FROM public.policies "
+            "WHERE tenant_id=$1 AND cycle_id=$2 AND status='ACTIVE' "
+            "ORDER BY version DESC,id DESC LIMIT 1", tenant_id,row["cycle_id"]
         )
-    except PermissionError as exc:
-        raise HTTPException(403, "Acesso à simulação não autorizado.") from exc
-    except RuntimeError as exc:
-        raise HTTPException(503, "Contrato de leitura do membro indisponível.") from exc
     if policy is None:
         raise HTTPException(422, "Prazo incompatível com a política.")
     policy_limit = policy["max_installments"]

@@ -5,6 +5,7 @@ Precisão Monetária: Uso de Decimal com ROUND_HALF_UP (Sem uso de float para c�
 """
 
 from fastapi import APIRouter, HTTPException, status, Depends, Request
+from contextlib import aclosing
 from typing import List, Optional
 import uuid
 from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR, InvalidOperation
@@ -17,7 +18,7 @@ from ..models import (
 from ..dependencies import get_current_session, require_tenant_access, AuthenticatedSession, bearer_token
 from ..database import get_rls_db_connection
 from ..config import settings
-from ..member_read_contracts import fetch_member_loan_inputs
+from ..member_read_contracts import member_read_contracts_enabled, fetch_member_loan_inputs
 from ..v23_transaction import V23ReadTransaction
 
 router = APIRouter(prefix="/tenants/{tenant_id}/loans", tags=["Empréstimos e Tabela Price"])
@@ -135,8 +136,17 @@ async def loan_simulation_connection(
     session: AuthenticatedSession = Depends(get_current_session),
     request: Request = None,
 ):
-    """Use only the authenticated, attested V2.3 policy projection."""
-    yield V23ReadTransaction()
+    """Use the attested READ ONLY executor when the candidate is enabled.
+
+    Preserve the original transaction and its rollback on the legacy path.
+    Neither path treats client GUCs as SQL authorization evidence.
+    """
+    if member_read_contracts_enabled():
+        yield V23ReadTransaction()
+        return
+    async with aclosing(get_rls_db_connection(session, request)) as original:
+        async for connection in original:
+            yield connection
 
 
 @router.post("/simulate", response_model=LoanSimulateResponse)
@@ -164,22 +174,40 @@ async def simulate_loan_price(
             detail="A taxa não pode ser informada pelo cliente; prevalece a política vigente da caixinha.",
         )
 
-    try:
-        contract_row = await fetch_member_loan_inputs(conn, token, tenant, payload.cycle_id)
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail="Acesso à simulação não autorizado.") from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail="Contrato de leitura do membro indisponível.") from exc
-    cycle = dict(contract_row) if contract_row else None
-    if cycle is not None and "id" not in cycle:
-        cycle["id"] = cycle.get("cycle_id")
+    if member_read_contracts_enabled():
+        try:
+            contract_row = await fetch_member_loan_inputs(conn, token, tenant, payload.cycle_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Acesso à simulação não autorizado.") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail="Contrato de leitura do membro indisponível.") from exc
+        cycle = dict(contract_row) if contract_row else None
+        if cycle is not None and "id" not in cycle:
+            cycle["id"] = cycle.get("cycle_id")
+    else:
+        cycle = await conn.fetchrow(
+            "SELECT id,start_date,end_date FROM public.cycles "
+                "WHERE tenant_id=$1 AND status='ABERTO' "
+            "AND ($2::uuid IS NOT NULL AND id=$2 OR $2::uuid IS NULL AND "
+                "(SELECT count(*) FROM public.cycles c WHERE c.tenant_id=$1 AND c.status='ABERTO')=1) "
+            "ORDER BY id LIMIT 1",
+            tenant, payload.cycle_id,
+        )
     if not cycle:
         raise HTTPException(
             status_code=409, detail="Selecione um ciclo aberto e inequívoco para simulação."
         )
     if payload.cycle_id is not None and cycle["id"] != payload.cycle_id:
         raise HTTPException(409, "Ciclo não corresponde à seleção.")
-    policy = contract_row
+    if member_read_contracts_enabled():
+        policy = contract_row
+    else:
+        policy = await conn.fetchrow(
+            "SELECT id,monthly_interest_rate,max_installments FROM public.policies "
+                "WHERE tenant_id=$1 AND cycle_id=$2 AND status='ACTIVE' "
+            "ORDER BY version DESC,id DESC LIMIT 1",
+            tenant, cycle["id"],
+        )
     if not policy:
         raise HTTPException(
             status_code=409, detail="A política financeira vigente não está configurada."
