@@ -561,7 +561,7 @@ async def test_integrated_real_sql_with_fictional_people_and_exact_money(monkeyp
                        "policies":[dict(row) for row in policies],
                        "account_codes":[row["account_code"] for row in account_codes],
                        "ledger":[dict(row) for row in ledger]}
-            return cycle["id"], cycle["status"], cycle["start_date"], cycle["end_date"], payload
+            return uuid.UUID(str(cycle["id"])), cycle["status"], cycle["start_date"], cycle["end_date"], payload
 
         monkeypatch.setattr(member_router, "read_member_preview", member_projection_for_lab)
         monkeypatch.setattr(integrity_router, "read_integrity_preview", integrity_projection_for_lab)
