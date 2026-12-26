@@ -115,7 +115,7 @@ def test_read_transaction_is_serializable_readonly_and_catalog_attested(monkeypa
         transaction._READ_EXECUTOR_IDENTITY,
         ("frc_ai_app", "frcaixinha_aistudio_dev", 5433),
     )]
-    assert catalog_calls == [(conn, {"owner_name": "frc_ai_v23_owner", "relation_owner": "frc_ai_owner", "disposable_ci": False})]
+    assert catalog_calls == [(conn, {"owner_name": "frc_ai_v23_owner", "relation_owner": "frc_ai_owner", "disposable_ci": False, "require_obligations": False})]
     assert conn.fetchrow_calls == [(statement, args)]
 
 
