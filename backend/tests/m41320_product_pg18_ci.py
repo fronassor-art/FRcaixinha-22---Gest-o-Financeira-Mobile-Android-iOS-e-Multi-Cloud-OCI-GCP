@@ -1613,6 +1613,15 @@ async def main():
             await owner.execute(c231_sql)
             c231_applied = True
             try:
+                import hashlib as c231_hashlib
+                for c231_signature in (
+                    "public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)",
+                    "public.fr_v23_financial_integrity_preview(text,uuid,integer)",
+                ):
+                    c231_definition = await owner.fetchval(
+                        "SELECT pg_catalog.pg_get_functiondef($1::regprocedure)", c231_signature)
+                    print("R105C231_DEFINITION_SHA256="+c231_signature+"="+
+                          c231_hashlib.sha256(c231_definition.encode("utf-8")).hexdigest())
                 c231_api_prefix = f"{settings.API_V1_STR}/tenants/{t}/cycles/2026"
                 member_preview = await client.get(c231_api_prefix + "/member-risk/me?as_of=2027-12-15", headers=ha)
                 assert member_preview.status_code == 200, ("R105C231_MEMBER_HTTP", member_preview.status_code, member_preview.text)
