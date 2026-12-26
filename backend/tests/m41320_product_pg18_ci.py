@@ -1487,6 +1487,73 @@ async def main():
                 await owner.execute("RESET ROLE")
                 print("R105C211_AUTHORIZATION_SQL=PASS")
 
+                # R105C216: validate the actual PG18 projection
+                # with the same adapter and financial algorithm
+                # used by the new FastAPI routes.
+                from app.v23_member_obligations_read import (
+                    decode_projection as c216_decode,
+                )
+                from app.routers.member_obligations import (
+                    _build_report as c216_report,
+                )
+                from app.dependencies import (
+                    AuthenticatedSession as C216Session,
+                )
+
+                c216_reports = []
+
+                for c216_payload, c216_member in (
+                    (member_result, None),
+                    (admin_result, ma),
+                ):
+                    c216_user = UUID(c216_payload["user_id"])
+                    c216_role = c216_payload["role"]
+
+                    c216_cycle, c216_membership, c216_contrib, c216_loans, c216_installments = c216_decode(
+                        json.dumps(c216_payload),
+                        tenant=t,
+                        user=c216_user,
+                        role=c216_role,
+                        year=2026,
+                        selected_cycle=UUID(c),
+                        selected_member=c216_member,
+                    )
+
+                    c216_session = C216Session(
+                        str(c216_user),
+                        c216_role,
+                        str(t),
+                        "synthetic@example.invalid",
+                        "CI USER",
+                        False,
+                    )
+
+                    c216_result = c216_report(
+                        t, c216_cycle, c216_membership,
+                        2026, date(2027, 2, 1),
+                        c216_session, c216_contrib,
+                        c216_loans, c216_installments,
+                    )
+
+                    assert c216_result.membership_id == str(ma)
+                    assert c216_result.contribution_count == 11
+                    assert c216_result.bank_reconciled is False
+                    assert c216_result.payout_authorized is False
+                    assert c216_result.closing_authorized is False
+                    assert c216_result.profit_eligible is None
+
+                    c216_reports.append(
+                        c216_result.model_dump(
+                            exclude={"scope"}
+                        )
+                    )
+
+                assert c216_reports[0] == c216_reports[1]
+
+                print("R105C216_REAL_SQL_ADAPTER=PASS")
+                print("R105C216_FINANCIAL_REPORT_PARITY=PASS")
+
+
 
             finally:
                 await owner.execute("ROLLBACK")

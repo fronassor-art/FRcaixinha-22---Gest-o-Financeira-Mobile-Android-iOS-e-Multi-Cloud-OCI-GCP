@@ -8,10 +8,12 @@ from decimal import Decimal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from ..database import get_rls_db_connection
+from ..v23_member_obligations_read import read_member_obligations
+from .product_v23 import PrivateProductRoute
+from ..dependencies import bearer_token
 from ..dependencies import (
     AuthenticatedSession, get_current_session, require_tenant_access,
 )
@@ -22,6 +24,7 @@ from ..member_obligation_audit import (
 
 router = APIRouter(
     prefix="/tenants/{tenant_id}/cycles/{year}/member-obligations",
+    route_class=PrivateProductRoute,
     tags=["Prévia de obrigações por membro — registrada, não conciliada"],
 )
 BELEM = ZoneInfo("America/Belem")
@@ -146,6 +149,17 @@ async def _snapshot(tenant_id: UUID, year: int, membership_id: UUID,
         "ORDER BY i.loan_id,i.installment_number LIMIT 501",
         tenant_id, cycle_id, membership_id,
     )
+
+    return _build_report(
+        tenant_id, cycle_id, membership_id, year,
+        as_of, session, contrib, loan_rows, installment_rows,
+    )
+
+
+def _build_report(
+    tenant_id, cycle_id, membership_id, year,
+    as_of, session, contrib, loan_rows, installment_rows,
+):
     if any(len(rows)>MAX_ROWS for rows in (contrib,loan_rows,installment_rows)):
         raise HTTPException(503, detail="Histórico excede limite; relatório não pode ser truncado.")
 
@@ -202,11 +216,10 @@ async def _snapshot(tenant_id: UUID, year: int, membership_id: UUID,
     )
 
 
-@router.get("/me", response_model=MemberObligationPreviewResponse)
-async def get_my_member_obligations(
+async def _legacy_get_my_member_obligations(
     tenant_id: UUID,year: int,as_of: date | None=Query(default=None),
     session: AuthenticatedSession=Depends(get_current_session),
-    conn=Depends(get_rls_db_connection),
+    conn=None,
     cycle_id: UUID | None = None,
 ):
     target=as_of or datetime.now(BELEM).date()
@@ -221,14 +234,48 @@ async def get_my_member_obligations(
     return await _snapshot(tenant_id,year,UUID(str(own["id"])),target,session,conn,cycle_id)
 
 
-@router.get("/members/{membership_id}", response_model=MemberObligationPreviewResponse)
-async def get_admin_member_obligations(
+async def _legacy_get_admin_member_obligations(
     tenant_id: UUID,year: int,membership_id: UUID,
     as_of: date | None=Query(default=None),
     session: AuthenticatedSession=Depends(get_current_session),
-    conn=Depends(get_rls_db_connection),
+    conn=None,
     cycle_id: UUID | None = None,
 ):
     target=as_of or datetime.now(BELEM).date()
     _check(tenant_id,year,target,session,role="TENANT_ADMIN")
     return await _snapshot(tenant_id,year,membership_id,target,session,conn,cycle_id)
+
+
+@router.get("/me", response_model=MemberObligationPreviewResponse)
+async def get_my_member_obligations(
+    tenant_id: UUID, year: int, request: Request,
+    as_of: date | None = Query(default=None),
+    session: AuthenticatedSession = Depends(get_current_session),
+    cycle_id: UUID | None = None,
+):
+    target = as_of or datetime.now(BELEM).date()
+    _check(tenant_id, year, target, session, role="TENANT_MEMBER")
+    return await read_member_obligations(
+        token=bearer_token(request),
+        tenant=tenant_id, year=year, as_of=target,
+        session=session, selected_cycle=cycle_id,
+    )
+
+
+@router.get("/members/{membership_id}",
+            response_model=MemberObligationPreviewResponse)
+async def get_admin_member_obligations(
+    tenant_id: UUID, year: int, membership_id: UUID,
+    request: Request,
+    as_of: date | None = Query(default=None),
+    session: AuthenticatedSession = Depends(get_current_session),
+    cycle_id: UUID | None = None,
+):
+    target = as_of or datetime.now(BELEM).date()
+    _check(tenant_id, year, target, session, role="TENANT_ADMIN")
+    return await read_member_obligations(
+        token=bearer_token(request),
+        tenant=tenant_id, year=year, as_of=target,
+        session=session, selected_cycle=cycle_id,
+        selected_member=membership_id,
+    )

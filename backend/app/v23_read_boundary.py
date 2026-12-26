@@ -168,6 +168,77 @@ EXPECTED_R105C174_CONTRACTS_SOURCE_SHA256 = hashlib.sha256(OWN_CONTRACTS_PROSRC.
 EXPECTED_R105C174_CONTRACTS_DEFINITION_SHA256 = "25c9248c38c2f142e9338dce820c52c9e05bb4853704adb739e6c4fa2b91d4bd"
 R105C174_READ_EXECUTE = frozenset({QUOTA_DIRECTORY_SIGNATURE, OWN_CONTRACTS_SIGNATURE})
 
+R105C215_SIGNATURE = "fr_v23_member_obligations(text,uuid,integer,uuid,uuid)"
+R105C215_SOURCE_SHA256 = "639614ae352aa975fa3db0466632ff5ba3a33463c2e616107631f9b26f88f676"
+R105C215_DEFINITION_SHA256 = "47e825b2159c7bbf9b54abe094f7d5e3c0769bbbd24b419f8d71f8b5df4b0e51"
+
+R105C215_REQUIRED_COLUMNS = {
+    "sessions": frozenset(
+        "active_role token_hash active_tenant_id user_id revoked_at expires_at".split()
+    ),
+    "cycles": frozenset("id tenant_id year".split()),
+    "memberships": frozenset("id tenant_id role user_id status".split()),
+    "fr_v23_admission": frozenset("cycle_id membership_id".split()),
+    "contributions": frozenset(
+        "id tenant_id cycle_id membership_id competence due_date "
+        "amount_due amount_paid payment_status".split()
+    ),
+    "loans": frozenset(
+        "id tenant_id cycle_id borrower_membership_id status disbursed_at".split()
+    ),
+    "loan_installments": frozenset(
+        "id tenant_id loan_id installment_number due_date "
+        "principal_due interest_due total_due paid_principal "
+        "paid_interest paid_mora paid_fine status".split()
+    ),
+}
+
+_R105C215_COLUMN_SQL = """
+SELECT c.relname::text AS relation_name,
+       a.attname::text AS column_name,
+       pg_catalog.has_column_privilege(
+           $1,c.oid,a.attnum,'SELECT'
+       ) AS owner_select,
+       pg_catalog.has_column_privilege(
+           session_user,c.oid,a.attnum,'SELECT'
+       ) AS app_select
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+WHERE n.nspname='public'
+  AND c.relkind IN ('r','p')
+  AND c.relname=ANY($2::text[])
+  AND a.attnum>0 AND NOT a.attisdropped
+ORDER BY c.relname,a.attname
+"""
+
+
+def verify_r105c215_columns(rows):
+    """Require every projected column, not merely one SELECT grant."""
+    expected = {
+        (relation, column)
+        for relation, columns in R105C215_REQUIRED_COLUMNS.items()
+        for column in columns
+    }
+    observed = {}
+    try:
+        for row in rows:
+            key = (row["relation_name"], row["column_name"])
+            if key in observed:
+                raise V23ReadAttestationError("V23_READ_COLUMN_INVALID")
+            if row["app_select"] is not False:
+                raise V23ReadAttestationError("V23_READ_COLUMN_INVALID")
+            observed[key] = row
+        for key in expected:
+            row = observed.get(key)
+            if row is None or row["owner_select"] is not True:
+                raise V23ReadAttestationError("V23_READ_COLUMN_INVALID")
+            if row["app_select"] is not False:
+                raise V23ReadAttestationError("V23_READ_COLUMN_INVALID")
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise V23ReadAttestationError("V23_READ_COLUMN_INVALID") from None
+
+
 # R105C129 pg_get_functiondef() digest of the exact actor successor. The
 # same immutable SQL body is accepted in the disposable PG18 fixture and in
 # Oracle only when the respective, independently pinned owner profile matches.
@@ -269,7 +340,9 @@ def _read_relation_references(function_rows, relation_names, expected_relations=
     if R105C138_READ_EXECUTE in observed:
         closure.add(R105C138_READ_EXECUTE)
     closure.update(R105C174_READ_EXECUTE.intersection(observed))
-    allowed_names={sig.split("(",1)[0] for sig in (*EXPECTED_V23_DEFINITIONS, *EXPECTED_R105C138_DEFINITIONS, DASHBOARD_SIGNATURE, *R105C174_READ_EXECUTE)}
+    if R105C215_SIGNATURE in observed:
+        closure.add(R105C215_SIGNATURE)
+    allowed_names={sig.split("(",1)[0] for sig in (*EXPECTED_V23_DEFINITIONS, *EXPECTED_R105C138_DEFINITIONS, DASHBOARD_SIGNATURE, *R105C174_READ_EXECUTE, R105C215_SIGNATURE)}
     pat=re.compile(r"\b(?:FROM|JOIN|UPDATE|INTO|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?(?:(public)\.)?([a-z_][a-z0-9_]*)",re.I)
     changed=True
     while changed:
@@ -410,6 +483,7 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
         optional_sets = [frozenset(combo) for size in range(len(R105C174_READ_EXECUTE)+1)
                          for combo in combinations(R105C174_READ_EXECUTE, size)]
         possible = tuple(base | optional for base in bases for optional in optional_sets)
+        possible += tuple(profile | {R105C215_SIGNATURE} for profile in possible)
         if set(observed) not in possible:
             raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
         expected = dict(EXPECTED_V23_DEFINITIONS)
@@ -419,6 +493,8 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
             expected[DASHBOARD_SIGNATURE] = "SOURCE_PINNED"
         for signature in R105C174_READ_EXECUTE.intersection(observed):
             expected[signature] = "SOURCE_PINNED"
+        if R105C215_SIGNATURE in observed:
+            expected[R105C215_SIGNATURE] = R105C215_DEFINITION_SHA256
         for signature, digest in expected.items():
             row = observed[signature]
             definition_digest = hashlib.sha256(row["definition"].encode("utf-8")).hexdigest()
@@ -440,6 +516,13 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
                 digest = (EXPECTED_R105C174_QUOTA_DEFINITION_SHA256
                           if signature == QUOTA_DIRECTORY_SIGNATURE
                           else EXPECTED_R105C174_CONTRACTS_DEFINITION_SHA256)
+            if signature == R105C215_SIGNATURE:
+                body = row.get("source")
+                if (type(body) is not str
+                        or row.get("language_name") != "plpgsql"
+                        or hashlib.sha256(body.encode("utf-8")).hexdigest()
+                        != R105C215_SOURCE_SHA256):
+                    raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
             accepted_digests = {digest}
             exact_r105c129_actor = (
                 signature == _R105C129_ACTOR_SIGNATURE
@@ -465,7 +548,7 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
                 allow_read_only_actor=(candidate_actor or operational_actor),
             )
             expected_owner = "frc_ai_owner" if signature in _INVOKER_FUNCTIONS else owner_name
-            expected_execute = signature in READ_EXECUTE or signature == R105C138_READ_EXECUTE or signature in R105C174_READ_EXECUTE
+            expected_execute = signature in READ_EXECUTE or signature == R105C138_READ_EXECUTE or signature in R105C174_READ_EXECUTE or signature == R105C215_SIGNATURE
             expected_owner_execute = expected_definer or (disposable_ci and signature in _CI_OWNER_EXECUTE)
             if (row["owner_name"] != expected_owner
                     or row["security_definer"] is not expected_definer
@@ -535,7 +618,7 @@ WHERE n.nspname='public' AND p.proname='digest'
 ORDER BY signature
 """
 
-async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", relation_owner="frc_ai_owner", disposable_ci=False) -> None:
+async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", relation_owner="frc_ai_owner", disposable_ci=False, require_obligations=False) -> None:
     """Read catalog metadata inside the caller's read-only transaction."""
     expected_profile = (owner_name, relation_owner)
     allowed_profile = (("frcaixinha_pg18_v23_owner_ci", "postgres") if disposable_ci else ("frc_ai_v23_owner", "frc_ai_owner"))
@@ -563,6 +646,16 @@ async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", 
     expected_relations = R105C138_READ_RELATIONS if successor_installed else EXPECTED_V23_READ_RELATIONS
     if any(normalize_signature(row["signature"]) in (DASHBOARD_SIGNATURE, *R105C174_READ_EXECUTE) for row in rows):
         expected_relations = expected_relations | {"quotas"}
+    obligations_installed = any(
+        normalize_signature(row["signature"]) == R105C215_SIGNATURE
+        for row in rows
+    )
+    if type(require_obligations) is not bool:
+        raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
+    if require_obligations and not obligations_installed:
+        raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
+    if obligations_installed:
+        expected_relations = expected_relations | {"loan_installments"}
     helper_rows = await connection.fetch(_PGCRYPTO_DIGEST_SQL)
     verify_pgcrypto_digest_rows(helper_rows, relation_owner=relation_owner)
     relation_rows = await connection.fetch(
@@ -571,3 +664,12 @@ async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", 
     relation_names = {row["relation_name"] for row in relation_rows}
     references = _read_relation_references(rows, relation_names, expected_relations)
     verify_v23_relation_rows(relation_rows, references, function_owner=owner_name, relation_owner=relation_owner, expected_relations=expected_relations)
+
+
+    if obligations_installed:
+        column_rows = await connection.fetch(
+            _R105C215_COLUMN_SQL,
+            owner_name,
+            sorted(R105C215_REQUIRED_COLUMNS),
+        )
+        verify_r105c215_columns(column_rows)

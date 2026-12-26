@@ -7,7 +7,8 @@ from fastapi import HTTPException
 
 from app.dependencies import AuthenticatedSession
 from app.routers.member_obligations import (
-    get_my_member_obligations,get_admin_member_obligations,
+    _legacy_get_my_member_obligations as get_my_member_obligations,
+    _legacy_get_admin_member_obligations as get_admin_member_obligations,
     _snapshot, _cents,
 )
 
