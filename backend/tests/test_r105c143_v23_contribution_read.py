@@ -299,7 +299,8 @@ async def test_v23_contribution_route_is_no_store_and_returns_scoped_projection(
 
 
 @pytest.mark.parametrize("due,paid,status", [
-    (14999, 0, "PENDENTE"),
+    (0, 0, "PENDENTE"),
+    (-1, 0, "PENDENTE"),
     (15000, 1, "PENDENTE"),
     (15000, 0, "PARCIAL"),
     (15000, 15000, "PARCIAL"),
@@ -324,6 +325,10 @@ def test_r105c206_invalid_contribution_amount(due, paid, status):
     (15000, 5000, "PARCIAL"),
     (15000, 15000, "QUITADA"),
     (25000, 0, "PENDENTE"),
+    (5000, 0, "PENDENTE"),
+    (5000, 2500, "PARCIAL"),
+    (5000, 5000, "QUITADA"),
+    (14999, 0, "PENDENTE"),
 ])
 def test_r105c206_valid_contribution_amount(due, paid, status):
     from app.v23_contribution_read import _validate_contribution_amount

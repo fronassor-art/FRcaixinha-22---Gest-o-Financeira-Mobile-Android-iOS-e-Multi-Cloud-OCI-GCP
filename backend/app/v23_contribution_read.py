@@ -14,7 +14,8 @@ _DIRECTORY = "SELECT public.fr_v23_cycle_directory($1,$2,$3)::text AS payload"
 _WORKSPACE = "SELECT public.fr_v23_workspace($1,$2,$3,$4)::text AS payload"
 _PAGE = 50
 _MAX_CONTRIBUTIONS = 10_000
-_MIN_CONTRIBUTION_CENTS = 15_000
+# Recorded amounts are not a new-cycle pricing decision.
+# Historical records retain their documented nominal value.
 
 
 def _validate_contribution_amount(item):
@@ -22,7 +23,7 @@ def _validate_contribution_amount(item):
     paid = item["paid_cents"]
     status = item["payment_status"]
     if (type(due) is not int or type(paid) is not int
-            or not _MIN_CONTRIBUTION_CENTS <= due
+            or due <= 0
             or not 0 <= paid <= due
             or status not in ("PENDENTE", "PARCIAL", "QUITADA")
             or (status == "QUITADA") != (paid == due)
