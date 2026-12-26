@@ -1603,7 +1603,7 @@ async def main():
                     NULL::public.contributions,
                     pg_catalog.to_jsonb(src) || pg_catalog.jsonb_build_object(
                         'id',pg_catalog.gen_random_uuid(),
-                        'tenant_id',$1,'cycle_id',$2,'membership_id',$3
+                        'tenant_id',$1::uuid,'cycle_id',$2::uuid,'membership_id',$3::uuid
                     )
                 )).*
                 FROM public.contributions src
