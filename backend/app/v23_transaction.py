@@ -199,7 +199,10 @@ def _ci_read_diagnostic(stage, exc=None):
         return
     code = getattr(exc, "sqlstate", None) if exc is not None else None
     kind = type(exc).__name__ if exc is not None else None
-    print(f"R105C127_READ_STAGE={{\"stage\":\"{stage}\",\"exception\":{kind!r},\"sqlstate\":{code!r}}}", flush=True)
+    reason = getattr(exc, "args", (None,))[0] if exc is not None and getattr(exc, "args", ()) else None
+    if type(reason) is not str or re.fullmatch(r"V23_READ_[A-Z_]+", reason) is None:
+        reason = None
+    print(f"R105C127_READ_STAGE={{\"stage\":\"{stage}\",\"exception\":{kind!r},\"sqlstate\":{code!r},\"reason\":{reason!r}}}", flush=True)
 
 def _valid_call_shape(statement, args, *, read_only):
     """Validate count and scalar structure before indexing any argument."""
