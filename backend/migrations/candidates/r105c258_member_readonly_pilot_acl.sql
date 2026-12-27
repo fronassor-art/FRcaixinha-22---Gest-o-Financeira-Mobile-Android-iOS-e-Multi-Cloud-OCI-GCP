@@ -107,7 +107,7 @@ BEGIN
   IF pg_get_userbyid(rel.relowner)<>'frc_ai_owner' OR NOT rel.relrowsecurity OR NOT rel.relforcerowsecurity
    OR has_table_privilege(v23,rel.oid,'SELECT') IS DISTINCT FROM undo
    OR (SELECT count(*) FROM aclexplode(rel.relacl) a WHERE a.grantee=v23 AND a.privilege_type='SELECT'
-       AND a.grantor=rel.relowner AND NOT a.is_grantable) <> CASE WHEN undo THEN 1 ELSE 0 END
+       AND a.grantor=rel.relowner AND NOT a.is_grantable) <> (CASE WHEN undo THEN 1 ELSE 0 END)
   THEN RAISE EXCEPTION 'R105C258_OWNER_TABLE:%',col; END IF;
   IF undo THEN EXECUTE format('REVOKE SELECT ON public.%I FROM frc_ai_v23_owner',col);
   ELSE EXECUTE format('GRANT SELECT ON public.%I TO frc_ai_v23_owner',col); END IF;
@@ -124,7 +124,7 @@ BEGIN
    OR (SELECT count(*) FROM pg_attribute p CROSS JOIN LATERAL aclexplode(p.attacl) a
        WHERE p.attrelid=rel.oid AND p.attname=col AND a.grantee=v23
        AND a.privilege_type='SELECT' AND a.grantor=rel.relowner AND NOT a.is_grantable)
-       <> CASE WHEN undo THEN 1 ELSE 0 END
+       <> (CASE WHEN undo THEN 1 ELSE 0 END)
    THEN RAISE EXCEPTION 'R105C258_OWNER_COLUMN:%.%',target.name,col; END IF;
    IF undo THEN EXECUTE format('REVOKE SELECT (%I) ON public.%I FROM frc_ai_v23_owner',col,target.name);
    ELSE EXECUTE format('GRANT SELECT (%I) ON public.%I TO frc_ai_v23_owner',col,target.name); END IF;

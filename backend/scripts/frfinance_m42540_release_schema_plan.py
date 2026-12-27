@@ -89,8 +89,8 @@ R105C238_OWNER_ACL_CANDIDATES = {
 
 
 R105C258_PILOT_ACL_CANDIDATES = {
-    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl.sql": "14f4e0cfc98d1da14f95d626762f6f604e5fbd2a1591483ffb5aea65da765204",
-    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql": "09485d487d3db9a6b280d38e2d0d5e1aeeebc3da5312423b688ef79edc521213",
+    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl.sql": "c8d06bf3d1221c94757db8aa6ee1662f34de8efa8523c0303ee7a9ebc2bec350",
+    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql": "e2b88560f359942b1c7d8be44a974eff96e9215a33e7d2270dd02e8226241c60",
 }
 
 def member_contract_inventory(root=ROOT, tracked=None):
