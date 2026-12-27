@@ -1,16 +1,10 @@
 name: FR Finance M40600 guarded Termux source-only sync policy
 on:
+  # M40600 is mandatory for every source-only synchronization, not just
+  # changes to the policy itself.
   push:
     branches: [atualizacao-ai-studio-9b46a63187]
-    paths:
-      - 'backend/scripts/frfinance_m40600_source_sync_only.py'
-      - 'backend/tests/test_m40600_source_sync_policy.py'
-      - '.github/workflows/frfinance-m40600-source-sync-policy-ci.yml'
   pull_request:
-    paths:
-      - 'backend/scripts/frfinance_m40600_source_sync_only.py'
-      - 'backend/tests/test_m40600_source_sync_policy.py'
-      - '.github/workflows/frfinance-m40600-source-sync-policy-ci.yml'
   workflow_dispatch:
 permissions:
   contents: read

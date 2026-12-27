@@ -262,3 +262,24 @@ def test_r105c245_exact_source_pair():
         blobs[paths[0]] = "0" * 40
         with check(RuntimeError, "SQL_HASH"):
             policy.verify_oracle_sql(old, "a" * 40)
+
+
+def test_oracle_missing_push_policy_workflow_blocks():
+    target = "a" * 40
+    runs = [
+        r for r in complete_runs(target)
+        if not (r["event"] == "push" and
+                r["workflowName"] == policy.ORACLE_POLICY_CI)
+    ]
+    assert not policy.oracle_ci_approved(runs, target)
+
+
+def test_source_sync_policy_ci_is_triggered_for_every_push():
+    workflow = (
+        ROOT / ".github/workflows/frfinance-m40600-source-sync-policy-ci.yml"
+    ).read_text()
+    triggers = workflow.split("permissions:", 1)[0]
+    assert "push:\n    branches: [atualizacao-ai-studio-9b46a63187]" in triggers
+    assert "pull_request:" in triggers
+    assert "paths:" not in triggers
+    assert "paths-ignore:" not in triggers
