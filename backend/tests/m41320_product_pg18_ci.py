@@ -1790,7 +1790,7 @@ async def main():
                     await owner.execute(c244_forward.replace("BEGIN;", "", 1).replace("COMMIT;", "", 1))
                     policy_id = await owner.fetchval("SELECT id FROM public.policies WHERE tenant_id=$1 AND cycle_id=$2 ORDER BY version DESC LIMIT 1",other,c231_cycle_id)
                     if policy_id is None:
-                        policy_id = await owner.fetchval("INSERT INTO public.policies(tenant_id,cycle_id) VALUES($1,$2) RETURNING id",other,c231_cycle_id)
+                        policy_id = await owner.fetchval("INSERT INTO public.policies(tenant_id,cycle_id,contribution_per_quota) VALUES($1,$2,150.00) RETURNING id",other,c231_cycle_id)
                     c244_loan_id = await owner.fetchval("""
                         INSERT INTO public.loans(tenant_id,cycle_id,borrower_membership_id,policy_id,
                         principal,monthly_rate,term_months,monthly_payment,last_payment,total_interest,status)
