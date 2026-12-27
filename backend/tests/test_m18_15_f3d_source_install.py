@@ -3,6 +3,7 @@ import ctypes
 import json
 import sys
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -106,13 +107,31 @@ class SourceInstall(unittest.TestCase):
         (self.base/"backend/app/extra.py").write_bytes(b"unknown")
         with self.assertRaisesRegex(f.r8.Blocked,"F3C_SOURCE_SCOPE"):self.tx.install()
         self.assertFalse(self.j.exists())
+    def historical_payload(self):
+        # F3D reviews the immutable F3C candidate, not the evolving app.
+        root=Path(__file__).resolve().parents[2]
+        revision="bdbf9a0f0b9fb768cd96dc32d98e6dcc3ba83e98"
+        _,new=f.pins()
+        payload={n:subprocess.check_output(
+            ["git","-C",str(root),"show",revision+":"+n],timeout=30)
+            for n in sorted(f.SCOPE)}
+        for n,value in payload.items():
+            self.assertEqual(f.r8.blob(value),new[n],n)
+        return payload
     def test_exact_candidate(self):
         old,new=f.pins()
-        root=Path(__file__).resolve().parents[2]
-        payload={n:(root/n).read_bytes() for n in f.SCOPE}
+        payload=self.historical_payload()
         self.assertEqual(f.oracle_plan(payload)["new_manifest"],259)
         self.assertEqual(len(old),258)
         self.assertEqual(f.oracle_plan(payload)["apply"],"NOT_AUTHORIZED")
+    def test_historical_candidate_tampering_blocks(self):
+        payload=self.historical_payload()
+        for n in sorted(payload):
+            with self.subTest(path=n):
+                altered=dict(payload)
+                altered[n]+=b"\n# altered fixture\n"
+                with self.assertRaisesRegex(f.r8.Blocked,"F3D_PAYLOAD"):
+                    f.oracle_plan(altered)
     def test_noreplace_fallback_and_collision(self):
         p=self.root/"candidate";p.write_bytes(b"new")
         dest=self.root/"existing";dest.write_bytes(b"original")
