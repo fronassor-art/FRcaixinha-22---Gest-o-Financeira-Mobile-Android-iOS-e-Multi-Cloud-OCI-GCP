@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from .v23_loan_directory_read import SIGNATURE as R105C244_SIGNATURE, DEFINITION_SHA256 as R105C244_DEFINITION_SHA256, SOURCE_SHA256 as R105C244_SOURCE_SHA256, REQUIRED_COLUMNS as R105C244_REQUIRED_COLUMNS
 from collections.abc import Iterable, Mapping
 
 
@@ -218,11 +219,11 @@ ORDER BY c.relname,a.attname
 """
 
 
-def verify_r105c215_columns(rows):
+def verify_r105c215_columns(rows, required_columns=R105C215_REQUIRED_COLUMNS):
     """Require every projected column, not merely one SELECT grant."""
     expected = {
         (relation, column)
-        for relation, columns in R105C215_REQUIRED_COLUMNS.items()
+        for relation, columns in required_columns.items()
         for column in columns
     }
     observed = {}
@@ -348,7 +349,9 @@ def _read_relation_references(function_rows, relation_names, expected_relations=
     if R105C215_SIGNATURE in observed:
         closure.add(R105C215_SIGNATURE)
     closure.update(R105C231_READ_EXECUTE.intersection(observed))
-    allowed_names={sig.split("(",1)[0] for sig in (*EXPECTED_V23_DEFINITIONS, *EXPECTED_R105C138_DEFINITIONS, DASHBOARD_SIGNATURE, *R105C174_READ_EXECUTE, R105C215_SIGNATURE, *R105C231_READ_EXECUTE)}
+    if R105C244_SIGNATURE in observed:
+        closure.add(R105C244_SIGNATURE)
+    allowed_names={sig.split("(",1)[0] for sig in (*EXPECTED_V23_DEFINITIONS, *EXPECTED_R105C138_DEFINITIONS, DASHBOARD_SIGNATURE, *R105C174_READ_EXECUTE, R105C215_SIGNATURE, *R105C231_READ_EXECUTE, R105C244_SIGNATURE)}
     pat=re.compile(r"\b(?:FROM|JOIN|UPDATE|INTO|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?(?:(public)\.)?([a-z_][a-z0-9_]*)",re.I)
     changed=True
     while changed:
@@ -493,6 +496,7 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
         base_possible = tuple(possible)
         for profile in base_possible:
             possible += (profile, profile | R105C231_READ_EXECUTE)
+        possible += tuple(profile | {R105C244_SIGNATURE} for profile in possible)
         if set(observed) not in possible:
             raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
         expected = dict(EXPECTED_V23_DEFINITIONS)
@@ -508,6 +512,8 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
             expected[R105C231_MEMBER_SIGNATURE] = R105C231_MEMBER_DEFINITION_SHA256
         if R105C231_INTEGRITY_SIGNATURE in observed:
             expected[R105C231_INTEGRITY_SIGNATURE] = R105C231_INTEGRITY_DEFINITION_SHA256
+        if R105C244_SIGNATURE in observed:
+            expected[R105C244_SIGNATURE] = R105C244_DEFINITION_SHA256
         for signature, digest in expected.items():
             row = observed[signature]
             definition_digest = hashlib.sha256(row["definition"].encode("utf-8")).hexdigest()
@@ -544,6 +550,11 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
                 if (type(body) is not str or row.get("language_name") != "plpgsql"
                         or hashlib.sha256(body.encode("utf-8")).hexdigest() != expected_source):
                     raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
+            if signature == R105C244_SIGNATURE:
+                body = row.get('source')
+                if (type(body) is not str or row.get('language_name') != 'plpgsql'
+                        or hashlib.sha256(body.encode('utf-8')).hexdigest() != R105C244_SOURCE_SHA256):
+                    raise V23ReadAttestationError('V23_READ_CATALOG_INVALID')
             accepted_digests = {digest}
             exact_r105c129_actor = (
                 signature == _R105C129_ACTOR_SIGNATURE
@@ -569,7 +580,7 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
                 allow_read_only_actor=(candidate_actor or operational_actor),
             )
             expected_owner = "frc_ai_owner" if signature in _INVOKER_FUNCTIONS else owner_name
-            expected_execute = signature in READ_EXECUTE or signature == R105C138_READ_EXECUTE or signature in R105C174_READ_EXECUTE or signature == R105C215_SIGNATURE or signature in R105C231_READ_EXECUTE
+            expected_execute = signature in READ_EXECUTE or signature == R105C138_READ_EXECUTE or signature in R105C174_READ_EXECUTE or signature == R105C215_SIGNATURE or signature in R105C231_READ_EXECUTE or signature == R105C244_SIGNATURE
             expected_owner_execute = expected_definer or (disposable_ci and signature in _CI_OWNER_EXECUTE)
             if (row["owner_name"] != expected_owner
                     or row["security_definer"] is not expected_definer
@@ -675,7 +686,8 @@ async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", 
         raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
     if require_obligations and not obligations_installed:
         raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
-    if obligations_installed:
+    loan_directory_installed = any(normalize_signature(row['signature']) == R105C244_SIGNATURE for row in rows)
+    if obligations_installed or loan_directory_installed:
         expected_relations = expected_relations | {"loan_installments"}
     if any(normalize_signature(row["signature"]) in R105C231_READ_EXECUTE for row in rows):
         expected_relations = expected_relations | {"policies"}
@@ -696,3 +708,6 @@ async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", 
             sorted(R105C215_REQUIRED_COLUMNS),
         )
         verify_r105c215_columns(column_rows)
+    if loan_directory_installed:
+        column_rows = await connection.fetch(_R105C215_COLUMN_SQL, owner_name, sorted(R105C244_REQUIRED_COLUMNS))
+        verify_r105c215_columns(column_rows, R105C244_REQUIRED_COLUMNS)

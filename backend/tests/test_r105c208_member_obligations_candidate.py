@@ -156,3 +156,95 @@ def test_r105c242_reuses_existing_loan_projection_without_cutover():
     assert apply.index("R105C242_CONSUMER_CUTOVER_PENDING") < apply.index("CREATE FUNCTION public.")
     assert undo.count("DROP FUNCTION public.") == 1
     assert undo.index("R105C242_FUNCTION_ATTESTATION") < undo.index("DROP FUNCTION public.")
+
+
+def test_r105c244_loan_directory_candidates():
+    from hashlib import sha256
+    from backend.app.v23_loan_directory_read import SOURCE_SHA256, DEFINITION_SHA256
+    forward = (BASE / "r105c244_loan_directory_operational.sql").read_text()
+    reverse = (BASE / "r105c244_loan_directory_operational_rollback.sql").read_text()
+    body = forward.split("AS $$", 1)[1].split("$$;", 1)[0]
+    assert sha256(body.encode()).hexdigest() == SOURCE_SHA256
+    assert DEFINITION_SHA256 in forward and DEFINITION_SHA256 in reverse
+    assert "R105C244_COLUMN_ACL_OR_RLS_PRESTATE" in forward
+    assert "R105C244_FUNCTION_ATTESTATION" in reverse
+    assert "GRANT SELECT" not in forward and "REVOKE SELECT" not in forward
+    assert "DROP FUNCTION public.fr_v23_loan_directory(text,uuid)" in reverse
+    assert "public.fr_v23_actor(p_token,p_tenant,false)" in body
+
+
+def test_r105c244_projection_and_original_calculator():
+    import json
+    from datetime import date
+    from decimal import Decimal
+    from uuid import uuid4
+    import pytest
+    from fastapi import HTTPException
+    from backend.app.v23_loan_directory_read import decode_loan_directory
+    from backend.app.routers.loans import _format_loan_response
+    tenant, user, member, cycle, loan, installment = [uuid4() for _ in range(6)]
+    payload = {
+        "source": "POSTGRESQL_RLS", "tenant_id": str(tenant), "user_id": str(user),
+        "role": "TENANT_MEMBER", "loans": [{
+            "id": str(loan), "tenant_id": str(tenant), "cycle_id": str(cycle),
+            "borrower_membership_id": str(member), "borrower_name": "CI",
+            "is_admin_loan": False, "principal": "100.00", "monthly_rate": "0.2000",
+            "term_months": 1, "monthly_payment": "120.00", "last_payment": "120.00",
+            "total_interest": "20.00", "status": "DESEMBOLSADO",
+            "created_at": "2026-12-01T00:00:00+00:00", "disbursed_at": "2026-12-01T00:00:00+00:00",
+        }], "installments": [{
+            "id": str(installment), "tenant_id": str(tenant), "loan_id": str(loan),
+            "installment_number": 1, "due_date": "2027-01-10",
+            "principal_due": "100.00", "interest_due": "20.00", "total_due": "120.00",
+            "paid_principal": "0.00", "paid_interest": "0.00", "paid_mora": "0.00",
+            "paid_fine": "0.00", "status": "PENDENTE",
+        }]
+    }
+    def decode(value):
+        return decode_loan_directory(json.dumps(value), tenant=tenant, user=user, role="TENANT_MEMBER")
+    row, installments = decode(payload)[0]
+    response = _format_loan_response(row, installments, date(2027, 1, 11))
+    assert response.principal == Decimal("100.00")
+    assert response.installments[0].calculated_fine == Decimal("10.00")
+    assert response.installments[0].calculated_mora == Decimal("0.67")
+    assert response.installments[0].total_due_updated == Decimal("130.67")
+    for field, bad in (("loan_id", str(uuid4())), ("tenant_id", str(uuid4())), ("paid_principal", "0.001")):
+        invalid = json.loads(json.dumps(payload))
+        invalid["installments"][0][field] = bad
+        with pytest.raises(HTTPException) as denied:
+            decode(invalid)
+        assert denied.value.status_code == 503
+    with pytest.raises(HTTPException):
+        decode({**payload, "role": "TENANT_ADMIN"})
+
+
+def test_r105c244_http_uses_attested_read_not_legacy(monkeypatch):
+    import json
+    from uuid import uuid4
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.app.dependencies import AuthenticatedSession
+    from backend.app.routers import loans
+    from backend.app.v23_loan_directory_read import STATEMENT
+    tenant, user = uuid4(), uuid4()
+    session = AuthenticatedSession(str(user), "TENANT_MEMBER", str(tenant),
+                                   "member@example.invalid", "CI", False)
+    calls = []
+    class Read(loans.V23ReadTransaction):
+        async def fetchrow(self, statement, *args):
+            calls.append((statement, args))
+            return {"payload": json.dumps({
+                "source": "POSTGRESQL_RLS", "tenant_id": str(tenant), "user_id": str(user),
+                "role": "TENANT_MEMBER", "loans": [], "installments": []
+            })}
+    app = FastAPI()
+    app.include_router(loans.router)
+    app.dependency_overrides[loans.get_current_session] = lambda: session
+    app.dependency_overrides[loans.loan_simulation_connection] = lambda: Read()
+    token = "a"*64
+    client = TestClient(app)
+    response = client.get(f"/tenants/{tenant}/loans", headers={"Authorization": "Bearer "+token})
+    assert response.status_code == 200 and response.json() == []
+    assert calls == [(STATEMENT, (token, tenant))]
+    assert client.get(f"/tenants/{uuid4()}/loans", headers={"Authorization": "Bearer "+token}).status_code == 403
+    assert len(calls) == 1

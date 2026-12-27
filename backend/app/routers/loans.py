@@ -237,11 +237,63 @@ async def simulate_loan_price(
         raise HTTPException(status_code=422, detail="Dados de simulação ou política inválidos.") from exc
 
 
+def _format_loan_response(r, inst_rows, today):
+    """Shared legacy/attested rendering; financial calculations unchanged."""
+    installments = []
+    for ir in inst_rows:
+        due_d = ir["due_date"]
+        days_over = max(0, (today - due_d).days) if ir["status"] != "QUITADA" and today > due_d else 0
+
+        calc_fine = Decimal("10.00") if days_over > 0 else Decimal("0.00")
+        unpaid_p = Decimal(str(ir["principal_due"])) - Decimal(str(ir["paid_principal"]))
+        mora_factor = (Decimal("0.20") / Decimal("30")) * Decimal(str(days_over))
+        calc_mora = (unpaid_p * mora_factor).quantize(CENTS, rounding=ROUND_HALF_UP) if days_over > 0 else Decimal("0.00")
+        total_up = to_cents(Decimal(str(ir["total_due"])) - Decimal(str(ir["paid_principal"])) - Decimal(str(ir["paid_interest"])) + calc_fine + calc_mora)
+
+        installments.append(LoanInstallmentResponse(
+            id=str(ir["id"]),
+            installment_number=ir["installment_number"],
+            due_date=ir["due_date"],
+            principal_due=to_cents(ir["principal_due"]),
+            interest_due=to_cents(ir["interest_due"]),
+            total_due=to_cents(ir["total_due"]),
+            paid_principal=to_cents(ir["paid_principal"]),
+            paid_interest=to_cents(ir["paid_interest"]),
+            paid_mora=to_cents(ir["paid_mora"]),
+            paid_fine=to_cents(ir["paid_fine"]),
+            status=ir["status"],
+            days_overdue=days_over,
+            calculated_mora=calc_mora,
+            calculated_fine=calc_fine,
+            total_due_updated=total_up
+        ))
+
+    return LoanResponse(
+        id=str(r["id"]),
+        tenant_id=str(r["tenant_id"]),
+        cycle_id=str(r["cycle_id"]),
+        borrower_membership_id=str(r["borrower_membership_id"]),
+        borrower_name=r["borrower_name"],
+        is_admin_loan=r["is_admin_loan"],
+        principal=to_cents(r["principal"]),
+        monthly_rate=Decimal(str(r["monthly_rate"])),
+        term_months=r["term_months"],
+        monthly_payment=to_cents(r["monthly_payment"]),
+        last_payment=to_cents(r["last_payment"]),
+        total_interest=to_cents(r["total_interest"]),
+        status=r["status"],
+        created_at=r["created_at"],
+        disbursed_at=r["disbursed_at"],
+        installments=installments
+    )
+
+
 @router.get("", response_model=List[LoanResponse])
 async def list_tenant_loans(
     tenant_id: str,
     session: AuthenticatedSession = Depends(get_current_session),
-    conn = Depends(get_rls_db_connection)
+    conn = Depends(loan_simulation_connection),
+    request: Request = None,
 ):
     """
     Lista de empréstimos da caixinha:
@@ -257,6 +309,12 @@ async def list_tenant_loans(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Acesso Proibido: Master não possui acesso a empréstimos de caixinhas."
         )
+
+    if isinstance(conn, V23ReadTransaction):
+        from ..v23_loan_directory_read import read_loan_directory
+        pairs = await read_loan_directory(conn, bearer_token(request), uuid.UUID(tenant_id), session)
+        today = date.today()
+        return [_format_loan_response(row, installments, today) for row, installments in pairs]
 
     # M40590: SQL always literal; only parameter values depend on the verified
     # server session. No query string concatenation or user-provided identifiers.
@@ -291,54 +349,7 @@ async def list_tenant_loans(
             ORDER BY installment_number ASC;
         """, loan_id, uuid.UUID(tenant_id))
 
-        today = date.today()
-        installments = []
-        for ir in inst_rows:
-            due_d = ir["due_date"]
-            days_over = max(0, (today - due_d).days) if ir["status"] != "QUITADA" and today > due_d else 0
-            
-            calc_fine = Decimal("10.00") if days_over > 0 else Decimal("0.00")
-            unpaid_p = Decimal(str(ir["principal_due"])) - Decimal(str(ir["paid_principal"]))
-            mora_factor = (Decimal("0.20") / Decimal("30")) * Decimal(str(days_over))
-            calc_mora = (unpaid_p * mora_factor).quantize(CENTS, rounding=ROUND_HALF_UP) if days_over > 0 else Decimal("0.00")
-            total_up = to_cents(Decimal(str(ir["total_due"])) - Decimal(str(ir["paid_principal"])) - Decimal(str(ir["paid_interest"])) + calc_fine + calc_mora)
-
-            installments.append(LoanInstallmentResponse(
-                id=str(ir["id"]),
-                installment_number=ir["installment_number"],
-                due_date=ir["due_date"],
-                principal_due=to_cents(ir["principal_due"]),
-                interest_due=to_cents(ir["interest_due"]),
-                total_due=to_cents(ir["total_due"]),
-                paid_principal=to_cents(ir["paid_principal"]),
-                paid_interest=to_cents(ir["paid_interest"]),
-                paid_mora=to_cents(ir["paid_mora"]),
-                paid_fine=to_cents(ir["paid_fine"]),
-                status=ir["status"],
-                days_overdue=days_over,
-                calculated_mora=calc_mora,
-                calculated_fine=calc_fine,
-                total_due_updated=total_up
-            ))
-
-        results.append(LoanResponse(
-            id=str(r["id"]),
-            tenant_id=str(r["tenant_id"]),
-            cycle_id=str(r["cycle_id"]),
-            borrower_membership_id=str(r["borrower_membership_id"]),
-            borrower_name=r["borrower_name"],
-            is_admin_loan=r["is_admin_loan"],
-            principal=to_cents(r["principal"]),
-            monthly_rate=Decimal(str(r["monthly_rate"])),
-            term_months=r["term_months"],
-            monthly_payment=to_cents(r["monthly_payment"]),
-            last_payment=to_cents(r["last_payment"]),
-            total_interest=to_cents(r["total_interest"]),
-            status=r["status"],
-            created_at=r["created_at"],
-            disbursed_at=r["disbursed_at"],
-            installments=installments
-        ))
+        results.append(_format_loan_response(r, inst_rows, date.today()))
 
     return results
 

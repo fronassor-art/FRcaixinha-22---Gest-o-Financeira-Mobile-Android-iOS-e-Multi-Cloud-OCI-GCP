@@ -18,6 +18,7 @@ from .database import get_db_pool
 from .m40800_financial_dsn_guard import FinancialDSNBlocked, require_financial_dsn_shape
 from .v23_sql_contract import PRODUCT_SQL
 from .v23_member_obligations_read import STATEMENT as R105C215_READ_SQL
+from .v23_loan_directory_read import STATEMENT as R105C244_READ_SQL
 from .v23_previews_read import MEMBER_STATEMENT as R105C231_MEMBER_READ_SQL, INTEGRITY_STATEMENT as R105C231_INTEGRITY_READ_SQL
 from .member_read_contracts import CONTRACT_SQL as R105C138_READ_SQL
 from .v23_read_boundary import READ_EXECUTE, R105C138_READ_EXECUTE, R105C174_READ_EXECUTE, verify_v23_read_catalog
@@ -174,7 +175,7 @@ V23_READ_STATEMENTS = frozenset(
     if any(f"public.{signature.split('(', 1)[0]}(" in statement
            for signature in READ_EXECUTE)
 )
-V23_READ_STATEMENTS_SUCCESSOR = V23_READ_STATEMENTS | frozenset({R105C215_READ_SQL, R105C138_READ_SQL, R105C231_MEMBER_READ_SQL, R105C231_INTEGRITY_READ_SQL, "SELECT public.fr_v23_quota_directory($1,$2)::text AS payload", "SELECT public.fr_v23_own_contracts($1,$2)::text AS payload"})
+V23_READ_STATEMENTS_SUCCESSOR = V23_READ_STATEMENTS | frozenset({R105C244_READ_SQL, R105C215_READ_SQL, R105C138_READ_SQL, R105C231_MEMBER_READ_SQL, R105C231_INTEGRITY_READ_SQL, "SELECT public.fr_v23_quota_directory($1,$2)::text AS payload", "SELECT public.fr_v23_own_contracts($1,$2)::text AS payload"})
 
 _READ_SIGNATURE_BY_NAME = {
     signature.split("(", 1)[0]: tuple(item.strip() for item in signature.split("(", 1)[1][:-1].split(","))
@@ -187,6 +188,7 @@ _READ_SIGNATURE_BY_NAME["fr_v23_member_obligations"] = (
 )
 _READ_SIGNATURE_BY_NAME["fr_v23_member_cycle_preview"] = ("text", "uuid", "integer", "uuid")
 _READ_SIGNATURE_BY_NAME["fr_v23_financial_integrity_preview"] = ("text", "uuid", "integer")
+_READ_SIGNATURE_BY_NAME["fr_v23_loan_directory"] = ("text", "uuid")
 _READ_ARGUMENT_TYPES = {"text": str, "uuid": UUID, "integer": int, "date": date}
 _READ_BOUND_SIGNATURES = {
     "SELECT public.fr_v23_form_options($1,$2,NULL::uuid,'DOCUMENT',$3)::text AS payload": ("text", "uuid", "integer"),
@@ -207,6 +209,10 @@ def _ci_read_diagnostic(stage, exc=None):
 def _valid_call_shape(statement, args, *, read_only):
     """Validate count and scalar structure before indexing any argument."""
     expected = PRODUCT_SQL.get(statement) if type(statement) is str else None
+    if statement == R105C244_READ_SQL:
+        if not read_only:
+            return False
+        expected = 2
     if read_only and statement == R105C138_READ_SQL:
         expected = 3
     if statement == R105C215_READ_SQL:

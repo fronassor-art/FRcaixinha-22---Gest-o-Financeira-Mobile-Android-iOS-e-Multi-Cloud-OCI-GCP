@@ -1763,6 +1763,66 @@ async def main():
                 assert integrity_body["registered_paid_cents"] == expected_tenant_paid
                 assert await owner.fetchval("SELECT NOT has_table_privilege('frcaixinha_pg18_app','public.contributions','SELECT') AND NOT has_table_privilege('frcaixinha_pg18_app','public.policies','SELECT')") is True
                 assert await owner.fetchval("SELECT bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['public.sessions'::regclass,'public.tenants'::regclass,'public.cycles'::regclass,'public.memberships'::regclass,'public.contributions'::regclass,'public.policies'::regclass,'public.ledger_accounts'::regclass,'public.ledger_transactions'::regclass,'public.ledger_entries'::regclass])") is True
+                # R105C244: actual PG18 candidate with temporary, exact
+                # owner-read preparation inside one disposable transaction.
+                # Rollback also removes the synthetic loans and ACL modelling.
+                from app.v23_loan_directory_read import REQUIRED_COLUMNS as c244_columns, decode_loan_directory as c244_decode
+                from app.routers.loans import _format_loan_response as c244_format
+                c244_dir = Path(__file__).resolve().parents[1] / "migrations" / "candidates"
+                c244_forward = (c244_dir / "r105c244_loan_directory_operational.sql").read_text()
+                c244_reverse = (c244_dir / "r105c244_loan_directory_operational_rollback.sql").read_text()
+                c244_sig = "public.fr_v23_loan_directory(text,uuid)"
+                await owner.execute("BEGIN")
+                try:
+                    for table, columns in c244_columns.items():
+                        await owner.execute(f"REVOKE ALL ON public.{table} FROM frcaixinha_app_role,frcaixinha_pg18_app")
+                        for column in sorted(columns):
+                            await owner.execute(f"REVOKE SELECT ({column}) ON public.{table} FROM frcaixinha_app_role,frcaixinha_pg18_app")
+                            if not await owner.fetchval("SELECT has_column_privilege('frcaixinha_pg18_v23_owner_ci',$1,$2,'SELECT')", "public."+table,column):
+                                await owner.execute(f"GRANT SELECT ({column}) ON public.{table} TO frcaixinha_pg18_v23_owner_ci")
+                        if not await owner.fetchval("""
+                            SELECT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=to_regclass($1)
+                              AND p.polcmd IN ('r','*') AND p.polpermissive
+                              AND 'frcaixinha_pg18_v23_owner_ci'::regrole=ANY(p.polroles)
+                              AND coalesce(pg_get_expr(p.polqual,p.polrelid),'true') IN ('true','(true)'))
+                        ""","public."+table):
+                            await owner.execute(f"CREATE POLICY r105c244_ci_owner_read ON public.{table} FOR SELECT TO frcaixinha_pg18_v23_owner_ci USING (true)")
+                    await owner.execute(c244_forward.replace("BEGIN;", "", 1).replace("COMMIT;", "", 1))
+                    policy_id = await owner.fetchval("SELECT id FROM public.policies WHERE tenant_id=$1 AND cycle_id=$2 ORDER BY version DESC LIMIT 1",other,c231_cycle_id)
+                    if policy_id is None:
+                        policy_id = await owner.fetchval("INSERT INTO public.policies(tenant_id,cycle_id) VALUES($1,$2) RETURNING id",other,c231_cycle_id)
+                    c244_loan_id = await owner.fetchval("""
+                        INSERT INTO public.loans(tenant_id,cycle_id,borrower_membership_id,policy_id,
+                        principal,monthly_rate,term_months,monthly_payment,last_payment,total_interest,status)
+                        VALUES($1,$2,$3,$4,100.00,0.20,1,120.00,120.00,20.00,'SOLICITADO') RETURNING id
+                    """,other,c231_cycle_id,c231_member_id,policy_id)
+                    await owner.execute("SET LOCAL ROLE frcaixinha_pg18_app")
+                    c244_statement = "SELECT public.fr_v23_loan_directory($1,$2)::text"
+                    member_raw = await owner.fetchval(c244_statement,c231_member_headers["Authorization"].split()[1],other)
+                    admin_raw = await owner.fetchval(c244_statement,ho["Authorization"].split()[1],other)
+                    for raw, uid, role in ((member_raw,member_a,"TENANT_MEMBER"),(admin_raw,other_admin,"TENANT_ADMIN")):
+                        pairs = c244_decode(raw,tenant=other,user=uid,role=role)
+                        assert len(pairs)==1 and pairs[0][0]["id"]==c244_loan_id
+                        assert str(c244_format(*pairs[0],date(2027,1,1)).principal)=="100.00"
+                    for token_value, requested_tenant in ((h["Authorization"].split()[1],other),("x"*64,other)):
+                        await owner.execute("SAVEPOINT c244_negative")
+                        try:
+                            await owner.fetchval(c244_statement,token_value,requested_tenant)
+                        except asyncpg.PostgresError as exc:
+                            assert exc.sqlstate=="42501"
+                        else:
+                            raise AssertionError("R105C244_UNAUTHORIZED_READ")
+                        finally:
+                            await owner.execute("ROLLBACK TO SAVEPOINT c244_negative")
+                            await owner.execute("RELEASE SAVEPOINT c244_negative")
+                    await owner.execute("RESET ROLE")
+                    await owner.execute(c244_reverse.replace("BEGIN;", "", 1).replace("COMMIT;", "", 1))
+                    assert await owner.fetchval("SELECT to_regprocedure($1)::text",c244_sig) is None
+                finally:
+                    await owner.execute("ROLLBACK")
+                assert await owner.fetchval("SELECT to_regprocedure($1)::text",c244_sig) is None
+                assert await owner.fetchval("SELECT EXISTS(SELECT 1 FROM public.loans WHERE id=$1)",c244_loan_id) is False
+                print("R105C244_PG18_AUTHENTICATED_LOAN_DIRECTORY_AND_ROLLBACK=PASS")
                 bad_token_headers = {"Authorization": "Bearer " + ("x" * 64)}
                 rejected = await client.get(c231_api_prefix + "/financial-integrity/preview", headers=bad_token_headers)
                 assert rejected.status_code == 401, ("R105C231_INVALID_BEARER", rejected.status_code)
