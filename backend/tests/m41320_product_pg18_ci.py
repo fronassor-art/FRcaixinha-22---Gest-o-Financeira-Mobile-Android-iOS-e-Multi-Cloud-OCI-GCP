@@ -1625,11 +1625,11 @@ async def main():
             c231_sql = c231_path.read_text()
             c231_reverse = c231_reverse_path.read_text()
             c231_applied = False
-            # R105C100/R105C102 do not include policies: the operational
-            # successor R105C138 removes the app's direct policy read after
-            # its legacy consumers are cut over. Model only that read cut in
-            # this isolated C231 predecessor profile and restore its exact
-            # fixture ACL afterward. The candidate's guards remain unchanged.
+            # R105C100/R105C102 do not include policies. The successor
+            # R105C138 establishes the V2.3 definer's policy read and removes
+            # the app's direct read after legacy consumers are cut over. Model
+            # those exact policy-table prerequisites in this disposable test,
+            # then restore the predecessor ACL and policy catalog exactly.
             async def c231_policy_acl_receipt():
                 return tuple(tuple(row.values()) for row in await owner.fetch("""
                     SELECT c.relacl::text AS relation_acl,a.attname::text AS column_name,
@@ -1641,24 +1641,72 @@ async def main():
                     WHERE n.nspname='public' AND c.relname='policies'
                     ORDER BY a.attnum NULLS FIRST
                 """))
+            async def c231_policy_policy_receipt():
+                return tuple(tuple(row.values()) for row in await owner.fetch("""
+                    SELECT p.polname::text,p.polcmd::text,p.polpermissive,p.polroles::text,
+                           coalesce(pg_catalog.pg_get_expr(p.polqual,p.polrelid),'true'),
+                           coalesce(pg_catalog.pg_get_expr(p.polwithcheck,p.polrelid),'')
+                    FROM pg_catalog.pg_policy p
+                    WHERE p.polrelid='public.policies'::regclass
+                    ORDER BY p.polname
+                """))
             c231_policy_acl_before = await c231_policy_acl_receipt()
-            c231_policy_select = await owner.fetchval(
+            c231_policy_policies_before = await c231_policy_policy_receipt()
+            c231_policy_app_select = await owner.fetchval(
                 "SELECT has_table_privilege('frcaixinha_app_role','public.policies','SELECT')"
             )
-            if c231_policy_select:
-                await owner.execute("REVOKE SELECT ON public.policies FROM frcaixinha_app_role")
-            assert await owner.fetchval(
-                "SELECT NOT has_table_privilege('frcaixinha_pg18_app','public.policies','SELECT') "
-                "AND NOT has_any_column_privilege('frcaixinha_pg18_app','public.policies','SELECT')"
-            ) is True, "R105C231_POLICIES_APP_SELECT_PRESTATE"
+            c231_policy_owner_select = await owner.fetchval(
+                "SELECT has_table_privilege('frcaixinha_pg18_v23_owner_ci','public.policies','SELECT')"
+            )
+            c231_policy_owner_policy = await owner.fetchval("""
+                SELECT EXISTS(
+                    SELECT 1 FROM pg_catalog.pg_policy p
+                    WHERE p.polrelid='public.policies'::regclass
+                      AND p.polcmd IN ('r','*') AND p.polpermissive
+                      AND 'frcaixinha_pg18_v23_owner_ci'::regrole=ANY(p.polroles)
+                      AND coalesce(pg_catalog.pg_get_expr(p.polqual,p.polrelid),'true') IN ('true','(true)')
+                )
+            """)
+            c231_policy_app_select_added = False
+            c231_policy_owner_select_added = False
+            c231_policy_owner_policy_added = False
+            async def c231_restore_policy_prestate():
+                nonlocal c231_policy_app_select_added,c231_policy_owner_select_added,c231_policy_owner_policy_added
+                if c231_policy_owner_policy_added:
+                    await owner.execute("DROP POLICY fr_v23_owner_read_policies ON public.policies")
+                    c231_policy_owner_policy_added = False
+                if c231_policy_owner_select_added:
+                    await owner.execute("REVOKE SELECT ON public.policies FROM frcaixinha_pg18_v23_owner_ci")
+                    c231_policy_owner_select_added = False
+                if c231_policy_app_select_added:
+                    await owner.execute("GRANT SELECT ON public.policies TO frcaixinha_app_role")
+                    c231_policy_app_select_added = False
+                assert await c231_policy_acl_receipt() == c231_policy_acl_before, "R105C231_POLICY_ACL_RESTORE_DRIFT"
+                assert await c231_policy_policy_receipt() == c231_policy_policies_before, "R105C231_POLICY_POLICY_RESTORE_DRIFT"
             try:
+                if c231_policy_app_select:
+                    await owner.execute("REVOKE SELECT ON public.policies FROM frcaixinha_app_role")
+                    c231_policy_app_select_added = True
+                if not c231_policy_owner_select:
+                    await owner.execute("GRANT SELECT ON public.policies TO frcaixinha_pg18_v23_owner_ci")
+                    c231_policy_owner_select_added = True
+                if not c231_policy_owner_policy:
+                    await owner.execute(
+                        "CREATE POLICY fr_v23_owner_read_policies ON public.policies "
+                        "FOR SELECT TO frcaixinha_pg18_v23_owner_ci USING (true)"
+                    )
+                    c231_policy_owner_policy_added = True
+                assert await owner.fetchval(
+                    "SELECT NOT has_table_privilege('frcaixinha_pg18_app','public.policies','SELECT') "
+                    "AND NOT has_any_column_privilege('frcaixinha_pg18_app','public.policies','SELECT') "
+                    "AND has_table_privilege('frcaixinha_pg18_v23_owner_ci','public.policies','SELECT')"
+                ) is True, "R105C231_POLICIES_APP_OWNER_ACL_PRESTATE"
+                print("R105C231_POLICIES_OWNER_SELECT_POLICY_PRESTATE=PASS")
                 await owner.execute(c231_sql)
                 c231_applied = True
             except BaseException:
                 await owner.execute("ROLLBACK")
-                if c231_policy_select:
-                    await owner.execute("GRANT SELECT ON public.policies TO frcaixinha_app_role")
-                assert await c231_policy_acl_receipt() == c231_policy_acl_before, "R105C231_POLICY_ACL_RESTORE_DRIFT"
+                await c231_restore_policy_prestate()
                 raise
             try:
                 import hashlib as c231_hashlib
@@ -1707,9 +1755,7 @@ async def main():
                         await owner.execute(c231_reverse)
                         c231_applied = False
                 finally:
-                    if c231_policy_select:
-                        await owner.execute("GRANT SELECT ON public.policies TO frcaixinha_app_role")
-                    assert await c231_policy_acl_receipt() == c231_policy_acl_before, "R105C231_POLICY_ACL_RESTORE_DRIFT"
+                    await c231_restore_policy_prestate()
             assert await owner.fetchval("SELECT to_regprocedure('public.fr_v23_member_cycle_preview(text,uuid,integer,uuid)') IS NULL AND to_regprocedure('public.fr_v23_financial_integrity_preview(text,uuid,integer)') IS NULL") is True
             print("R105C231_SQL_MIGRATION_ROLLBACK=PASS")
             print("R105C231_POLICIES_ACL_EXACT_RESTORE=PASS")
