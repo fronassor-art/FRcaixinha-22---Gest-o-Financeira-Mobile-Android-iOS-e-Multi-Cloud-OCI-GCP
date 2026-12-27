@@ -133,3 +133,26 @@ def test_r105c238_reconciles_only_missing_owner_columns():
         assert "TO frcaixinha_app_role" not in sql and "FROM frcaixinha_app_role" not in sql
         assert "INSERT INTO" not in sql and "UPDATE public." not in sql
         assert sql.rstrip().endswith("COMMIT;")
+
+
+def test_r105c242_reuses_existing_loan_projection_without_cutover():
+    previous = (BASE / "r105c138_member_loan_read_boundary.sql").read_text()
+    apply = (BASE / "r105c242_member_loan_read_operational.sql").read_text()
+    undo = (BASE / "r105c242_member_loan_read_operational_rollback.sql").read_text()
+    def body(sql):
+        return sql.split("CREATE FUNCTION public.fr_v23_member_loan_simulation_inputs(", 1)[1].split("END $function$;", 1)[0]
+    assert body(apply) == body(previous)
+    assert "R105C138_POLICY_CONSUMER_CUTOVER_PENDING" in previous
+    for sql in (apply, undo):
+        assert "R105C242_CONSUMER_CUTOVER_PENDING" in sql
+        assert "R105C242_OWNER_READ_PRESTATE" in sql
+        assert "R105C242_FUNCTION_ATTESTATION" in sql
+        assert "frfinance.m41320_ci',true) IS NOT NULL" in sql
+        assert "inet_server_addr() IS NOT NULL" in sql
+        assert "GRANT SELECT" not in sql and "REVOKE SELECT" not in sql
+        assert "CREATE POLICY" not in sql and "DROP POLICY" not in sql
+        assert "93f99c7130b8cd12596552718b70464cac9f7df222b428e824050087bc651f8a" in sql
+        assert sql.rstrip().endswith("COMMIT;")
+    assert apply.index("R105C242_CONSUMER_CUTOVER_PENDING") < apply.index("CREATE FUNCTION public.")
+    assert undo.count("DROP FUNCTION public.") == 1
+    assert undo.index("R105C242_FUNCTION_ATTESTATION") < undo.index("DROP FUNCTION public.")
