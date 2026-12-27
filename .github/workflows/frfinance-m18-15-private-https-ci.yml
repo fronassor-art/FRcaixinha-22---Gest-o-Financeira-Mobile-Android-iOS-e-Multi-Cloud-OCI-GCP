@@ -345,7 +345,43 @@ jobs:
           # current HEAD, exercise the current HTTP contract; the complete
           # historical F3C suite still runs below at its exact checkout.
           python -B -c 'from fastapi.testclient import TestClient;from backend.app.main import app;r=TestClient(app).get("/api/v1/auth/status");assert r.status_code==200;v=r.json();assert v["requires_authentication"] is True and v["requiresAuthentication"] is True;print("R105C55_AUTH_STATUS_R97_CONTRACT=PASS")'
-          python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b3c_delivery as d;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=d.source_blobs(pathlib.Path.cwd(),h,"/usr/bin/git",definitions="deploy");assert d.decode_bundle(d.bundle(h,f,definitions="deploy"),h,definitions="deploy")==f;print("F3C_DEPLOY_CI_BUNDLE=22_OF_22_PASS")'
+          python -B - <<'PY'
+          import pathlib, subprocess, sys
+          sys.path.insert(0, "backend/scripts")
+          import frfinance_m18_15_f3b3c_delivery as d
+          h = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          try:
+              d.source_blobs(pathlib.Path.cwd(), h, "/usr/bin/git", definitions="deploy")
+          except d.Blocked as exc:
+              assert str(exc) == "DEPLOY_BLOB_DRIFT", str(exc)
+          else:
+              raise AssertionError("historical F3C transport accepted changed application")
+          print("R105C258_F3C_CURRENT_REJECTED=PASS")
+          PY
+          (
+            set -euo pipefail
+            current="$(git rev-parse HEAD)"
+            historical=b105af8e09867766d2357afe9a2aa97b81b2ac43
+            test "${GITHUB_ACTIONS:-}" = true
+            test "$current" = "${{ github.event.pull_request.head.sha || github.sha }}"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            git merge-base --is-ancestor "$historical" "$current"
+            restore_current() {
+              rc=$?
+              trap - EXIT
+              git -c core.hooksPath=/dev/null switch --detach "$current" || exit 1
+              test "$(git rev-parse HEAD)" = "$current" || exit 1
+              test -z "$(git status --porcelain --untracked-files=no)" || exit 1
+              exit "$rc"
+            }
+            trap restore_current EXIT
+            git -c core.hooksPath=/dev/null switch --detach "$historical"
+            test "$(git rev-parse HEAD)" = "$historical"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            echo "R105C258_HISTORICAL_TRANSPORT_SHA=$historical"
+            python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3b3c_delivery as d;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=d.source_blobs(pathlib.Path.cwd(),h,"/usr/bin/git",definitions="deploy");assert d.decode_bundle(d.bundle(h,f,definitions="deploy"),h,definitions="deploy")==f;print("F3C_DEPLOY_CI_BUNDLE=22_OF_22_PASS")'
+          )
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
           # The R18A overlay contract is historical and must not be repinned
           # to R93. Exercise the original suite in this SAME disposable CI
           # checkout at the last exact compatible revision, then restore HEAD.
@@ -508,8 +544,46 @@ jobs:
       - name: R27 exclusive source supervisor, rollback and exact transport bundle
         shell: bash
         run: |
-          set -euo pipefail
-          python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r27_supervisor.py -v
+          python -B - <<'PY'
+          import pathlib, subprocess, sys
+          sys.path.insert(0, "backend/scripts")
+          import frfinance_m18_15_f3d_r27_supervisor as r27
+          import frfinance_m18_15_f3d_r54_bound_review as r54
+          import frfinance_m18_15_f3d_r59_source_executor as r59
+          h = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          for module, reason in ((r27, "R27_PIN"), (r54, "R54_PIN"), (r59, "R59_PIN")):
+              try:
+                  module.source(pathlib.Path.cwd(), h, "/usr/bin/git")
+              except module.Blocked as exc:
+                  assert str(exc) == reason, str(exc)
+              else:
+                  raise AssertionError("historical transport accepted changed application: " + reason)
+              print("R105C258_" + reason + "_CURRENT_REJECTED=PASS")
+          PY
+          (
+            set -euo pipefail
+            current="$(git rev-parse HEAD)"
+            historical=b105af8e09867766d2357afe9a2aa97b81b2ac43
+            test "${GITHUB_ACTIONS:-}" = true
+            test "$current" = "${{ github.event.pull_request.head.sha || github.sha }}"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            git merge-base --is-ancestor "$historical" "$current"
+            restore_current() {
+              rc=$?
+              trap - EXIT
+              git -c core.hooksPath=/dev/null switch --detach "$current" || exit 1
+              test "$(git rev-parse HEAD)" = "$current" || exit 1
+              test -z "$(git status --porcelain --untracked-files=no)" || exit 1
+              exit "$rc"
+            }
+            trap restore_current EXIT
+            git -c core.hooksPath=/dev/null switch --detach "$historical"
+            test "$(git rev-parse HEAD)" = "$historical"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            echo "R105C258_HISTORICAL_TRANSPORT_SHA=$historical"
+            python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r27_supervisor.py -v
+          )
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
 
       - name: R28 exact SSH origin replacement and journal guards (offline)
         shell: bash
@@ -520,9 +594,31 @@ jobs:
       - name: R30 Run Command capability, exact receipt and single-dispatch guards
         shell: bash
         run: |
-          set -euo pipefail
-          python -B -m unittest discover -s backend/tests -p test_m18_15_r30_agent_probe.py -v
-          python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3d_r27_supervisor as s;import frfinance_m18_15_r30_agent_probe as r;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=s.source(pathlib.Path.cwd(),h,"/usr/bin/git");b=s.pack(h,f);print(r.transport_budget(b));assert r.transport_budget(b)["inline_review"]=="NOT_SUPPORTED";print("R30_CI_R27_INLINE_BLOCKED=PASS")'
+          (
+            set -euo pipefail
+            current="$(git rev-parse HEAD)"
+            historical=b105af8e09867766d2357afe9a2aa97b81b2ac43
+            test "${GITHUB_ACTIONS:-}" = true
+            test "$current" = "${{ github.event.pull_request.head.sha || github.sha }}"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            git merge-base --is-ancestor "$historical" "$current"
+            restore_current() {
+              rc=$?
+              trap - EXIT
+              git -c core.hooksPath=/dev/null switch --detach "$current" || exit 1
+              test "$(git rev-parse HEAD)" = "$current" || exit 1
+              test -z "$(git status --porcelain --untracked-files=no)" || exit 1
+              exit "$rc"
+            }
+            trap restore_current EXIT
+            git -c core.hooksPath=/dev/null switch --detach "$historical"
+            test "$(git rev-parse HEAD)" = "$historical"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            echo "R105C258_HISTORICAL_TRANSPORT_SHA=$historical"
+            python -B -m unittest discover -s backend/tests -p test_m18_15_r30_agent_probe.py -v
+            python -B -c 'import sys,pathlib,subprocess;sys.path.insert(0,"backend/scripts");import frfinance_m18_15_f3d_r27_supervisor as s;import frfinance_m18_15_r30_agent_probe as r;h=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip();f=s.source(pathlib.Path.cwd(),h,"/usr/bin/git");b=s.pack(h,f);print(r.transport_budget(b));assert r.transport_budget(b)["inline_review"]=="NOT_SUPPORTED";print("R30_CI_R27_INLINE_BLOCKED=PASS")'
+          )
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
 
       - name: R41 review-bound source-only transaction and independent rollback
         shell: bash
@@ -531,13 +627,63 @@ jobs:
           python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r41_review_binding.py -v
 
       - name: R54 authenticated recovery-bound review transport (no apply)
-        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r54_bound_review.py -v
+        shell: bash
+        run: |
+          (
+            set -euo pipefail
+            current="$(git rev-parse HEAD)"
+            historical=b105af8e09867766d2357afe9a2aa97b81b2ac43
+            test "${GITHUB_ACTIONS:-}" = true
+            test "$current" = "${{ github.event.pull_request.head.sha || github.sha }}"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            git merge-base --is-ancestor "$historical" "$current"
+            restore_current() {
+              rc=$?
+              trap - EXIT
+              git -c core.hooksPath=/dev/null switch --detach "$current" || exit 1
+              test "$(git rev-parse HEAD)" = "$current" || exit 1
+              test -z "$(git status --porcelain --untracked-files=no)" || exit 1
+              exit "$rc"
+            }
+            trap restore_current EXIT
+            git -c core.hooksPath=/dev/null switch --detach "$historical"
+            test "$(git rev-parse HEAD)" = "$historical"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            echo "R105C258_HISTORICAL_TRANSPORT_SHA=$historical"
+            python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r54_bound_review.py -v
+          )
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
 
       - name: R58 exact retained recovery receipt and historical transport pins
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r58_bound_restore.py -v
 
       - name: R59 authorized source installation and separate rollback (disposable fixture)
-        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r59_source_executor.py -v
+        shell: bash
+        run: |
+          (
+            set -euo pipefail
+            current="$(git rev-parse HEAD)"
+            historical=b105af8e09867766d2357afe9a2aa97b81b2ac43
+            test "${GITHUB_ACTIONS:-}" = true
+            test "$current" = "${{ github.event.pull_request.head.sha || github.sha }}"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            git merge-base --is-ancestor "$historical" "$current"
+            restore_current() {
+              rc=$?
+              trap - EXIT
+              git -c core.hooksPath=/dev/null switch --detach "$current" || exit 1
+              test "$(git rev-parse HEAD)" = "$current" || exit 1
+              test -z "$(git status --porcelain --untracked-files=no)" || exit 1
+              exit "$rc"
+            }
+            trap restore_current EXIT
+            git -c core.hooksPath=/dev/null switch --detach "$historical"
+            test "$(git rev-parse HEAD)" = "$historical"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            echo "R105C258_HISTORICAL_TRANSPORT_SHA=$historical"
+            python -B -m unittest discover -s backend/tests -p test_m18_15_f3d_r59_source_executor.py -v
+          )
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
 
       - name: R70 encrypted physical rollback reconstruction on disposable offline PG18
         shell: bash
@@ -553,7 +699,32 @@ jobs:
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r71_restore_plan.py -v
 
       - name: R69 persistent candidate review and rollback capacity (no apply)
-        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r69_persistent_review.py -v
+        shell: bash
+        run: |
+          (
+            set -euo pipefail
+            current="$(git rev-parse HEAD)"
+            historical=b105af8e09867766d2357afe9a2aa97b81b2ac43
+            test "${GITHUB_ACTIONS:-}" = true
+            test "$current" = "${{ github.event.pull_request.head.sha || github.sha }}"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            git merge-base --is-ancestor "$historical" "$current"
+            restore_current() {
+              rc=$?
+              trap - EXIT
+              git -c core.hooksPath=/dev/null switch --detach "$current" || exit 1
+              test "$(git rev-parse HEAD)" = "$current" || exit 1
+              test -z "$(git status --porcelain --untracked-files=no)" || exit 1
+              exit "$rc"
+            }
+            trap restore_current EXIT
+            git -c core.hooksPath=/dev/null switch --detach "$historical"
+            test "$(git rev-parse HEAD)" = "$historical"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            echo "R105C258_HISTORICAL_TRANSPORT_SHA=$historical"
+            python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r69_persistent_review.py -v
+          )
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
 
       - name: R65 three-frame challenge-bound transport contract (offline only)
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r65_transport_contract.py -v
