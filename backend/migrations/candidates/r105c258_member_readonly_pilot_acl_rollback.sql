@@ -109,8 +109,16 @@ BEGIN
    OR (SELECT count(*) FROM aclexplode(rel.relacl) a WHERE a.grantee=v23 AND a.privilege_type='SELECT'
        AND a.grantor=rel.relowner AND NOT a.is_grantable) <> (CASE WHEN undo THEN 1 ELSE 0 END)
   THEN RAISE EXCEPTION 'R105C258_OWNER_TABLE:%',col; END IF;
-  IF undo THEN EXECUTE format('REVOKE SELECT ON public.%I FROM frc_ai_v23_owner',col);
-  ELSE EXECUTE format('GRANT SELECT ON public.%I TO frc_ai_v23_owner',col); END IF;
+  IF undo THEN
+   EXECUTE format('REVOKE SELECT ON public.%I FROM frc_ai_v23_owner',col);
+   IF col='contributions' THEN
+    EXECUTE 'GRANT SELECT (id,tenant_id,cycle_id,membership_id,competence,due_date,amount_due,amount_paid,payment_status,paid_at) ON public.contributions TO frc_ai_v23_owner';
+   ELSIF col='fr_v23_admission' THEN
+    EXECUTE 'GRANT SELECT (membership_id,cycle_id,acceptance_id,joined) ON public.fr_v23_admission TO frc_ai_v23_owner';
+   END IF;
+  ELSE
+   EXECUTE format('GRANT SELECT ON public.%I TO frc_ai_v23_owner',col);
+  END IF;
   IF has_table_privilege(v23,rel.oid,'SELECT') IS DISTINCT FROM (NOT undo)
   THEN RAISE EXCEPTION 'R105C258_OWNER_TABLE_POST:%',col; END IF;
  END LOOP;

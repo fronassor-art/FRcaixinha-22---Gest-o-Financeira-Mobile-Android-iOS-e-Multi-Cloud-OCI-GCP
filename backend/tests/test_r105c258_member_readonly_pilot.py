@@ -76,7 +76,7 @@ def test_acl_pair_is_pinned_and_read_only_in_scope():
     root = Path(__file__).resolve().parents[2]
     paths = (
         ("backend/migrations/candidates/r105c258_member_readonly_pilot_acl.sql", "c8d06bf3d1221c94757db8aa6ee1662f34de8efa8523c0303ee7a9ebc2bec350"),
-        ("backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql", "e2b88560f359942b1c7d8be44a974eff96e9215a33e7d2270dd02e8226241c60"),
+        ("backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql", "c5582531caaa97714e8a74dce0fccfd7d29e2d4ce0bc49a22a170728f5fcf298"),
     )
     contents = []
     for path, digest in paths:
@@ -93,4 +93,7 @@ def test_acl_pair_is_pinned_and_read_only_in_scope():
         assert "CREATE ROLE" not in sql
         assert sql.rstrip().endswith("COMMIT;")
         contents.append(sql)
-    assert contents[0].replace("undo constant boolean := false", "undo constant boolean := true") == contents[1]
+    assert "undo constant boolean := false" in contents[0]
+    assert "undo constant boolean := true" in contents[1]
+    assert "GRANT SELECT (id,tenant_id,cycle_id,membership_id,competence,due_date,amount_due,amount_paid,payment_status,paid_at) ON public.contributions TO frc_ai_v23_owner" in contents[1]
+    assert "GRANT SELECT (membership_id,cycle_id,acceptance_id,joined) ON public.fr_v23_admission TO frc_ai_v23_owner" in contents[1]

@@ -158,7 +158,13 @@ ORACLE_R105C258_REVIEWED_SQL = {
 ORACLE_R105C264_PREDECESSOR = "b8a882783ddc4983d0f95efd718292f3a21d39ae"
 ORACLE_R105C264_REVIEWED_SQL = {
     "backend/migrations/candidates/r105c258_member_readonly_pilot_acl.sql": {"sha256": "c8d06bf3d1221c94757db8aa6ee1662f34de8efa8523c0303ee7a9ebc2bec350", "blob": "b182494168c7e8427f4d8d2d5e2818796a3f7180"},
-    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql": {"sha256": "e2b88560f359942b1c7d8be44a974eff96e9215a33e7d2270dd02e8226241c60", "blob": "9c9184c97992e108e077d4b1007653c98463b470"},
+    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql": {"sha256": "c5582531caaa97714e8a74dce0fccfd7d29e2d4ce0bc49a22a170728f5fcf298", "blob": "9c9184c97992e108e077d4b1007653c98463b470"},
+}
+
+# R105C265: rollback restores predecessor column ACLs removed by PostgreSQL REVOKE.
+ORACLE_R105C265_PREDECESSOR = "c88fc822b6447ae361f35221b85999ffdd75c6a9"
+ORACLE_R105C265_REVIEWED_SQL = {
+    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql": {"sha256": "c5582531caaa97714e8a74dce0fccfd7d29e2d4ce0bc49a22a170728f5fcf298", "blob": "95713522ecba5047eae3500fe6139fc445f37120"},
 }
 
 ORACLE_MAIN_CI = "Validação da atualização AI Studio"
@@ -273,6 +279,7 @@ def verify_oracle_sql(old, target):
         ORACLE_R105C245_PREDECESSOR: ORACLE_R105C245_REVIEWED_SQL,
         ORACLE_R105C258_PREDECESSOR: ORACLE_R105C258_REVIEWED_SQL,
         ORACLE_R105C264_PREDECESSOR: ORACLE_R105C264_REVIEWED_SQL,
+        ORACLE_R105C265_PREDECESSOR: ORACLE_R105C265_REVIEWED_SQL,
     }.get(old)
     if reviewed is None:
         raise RuntimeError("M40600_BLOCKED_NEW_SQL_REVIEW")
