@@ -1,0 +1,94 @@
+"""R105C258: consultation-only perimeter is not a release authorization."""
+from pathlib import Path
+import pytest
+from backend.app.member_readonly_pilot import pilot_active, pilot_request_allowed
+
+T = "/api/v1/tenants/01234567-89ab-cdef-0123-456789abcdef"
+ENV = {
+    "FRFINANCE_MEMBER_READONLY_PILOT": "1",
+    "FRFINANCE_MEMBER_READ_CONTRACTS": "1",
+    "PRODUCTION": "BLOCKED",
+    "ENVIRONMENT": "sandbox-development",
+    "PIX_REAL": "OFF", "PAGAMENTOS_REAIS": "OFF", "ATIVACAO_REAL": "OFF",
+    "FR_FINANCE_PIX_REAL": "OFF", "FR_FINANCE_REAL_PAYMENTS": "OFF",
+    "FR_FINANCE_REAL_USER_ACTIVATION": "OFF",
+}
+
+@pytest.mark.parametrize("method,path", [
+    ("GET", T + "/dashboard"), ("GET", T + "/quotas"),
+    ("GET", T + "/my-contracts"), ("GET", T + "/contributions/v23"),
+    ("GET", T + "/cycles/2027/member-obligations/me"),
+    ("GET", T + "/cycles/2027/member-risk/me"), ("GET", T + "/loans"),
+    ("POST", T + "/loans/simulate"), ("GET", "/api/v1/auth/me"),
+    ("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/logout"),
+    ("POST", "/api/v1/auth/switch-context"), ("GET", "/api/health"),
+])
+def test_consultation_paths(method, path):
+    assert pilot_request_allowed(method, path, ENV)
+
+@pytest.mark.parametrize("method,path", [
+    ("POST", T + "/loans/request"), ("POST", T + "/loans/simulate/extra"),
+    ("POST", T + "/loans/123/approve"), ("POST", T + "/v23/cycles"),
+    ("POST", T + "/v23/manual-receipts"), ("GET", T + "/contributions"),
+    ("GET", T + "/members"), ("POST", T + "/cycle-contribution-price/opening"),
+    ("POST", "/api/v1/invitations/preflight/saas-capacity"),
+    ("POST", "/api/v1/auth/forgot-password"), ("POST", "/api/v1/auth/reset-password"),
+    ("POST", T + "/financial-automation/contributions/x/pix"),
+    ("GET", "/api/v1/master/tenant-registry"), ("POST", T + "/dashboard"),
+    ("GET", "/api/v1/tenants/not-a-uuid/dashboard"), ("GET", T + "/loans/../dashboard"),
+    ("DELETE", T + "/loans"), ("POST", "/api/v1/webhooks/orders"),
+])
+def test_nonpilot_paths_are_contained(method, path):
+    assert not pilot_request_allowed(method, path, ENV)
+
+@pytest.mark.parametrize("name,value", [
+    ("FRFINANCE_MEMBER_READONLY_PILOT", "yes"),
+    ("FRFINANCE_MEMBER_READ_CONTRACTS", "0"),
+    ("PRODUCTION", "ACTIVE"), ("ENVIRONMENT", "production"),
+    ("FRCAIXINHA_TEST_AUTH", "1"), ("PIX_REAL", "ON"),
+    ("FR_FINANCE_REAL_PAYMENTS", "ON"), ("ATIVACAO_REAL", None),
+])
+def test_bad_configuration_fails_closed(name, value):
+    env = dict(ENV)
+    if value is None:
+        env.pop(name, None)
+    else:
+        env[name] = value
+    assert pilot_active(env)
+    assert not pilot_request_allowed("GET", T + "/dashboard", env)
+    assert not pilot_request_allowed("POST", "/api/v1/auth/login", env)
+    assert pilot_request_allowed("GET", "/api/health", env)
+
+def test_default_does_not_change_predecessor():
+    assert not pilot_active({})
+    assert pilot_request_allowed("POST", T + "/loans/request", {})
+
+def test_http_and_legacy_pool_wiring():
+    root = Path(__file__).resolve().parents[2]
+    main = (root / "backend/app/main.py").read_text()
+    db = (root / "backend/app/database.py").read_text()
+    assert main.index("elif not pilot_request_allowed(") < main.index("response = await call_next(request)")
+    route = db[db.index("async def get_rls_db_connection("):]
+    assert route.index("if pilot_active(os.environ):") < route.index("pool = await get_db_pool()")
+
+def test_acl_pair_is_pinned_and_read_only_in_scope():
+    import hashlib
+    root = Path(__file__).resolve().parents[2]
+    paths = (
+        ("backend/migrations/candidates/r105c258_member_readonly_pilot_acl.sql", "14f4e0cfc98d1da14f95d626762f6f604e5fbd2a1591483ffb5aea65da765204"),
+        ("backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql", "09485d487d3db9a6b280d38e2d0d5e1aeeebc3da5312423b688ef79edc521213"),
+    )
+    contents = []
+    for path, digest in paths:
+        raw = (root / path).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == digest
+        sql = raw.decode()
+        assert "R105C258_ADMISSION_MUST_REMAIN_DISABLED" in sql
+        assert "R105C258_REMAINING_APP_ACL" in sql
+        assert "R105C258_SUCCESSORS_PRESENT" in sql
+        assert "GRANT INSERT" not in sql
+        assert "GRANT EXECUTE" not in sql
+        assert "CREATE ROLE" not in sql
+        assert sql.rstrip().endswith("COMMIT;")
+        contents.append(sql)
+    assert contents[0].replace("undo constant boolean := false", "undo constant boolean := true") == contents[1]

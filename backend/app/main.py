@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from .cookie_origin_guard import allow_cookie_request
+from .member_readonly_pilot import pilot_request_allowed
 from .config import settings
 from .dependencies import auth_database_url, auth_verifier_database_url
 from .security import auth_rate_limit_key
@@ -53,6 +54,12 @@ async def security_headers_middleware(request: Request, call_next):
         response = JSONResponse(
             status_code=403,
             content={"detail":"Origem não autorizada para sessão com cookie."},
+        )
+    elif not pilot_request_allowed(request.method, request.url.path, os.environ):
+        response = JSONResponse(
+            status_code=503,
+            content={"detail": "Operação indisponível na etapa de consultas do FR Finance."},
+            headers={"Cache-Control": "no-store"},
         )
     else:
         response = await call_next(request)

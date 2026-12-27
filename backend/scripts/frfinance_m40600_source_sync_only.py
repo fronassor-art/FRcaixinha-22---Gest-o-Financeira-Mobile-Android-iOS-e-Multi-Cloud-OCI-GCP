@@ -147,6 +147,13 @@ ORACLE_R105C245_REVIEWED_SQL = {
     }
 }
 
+# R105C258: only source transfer; isolated PG18 rehearsal and separate authorization still required.
+ORACLE_R105C258_PREDECESSOR = "b105af8e09867766d2357afe9a2aa97b81b2ac43"
+ORACLE_R105C258_REVIEWED_SQL = {
+    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl.sql": {"sha256": "14f4e0cfc98d1da14f95d626762f6f604e5fbd2a1591483ffb5aea65da765204", "blob": "20318e6991fb34ccfaedf003030ba4bfb4dea738"},
+    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql": {"sha256": "09485d487d3db9a6b280d38e2d0d5e1aeeebc3da5312423b688ef79edc521213", "blob": "9a15ddd4be26749fd500120013cb19aa28433e52"},
+}
+
 ORACLE_MAIN_CI = "Validação da atualização AI Studio"
 ORACLE_POLICY_CI = "FR Finance M40600 guarded Termux source-only sync policy"
 
@@ -257,6 +264,7 @@ def verify_oracle_sql(old, target):
         ORACLE_INITIAL_HEAD: ORACLE_REVIEWED_SQL,
         ORACLE_R105C243_PREDECESSOR: ORACLE_R105C243_REVIEWED_SQL,
         ORACLE_R105C245_PREDECESSOR: ORACLE_R105C245_REVIEWED_SQL,
+        ORACLE_R105C258_PREDECESSOR: ORACLE_R105C258_REVIEWED_SQL,
     }.get(old)
     if reviewed is None:
         raise RuntimeError("M40600_BLOCKED_NEW_SQL_REVIEW")

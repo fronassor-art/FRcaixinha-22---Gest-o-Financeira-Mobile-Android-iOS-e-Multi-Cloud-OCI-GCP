@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install pytest==8.3.4
-      - run: python -B -m pytest -q -p no:cacheprovider backend/tests/test_m40600_source_sync_policy.py
+      - run: python -B -m pytest -q -p no:cacheprovider backend/tests/test_m40600_source_sync_policy.py backend/tests/test_r105c258_member_readonly_pilot.py
       - run: |
           echo M40600_PG_ORIGINAL=NOT_ACCESSED
           echo M40600_PROCESS_RESTART=NONE

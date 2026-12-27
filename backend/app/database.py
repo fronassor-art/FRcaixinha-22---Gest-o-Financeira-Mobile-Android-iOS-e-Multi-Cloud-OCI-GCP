@@ -19,6 +19,7 @@ from fastapi import Depends, HTTPException, Request, status
 from .config import settings
 from .dependencies import get_current_session, AuthenticatedSession
 from .m40610_verified_rls_session import UnverifiedRLSSession, require_verified_rls_session
+from .member_readonly_pilot import pilot_active
 
 # Variável de pool global
 _db_pool = None
@@ -199,6 +200,14 @@ async def get_rls_db_connection(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Sessão financeira não verificada ou expirada."
         ) from None
+
+    # R105C258: never open the legacy GUC pool in consultation-only mode.
+    if pilot_active(os.environ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Operação legada indisponível na etapa de consultas.",
+            headers={"Cache-Control": "no-store"},
+        )
 
     # M41180: the legacy custom-GUC context is not an approved HTTP read boundary.
     # Contain GET/HEAD requests before acquiring the financial connection pool.

@@ -69,7 +69,7 @@ def test_only_three_candidate_sql_are_classified_without_historical_registry_cha
     if all(tree_blobs[path] == tracked[path] for path in plan.CANDIDATE_SQL):
         dossier = plan.build_plan(head)
         assert dossier["candidate_sql"] == rows
-        assert dossier["operational_candidates"] == (operational + plan.r105c175_inventory(ROOT, tree_blobs) + plan.r105c208_operational_inventory(ROOT, tree_blobs) + plan.r105c231_operational_inventory(ROOT, tree_blobs) + plan.r105c238_owner_acl_inventory(ROOT, tree_blobs))
+        assert dossier["operational_candidates"] == (operational + plan.r105c175_inventory(ROOT, tree_blobs) + plan.r105c208_operational_inventory(ROOT, tree_blobs) + plan.r105c231_operational_inventory(ROOT, tree_blobs) + plan.r105c238_owner_acl_inventory(ROOT, tree_blobs) + plan.r105c258_pilot_acl_inventory(ROOT, tree_blobs))
         assert dossier["production"] == "BLOCKED"
         assert dossier["migrations_authorized"] is False
     else:
