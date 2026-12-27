@@ -416,9 +416,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r75_private_integration.py -v
+          # Historical receipt/bundle tests retain the exact approved source.
+          (
+            set -euo pipefail
+            current="$(git rev-parse HEAD)"
+            historical=b105af8e09867766d2357afe9a2aa97b81b2ac43
+            test "${GITHUB_ACTIONS:-}" = true
+            test "$current" = "${{ github.event.pull_request.head.sha || github.sha }}"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            git merge-base --is-ancestor "$historical" "$current"
+            restore_current() {
+              rc=$?
+              trap - EXIT
+              git -c core.hooksPath=/dev/null switch --detach "$current" || exit 1
+              test "$(git rev-parse HEAD)" = "$current" || exit 1
+              test -z "$(git status --porcelain --untracked-files=no)" || exit 1
+              exit "$rc"
+            }
+            trap restore_current EXIT
+            git -c core.hooksPath=/dev/null switch --detach "$historical"
+            test "$(git rev-parse HEAD)" = "$historical"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            echo "R105C258_HISTORICAL_TRANSPORT_SHA=$historical"
+            python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r75_private_integration.py -v
+            python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r77_private_https.py -v
+          )
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+          # The current application pool and private HTTPS are still tested below.
           python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r76_https_ci.py -v
-          python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r77_private_https.py -v
           bash -n backend/scripts/frfinance_m18_15_f3b4_r75_ci.sh
           bash backend/scripts/frfinance_m18_15_f3b4_r75_ci.sh
 
@@ -730,7 +755,46 @@ jobs:
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r65_transport_contract.py -v
 
       - name: R74 persistent SSH relay, AGE binding, approval and freshness protocol (CI only)
-        run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r74_persistent_delivery.py -v
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          import pathlib,sys
+          sys.path.insert(0,"backend/scripts")
+          import frfinance_m18_15_f3b4_r74_persistent_delivery as r
+          root=pathlib.Path.cwd()
+          files={n:(root/r.PAYLOAD.get(n,"backend/scripts/"+n)).read_bytes() for n in r.PINS}
+          try:
+              r.checked_files(files)
+          except r.Blocked as exc:
+              assert str(exc)=="R74_STAGE_PIN",str(exc)
+          else:
+              raise AssertionError("historical R74 transport accepted changed application")
+          print("R105C258_R74_CURRENT_REJECTED=PASS")
+          PY
+          (
+            set -euo pipefail
+            current="$(git rev-parse HEAD)"
+            historical=b105af8e09867766d2357afe9a2aa97b81b2ac43
+            test "${GITHUB_ACTIONS:-}" = true
+            test "$current" = "${{ github.event.pull_request.head.sha || github.sha }}"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            git merge-base --is-ancestor "$historical" "$current"
+            restore_current() {
+              rc=$?
+              trap - EXIT
+              git -c core.hooksPath=/dev/null switch --detach "$current" || exit 1
+              test "$(git rev-parse HEAD)" = "$current" || exit 1
+              test -z "$(git status --porcelain --untracked-files=no)" || exit 1
+              exit "$rc"
+            }
+            trap restore_current EXIT
+            git -c core.hooksPath=/dev/null switch --detach "$historical"
+            test "$(git rev-parse HEAD)" = "$historical"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            echo "R105C258_HISTORICAL_TRANSPORT_SHA=$historical"
+            python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r74_persistent_delivery.py -v
+          )
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
 
       - name: R66 real age encrypted three-frame session and isolated adapter tests
         run: python -B -m unittest discover -s backend/tests -p test_m18_15_f3b4_r66_encrypted_session.py -v
