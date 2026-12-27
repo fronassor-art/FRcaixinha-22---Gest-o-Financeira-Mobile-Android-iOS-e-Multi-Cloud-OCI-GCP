@@ -134,6 +134,19 @@ ORACLE_R105C243_REVIEWED_SQL = {
     },
 }
 
+# R105C245: source-only pair tested by PG18 job 161007105786.
+ORACLE_R105C245_PREDECESSOR = "39186d4d4f4e07f77f19b98545c0a1929720a8ed"
+ORACLE_R105C245_REVIEWED_SQL = {
+    "backend/migrations/candidates/r105c244_loan_directory_operational.sql": {
+        "sha256": "2c89563177901cc650bc6d70d8c23ad6bbee3f8df2ac4656affb2629848f86f8",
+        "blob": "13369029ed65f8b2ea74c814efd93983def890f9"
+    },
+    "backend/migrations/candidates/r105c244_loan_directory_operational_rollback.sql": {
+        "sha256": "b88fd59ad039a855492a421d0e677902da8677f12321c15c44673246a78367d6",
+        "blob": "ceb62a6dca1eaadc039f095a53aa02c7e8a92a73"
+    }
+}
+
 ORACLE_MAIN_CI = "Validação da atualização AI Studio"
 ORACLE_POLICY_CI = "FR Finance M40600 guarded Termux source-only sync policy"
 
@@ -243,6 +256,7 @@ def verify_oracle_sql(old, target):
     reviewed = {
         ORACLE_INITIAL_HEAD: ORACLE_REVIEWED_SQL,
         ORACLE_R105C243_PREDECESSOR: ORACLE_R105C243_REVIEWED_SQL,
+        ORACLE_R105C245_PREDECESSOR: ORACLE_R105C245_REVIEWED_SQL,
     }.get(old)
     if reviewed is None:
         raise RuntimeError("M40600_BLOCKED_NEW_SQL_REVIEW")

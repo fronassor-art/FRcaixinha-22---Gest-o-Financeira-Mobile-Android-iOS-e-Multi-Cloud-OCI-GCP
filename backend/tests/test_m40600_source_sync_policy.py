@@ -223,3 +223,42 @@ def test_oracle_missing_source_blocks(monkeypatch):
         match="TARGET_SOURCE"
     ):
         policy.target_source("a" * 40, "missing.py")
+
+
+def test_r105c245_exact_source_pair():
+    from unittest.mock import patch
+    from subprocess import CompletedProcess
+    from unittest import TestCase
+
+    old = "39186d4d4f4e07f77f19b98545c0a1929720a8ed"
+    pins = policy.ORACLE_R105C245_REVIEWED_SQL
+    paths = sorted(pins)
+    assert len(paths) == 2
+    payload = {p: (ROOT / p).read_bytes() for p in paths}
+    blobs = {p: pins[p]["blob"] for p in paths}
+    delta = list(paths)
+
+    def git(*args):
+        if args[0] == "diff":
+            return "\n".join(delta)
+        assert args[0] == "rev-parse"
+        return blobs[args[1].split(":", 1)[1]]
+
+    def read(args, **kwargs):
+        assert args[:2] == ["git", "show"]
+        return CompletedProcess(args, 0, payload[args[2].split(":", 1)[1]])
+
+    check = TestCase().assertRaisesRegex
+    with patch.object(policy, "git", git), patch.object(policy.subprocess, "run", read):
+        policy.verify_oracle_sql(old, "a" * 40)
+        delta.pop()
+        with check(RuntimeError, "SQL_INVENTORY"):
+            policy.verify_oracle_sql(old, "a" * 40)
+        delta.append(paths[1])
+        payload[paths[1]] += b" "
+        with check(RuntimeError, "SQL_HASH"):
+            policy.verify_oracle_sql(old, "a" * 40)
+        payload[paths[1]] = payload[paths[1]][:-1]
+        blobs[paths[0]] = "0" * 40
+        with check(RuntimeError, "SQL_HASH"):
+            policy.verify_oracle_sql(old, "a" * 40)
