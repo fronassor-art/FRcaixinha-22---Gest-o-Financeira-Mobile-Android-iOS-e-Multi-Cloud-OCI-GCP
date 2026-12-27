@@ -330,3 +330,4 @@ def test_r105c265_reviewed_pair_includes_unchanged_forward_sql():
         "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql",
     }
     assert paths["backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql"]["sha256"] == "c5582531caaa97714e8a74dce0fccfd7d29e2d4ce0bc49a22a170728f5fcf298"
+    assert paths["backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql"]["blob"] == "755be89951fbc9a115d4746d2dd386728211520c"

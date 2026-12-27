@@ -164,7 +164,7 @@ ORACLE_R105C264_REVIEWED_SQL = {
 # R105C265: rollback restores predecessor column ACLs removed by PostgreSQL REVOKE.
 ORACLE_R105C265_PREDECESSOR = "c88fc822b6447ae361f35221b85999ffdd75c6a9"
 ORACLE_R105C265_REVIEWED_SQL = {
-    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql": {"sha256": "c5582531caaa97714e8a74dce0fccfd7d29e2d4ce0bc49a22a170728f5fcf298", "blob": "95713522ecba5047eae3500fe6139fc445f37120"},
+    "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql": {"sha256": "c5582531caaa97714e8a74dce0fccfd7d29e2d4ce0bc49a22a170728f5fcf298", "blob": "755be89951fbc9a115d4746d2dd386728211520c"},
 }
 
 ORACLE_MAIN_CI = "Validação da atualização AI Studio"
