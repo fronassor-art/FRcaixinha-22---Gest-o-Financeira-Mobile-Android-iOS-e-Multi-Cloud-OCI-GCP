@@ -6,7 +6,9 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..dependencies import bearer_token, get_current_session, require_tenant_access
-from ..database import get_rls_db_connection
+from ..v23_loan_directory_read import read_loan_directory
+from ..v23_transaction import V23ReadTransaction
+from .loans import loan_simulation_connection
 from .product_v23 import (
     PrivateProductRoute, _financial_workspace, read_only_transaction, readback_payload,
 )
@@ -99,26 +101,41 @@ async def contribution_quote(
     }
 
 
+async def _projected_loan(conn, request, tenant, loan, session):
+    # The R105C244 projection authenticates the actor and returns only the
+    # loans visible in that tenant. Never fall back to table SQL on rejection.
+    pairs = await read_loan_directory(conn, bearer_token(request), tenant, session)
+    return next((pair for pair in pairs if pair[0]["id"] == loan), None)
+
+
 @router.get("/loans/{loan_id}/installments/{installment_id}/quote")
 async def installment_quote(
     tenant_id: str, loan_id: str, installment_id: str,
     session=Depends(get_current_session),
-    conn=Depends(get_rls_db_connection),
+    conn=Depends(loan_simulation_connection),
+    request: Request = None,
 ):
     scope(tenant_id, session)
-    row = await conn.fetchrow(
-        "SELECT i.id,i.installment_number,i.due_date,i.status,"
-        "i.interest_due,i.principal_due,i.paid_interest,i.paid_principal,"
-        "m.user_id FROM loan_installments i "
-        "JOIN loans l ON l.id=i.loan_id "
-        "JOIN memberships m ON m.id=l.borrower_membership_id "
-        "WHERE i.tenant_id=$1 AND i.loan_id=$2 AND i.id=$3",
-        identifier(tenant_id), identifier(loan_id), identifier(installment_id),
+    tenant, loan, installment = (
+        identifier(tenant_id), identifier(loan_id), identifier(installment_id)
     )
+    if isinstance(conn, V23ReadTransaction):
+        pair = await _projected_loan(conn, request, tenant, loan, session)
+        row = next((item for item in pair[1] if item["id"] == installment), None) if pair else None
+    else:
+        row = await conn.fetchrow(
+            "SELECT i.id,i.installment_number,i.due_date,i.status,"
+            "i.interest_due,i.principal_due,i.paid_interest,i.paid_principal,"
+            "m.user_id FROM loan_installments i "
+            "JOIN loans l ON l.id=i.loan_id "
+            "JOIN memberships m ON m.id=l.borrower_membership_id "
+            "WHERE i.tenant_id=$1 AND i.loan_id=$2 AND i.id=$3",
+            tenant, loan, installment,
+        )
+        if row is not None and session.role == "TENANT_MEMBER" and str(row["user_id"]) != session.user_id:
+            raise HTTPException(403, "Empréstimo de outro membro")
     if row is None:
         raise HTTPException(404, "Parcela não encontrada")
-    if session.role == "TENANT_MEMBER" and str(row["user_id"]) != session.user_id:
-        raise HTTPException(403, "Empréstimo de outro membro")
     interest = cents(row["interest_due"]) - cents(row["paid_interest"])
     principal = cents(row["principal_due"]) - cents(row["paid_principal"])
     if min(interest, principal) < 0:
@@ -142,19 +159,25 @@ async def installment_quote(
 async def payout_preview(
     tenant_id: str, loan_id: str,
     session=Depends(get_current_session),
-    conn=Depends(get_rls_db_connection),
+    conn=Depends(loan_simulation_connection),
+    request: Request = None,
 ):
     scope(tenant_id, session)
-    row = await conn.fetchrow(
-        "SELECT l.id,l.principal,l.status,m.user_id FROM loans l "
-        "JOIN memberships m ON m.id=l.borrower_membership_id "
-        "WHERE l.tenant_id=$1 AND l.id=$2",
-        identifier(tenant_id), identifier(loan_id),
-    )
+    tenant, loan = identifier(tenant_id), identifier(loan_id)
+    if isinstance(conn, V23ReadTransaction):
+        pair = await _projected_loan(conn, request, tenant, loan, session)
+        row = pair[0] if pair else None
+    else:
+        row = await conn.fetchrow(
+            "SELECT l.id,l.principal,l.status,m.user_id FROM loans l "
+            "JOIN memberships m ON m.id=l.borrower_membership_id "
+            "WHERE l.tenant_id=$1 AND l.id=$2",
+            tenant, loan,
+        )
+        if row is not None and session.role == "TENANT_MEMBER" and str(row["user_id"]) != session.user_id:
+            raise HTTPException(403, "Crédito de outro membro")
     if row is None:
         raise HTTPException(404, "Empréstimo não encontrado")
-    if session.role == "TENANT_MEMBER" and str(row["user_id"]) != session.user_id:
-        raise HTTPException(403, "Crédito de outro membro")
     return {
         "loan_id": str(row["id"]), "status": str(row["status"]),
         "principal_cents": cents(row["principal"]),

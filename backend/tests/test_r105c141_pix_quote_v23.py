@@ -120,3 +120,122 @@ async def test_contribution_quote_rejects_other_tenant_before_sql():
         )
     assert exc.value.status_code == 403
     assert not conn.calls
+
+
+# R105C250 — the existing loan projection also serves the two Pix read previews.
+from app.routers.pix_automation import installment_quote, payout_preview
+from app.v23_loan_directory_read import STATEMENT as LOAN_DIRECTORY_STATEMENT
+from app.v23_transaction import V23ReadTransaction
+
+
+class ReadOnlyLoanDirectory(V23ReadTransaction):
+    def __init__(self, payload):
+        super().__init__()
+        self.payload = payload
+        self.calls = []
+
+    async def fetchrow(self, sql, *args):
+        self.calls.append((sql, args))
+        assert sql == LOAN_DIRECTORY_STATEMENT
+        return {"payload": json.dumps(self.payload)}
+
+
+def _loan_fixture(role="TENANT_MEMBER"):
+    tenant, user, cycle, member, loan, installment = (
+        uuid.uuid4() for _ in range(6)
+    )
+    payload = {
+        "source": "POSTGRESQL_RLS", "tenant_id": str(tenant),
+        "user_id": str(user), "role": role,
+        "loans": [{
+            "id": str(loan), "tenant_id": str(tenant),
+            "cycle_id": str(cycle), "borrower_membership_id": str(member),
+            "borrower_name": "Synthetic", "is_admin_loan": False,
+            "principal": "100.00", "monthly_rate": "0.20",
+            "term_months": 1, "monthly_payment": "120.00",
+            "last_payment": "120.00", "total_interest": "20.00",
+            "status": "DESEMBOLSADO", "created_at": "2026-12-01T12:00:00Z",
+            "disbursed_at": "2026-12-01T12:00:00Z",
+        }],
+        "installments": [{
+            "id": str(installment), "tenant_id": str(tenant),
+            "loan_id": str(loan), "installment_number": 1,
+            "due_date": "2027-01-10", "principal_due": "100.00",
+            "interest_due": "20.00", "total_due": "120.00",
+            "paid_principal": "10.00", "paid_interest": "5.00",
+            "paid_mora": "0.00", "paid_fine": "0.00", "status": "PARCIAL",
+        }],
+    }
+    session = AuthenticatedSession(str(user), role, str(tenant),
+                                   "member@example.invalid", "Synthetic", False)
+    return tenant, loan, installment, session, payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["TENANT_MEMBER", "TENANT_ADMIN"])
+async def test_pix_loan_previews_reuse_attested_directory(role):
+    tenant, loan, installment, session, payload = _loan_fixture(role)
+    conn = ReadOnlyLoanDirectory(payload)
+    result = await installment_quote(
+        str(tenant), str(loan), str(installment), session, conn, _request()
+    )
+    assert result == {
+        "obligation_kind": "LOAN_INSTALLMENT", "obligation_id": str(installment),
+        "loan_id": str(loan), "installment_number": 1, "due_date": "2027-01-10",
+        "payment_status": "PARCIAL", "interest_open_cents": 1500,
+        "principal_open_cents": 9000, "base_open_cents": 10500,
+        "pix_payable": False, "bank_reconciled": False,
+    }
+    assert conn.calls == [(LOAN_DIRECTORY_STATEMENT, ("a" * 40, tenant))]
+    conn = ReadOnlyLoanDirectory(payload)
+    result = await payout_preview(str(tenant), str(loan), session, conn, _request())
+    assert result == {
+        "loan_id": str(loan), "status": "DESEMBOLSADO", "principal_cents": 10000,
+        "destination_registered": False, "destination_masked": None,
+        "reservation_confirmed": False, "pix_out_available": False,
+        "external_transfer_confirmed": False,
+    }
+    assert conn.calls == [(LOAN_DIRECTORY_STATEMENT, ("a" * 40, tenant))]
+
+
+@pytest.mark.asyncio
+async def test_pix_loan_previews_deny_hidden_loan_and_wrong_tenant():
+    tenant, loan, installment, session, payload = _loan_fixture()
+    conn = ReadOnlyLoanDirectory(payload)
+    with pytest.raises(HTTPException) as exc:
+        await installment_quote(str(tenant), str(uuid.uuid4()), str(installment),
+                                session, conn, _request())
+    assert exc.value.status_code == 404
+    assert len(conn.calls) == 1
+    conn = ReadOnlyLoanDirectory(payload)
+    with pytest.raises(HTTPException) as exc:
+        await payout_preview(str(uuid.uuid4()), str(loan), session, conn, _request())
+    assert exc.value.status_code == 403
+    assert not conn.calls
+
+
+@pytest.mark.asyncio
+async def test_pix_loan_previews_fail_closed_on_bad_projection_and_overpayment():
+    tenant, loan, installment, session, payload = _loan_fixture()
+    payload["installments"][0]["paid_interest"] = "21.00"
+    conn = ReadOnlyLoanDirectory(payload)
+    with pytest.raises(HTTPException) as exc:
+        await installment_quote(str(tenant), str(loan), str(installment),
+                                session, conn, _request())
+    assert exc.value.status_code == 503
+    assert len(conn.calls) == 1
+    payload["user_id"] = str(uuid.uuid4())
+    conn = ReadOnlyLoanDirectory(payload)
+    with pytest.raises(HTTPException) as exc:
+        await payout_preview(str(tenant), str(loan), session, conn, _request())
+    assert exc.value.status_code == 503
+    assert len(conn.calls) == 1
+
+
+def test_pix_loan_routes_use_existing_opt_in_dependency():
+    from app.routers.loans import loan_simulation_connection
+    from app.routers.pix_automation import router
+
+    for endpoint in (installment_quote, payout_preview):
+        route = next(r for r in router.routes if r.endpoint is endpoint)
+        assert any(d.call is loan_simulation_connection for d in route.dependant.dependencies)
