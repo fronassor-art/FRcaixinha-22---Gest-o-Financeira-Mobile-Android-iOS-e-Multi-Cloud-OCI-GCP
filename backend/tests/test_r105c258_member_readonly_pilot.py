@@ -59,6 +59,58 @@ def test_bad_configuration_fails_closed(name, value):
     assert not pilot_request_allowed("POST", "/api/v1/auth/login", env)
     assert pilot_request_allowed("GET", "/api/health", env)
 
+
+def staging_env():
+    # Exercise the existing staging gate rather than inventing a parallel
+    # profile. All credentials below are synthetic and distinct.
+    from backend.app.staging_auth_gate import _REQUIRED
+    env = {**ENV, **_REQUIRED, "APP_URL": "https://api.frfinance.com.br",
+           "AUTH_SECRET": "synthetic-auth-signing-key-0123456789",
+           "AUTH_RATE_LIMIT_HMAC_KEY": "synthetic-rate-limit-key-9876543210"}
+    for key, role in (("DATABASE_URL", "frc_ai_app"),
+                      ("AUTH_DATABASE_URL", "frc_ai_auth"),
+                      ("AUTH_VERIFIER_DATABASE_URL", "frc_ai_verifier")):
+        env[key] = ("postgresql://" + role + ":fixture-password-" + role
+                    + "@127.0.0.1:5433/frcaixinha_aistudio_dev?sslmode=verify-full")
+    return env
+
+
+def test_staging_auth_and_member_pilot_use_same_disabled_flags():
+    from backend.app.staging_auth_gate import require_staging_auth
+    env = staging_env()
+    auth = require_staging_auth(env, env["DATABASE_URL"])
+    assert auth.auth_dsn == env["AUTH_DATABASE_URL"]
+    assert auth.verifier_dsn == env["AUTH_VERIFIER_DATABASE_URL"]
+    assert pilot_request_allowed("POST", "/api/v1/auth/login", env)
+    assert pilot_request_allowed("GET", T + "/dashboard", env)
+    assert not pilot_request_allowed("POST", T + "/loans/request", env)
+    assert not pilot_request_allowed("POST", "/api/v1/webhooks/orders", env)
+
+
+@pytest.mark.parametrize("name,value", [
+    ("FR_FINANCE_PIX_REAL", "1"),
+    ("FR_FINANCE_PIX_REAL", "ON"),
+    ("FR_FINANCE_PIX_REAL", "OFF"),
+    ("FR_FINANCE_REAL_USER_ACTIVATION", "1"),
+    ("FR_FINANCE_REAL_USER_ACTIVATION", "ON"),
+    ("FR_FINANCE_REAL_USER_ACTIVATION", "OFF"),
+    ("FR_FINANCE_REAL_USER_ACTIVATION", None),
+    ("PIX_REAL", "0"),
+    ("FR_FINANCE_REAL_PAYMENTS", "0"),
+])
+def test_staging_pilot_rejects_noncanonical_financial_flags(name, value):
+    from backend.app.staging_auth_gate import StagingAuthBlocked, require_staging_auth
+    env = staging_env()
+    if value is None:
+        env.pop(name)
+    else:
+        env[name] = value
+    with pytest.raises(StagingAuthBlocked):
+        require_staging_auth(env, env["DATABASE_URL"])
+    assert not pilot_request_allowed("POST", "/api/v1/auth/login", env)
+    assert not pilot_request_allowed("GET", T + "/dashboard", env)
+    assert pilot_request_allowed("GET", "/api/health", env)
+
 def test_default_does_not_change_predecessor():
     assert not pilot_active({})
     assert pilot_request_allowed("POST", T + "/loans/request", {})

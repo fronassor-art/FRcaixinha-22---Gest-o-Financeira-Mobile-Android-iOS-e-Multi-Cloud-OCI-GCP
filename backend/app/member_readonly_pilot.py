@@ -8,9 +8,12 @@ import re
 _MODE = "FRFINANCE_MEMBER_READONLY_PILOT"
 _FLAGS = (
     "PIX_REAL", "PAGAMENTOS_REAIS", "ATIVACAO_REAL",
-    "FR_FINANCE_PIX_REAL", "FR_FINANCE_REAL_PAYMENTS",
-    "FR_FINANCE_REAL_USER_ACTIVATION",
+    "FR_FINANCE_REAL_PAYMENTS",
 )
+# Staging authentication requires these two legacy binary indicators to be
+# exactly "0", while the original consultation-only development profile
+# uses "OFF". Both are disabled encodings; never accept an enabled value.
+_BINARY_FLAGS = ("FR_FINANCE_PIX_REAL", "FR_FINANCE_REAL_USER_ACTIVATION")
 _UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 _YEAR = r"[0-9]{4}"
 _AUTH_GET = frozenset(("/status", "/me", "/contexts", "/sessions"))
@@ -46,6 +49,8 @@ def pilot_configured(env):
         and env.get("ENVIRONMENT") in ("sandbox-development", "staging", "development")
         and env.get("FRCAIXINHA_TEST_AUTH") in (None, "", "0", "OFF")
         and all(env.get(name) == "OFF" for name in _FLAGS)
+        and all(env.get(name) == ("0" if env.get("ENVIRONMENT") == "staging" else "OFF")
+                for name in _BINARY_FLAGS)
     )
 
 
