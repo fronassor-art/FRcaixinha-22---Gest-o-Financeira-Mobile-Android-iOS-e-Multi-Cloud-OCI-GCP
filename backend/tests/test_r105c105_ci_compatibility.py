@@ -231,3 +231,63 @@ def test_r105c238_owner_acl_closed_inventory(drift, monkeypatch):
         monkeypatch.setitem(plan.R105C238_OWNER_ACL_CANDIDATES, path, "0" * 64)
     with pytest.raises(plan.PlanDenied, match="M42540_R105C238"):
         plan.r105c238_owner_acl_inventory(ROOT, tracked)
+
+
+@pytest.mark.parametrize("drift", ["none", "missing", "extra", "hash", "blob", "predecessor"])
+def test_r105c243_source_sync_exact_review_scope(drift, monkeypatch):
+    from backend.scripts import frfinance_m40600_source_sync_only as sync
+    from types import SimpleNamespace
+
+    reviewed = sync.ORACLE_R105C243_REVIEWED_SQL
+    assert len(reviewed) == 4
+    expected_paths = set(reviewed)
+    assert expected_paths == {
+        "backend/migrations/candidates/r105c238_owner_read_columns.sql",
+        "backend/migrations/candidates/r105c238_owner_read_columns_rollback.sql",
+        "backend/migrations/candidates/r105c242_member_loan_read_operational.sql",
+        "backend/migrations/candidates/r105c242_member_loan_read_operational_rollback.sql",
+    }
+    data = {path: (ROOT / path).read_bytes() for path in expected_paths}
+    for path, raw in data.items():
+        assert sha256(raw).hexdigest() == reviewed[path]["sha256"]
+        assert blob(raw) == reviewed[path]["blob"]
+    paths = sorted(expected_paths)
+    changed = paths[0]
+    old = sync.ORACLE_R105C243_PREDECESSOR
+    assert old == "87375e99c3cf8ba3c84734a52961a4903863343a"
+    target = "f" * 40
+    if drift == "missing":
+        paths.pop()
+    elif drift == "extra":
+        paths.append("backend/migrations/candidates/unreviewed.sql")
+    elif drift == "predecessor":
+        old = "e" * 40
+
+    def fake_git(*args):
+        if args[0] == "diff":
+            assert args[-2:] == (old, target)
+            return "\n".join(paths + ["backend/scripts/frfinance_m40600_source_sync_only.py"])
+        assert args[0] == "rev-parse"
+        path = args[1].split(":", 1)[1]
+        return "0" * 40 if drift == "blob" and path == changed else blob(data[path])
+
+    def fake_run(args, **kwargs):
+        assert args[:2] == ["git", "show"]
+        path = args[2].split(":", 1)[1]
+        raw = data[path] + b"\n" if drift == "hash" and path == changed else data[path]
+        return SimpleNamespace(returncode=0, stdout=raw)
+
+    monkeypatch.setattr(sync, "git", fake_git)
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    if drift == "none":
+        sync.verify_oracle_sql(old, target)
+    else:
+        expected = {
+            "missing": "M40600_BLOCKED_SQL_INVENTORY",
+            "extra": "M40600_BLOCKED_SQL_INVENTORY",
+            "hash": "M40600_BLOCKED_SQL_HASH",
+            "blob": "M40600_BLOCKED_SQL_HASH",
+            "predecessor": "M40600_BLOCKED_NEW_SQL_REVIEW",
+        }
+        with pytest.raises(RuntimeError, match=expected[drift]):
+            sync.verify_oracle_sql(old, target)
