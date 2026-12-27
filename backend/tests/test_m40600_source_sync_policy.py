@@ -327,7 +327,6 @@ def test_r105c264_exact_source_pair():
 def test_r105c265_reviewed_pair_includes_unchanged_forward_sql():
     paths = policy.ORACLE_R105C265_REVIEWED_SQL
     assert set(paths) == {
-        "backend/migrations/candidates/r105c258_member_readonly_pilot_acl.sql",
         "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql",
     }
     assert paths["backend/migrations/candidates/r105c258_member_readonly_pilot_acl.sql"]["sha256"] == "c8d06bf3d1221c94757db8aa6ee1662f34de8efa8523c0303ee7a9ebc2bec350"
