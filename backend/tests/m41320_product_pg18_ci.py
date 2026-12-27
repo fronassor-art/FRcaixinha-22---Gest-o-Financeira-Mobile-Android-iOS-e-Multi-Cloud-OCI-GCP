@@ -2175,6 +2175,19 @@ async def main():
                     lambda: owner.execute("GRANT EXECUTE ON FUNCTION " + sigs + " TO frcaixinha_pg18_app"),
                     cleanup_failures,
                 )
+                # M42915 temporarily restored the legacy user-column read for
+                # its consumer checks. Remove that fixture-only grant before
+                # R105C102's inverse preflight, which requires a fully cut-over
+                # app ACL; the inverse then restores the exact saved prestate.
+                if grant_ok:
+                    grant_ok = await _run_cleanup_step(
+                        "r105c102_remove_temporary_user_column_read",
+                        lambda: owner.execute(
+                            "REVOKE SELECT(id,full_name) ON public.users "
+                            "FROM frcaixinha_app_role"
+                        ),
+                        cleanup_failures,
+                    )
                 rollback_executed = False
                 if grant_ok:
                     rollback_executed = await _run_cleanup_step(
