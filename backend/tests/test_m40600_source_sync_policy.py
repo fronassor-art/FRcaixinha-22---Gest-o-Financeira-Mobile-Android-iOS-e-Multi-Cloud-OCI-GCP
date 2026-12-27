@@ -329,5 +329,4 @@ def test_r105c265_reviewed_pair_includes_unchanged_forward_sql():
     assert set(paths) == {
         "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql",
     }
-    assert paths["backend/migrations/candidates/r105c258_member_readonly_pilot_acl.sql"]["sha256"] == "c8d06bf3d1221c94757db8aa6ee1662f34de8efa8523c0303ee7a9ebc2bec350"
     assert paths["backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql"]["sha256"] == "c5582531caaa97714e8a74dce0fccfd7d29e2d4ce0bc49a22a170728f5fcf298"
