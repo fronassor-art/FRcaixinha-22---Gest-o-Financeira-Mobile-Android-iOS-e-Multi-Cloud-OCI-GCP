@@ -1650,11 +1650,25 @@ async def main():
                     WHERE p.polrelid='public.policies'::regclass
                     ORDER BY p.polname
                 """))
+            async def c231_policy_target_acl():
+                return tuple(tuple(row.values()) for row in await owner.fetch("""
+                    SELECT grantee_role.rolname::text AS grantee,
+                           a.privilege_type::text AS privilege,
+                           a.is_grantable
+                    FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                    CROSS JOIN LATERAL pg_catalog.aclexplode(
+                      CASE WHEN c.relacl IS NULL
+                           THEN pg_catalog.acldefault('r',c.relowner)
+                           ELSE c.relacl END) a
+                    JOIN pg_catalog.pg_roles grantee_role ON grantee_role.oid=a.grantee
+                    WHERE n.nspname='public' AND c.relname='policies'
+                      AND grantee_role.rolname IN ('frcaixinha_app_role','frcaixinha_pg18_app')
+                    ORDER BY grantee_role.rolname,a.privilege_type
+                """))
             c231_policy_acl_before = await c231_policy_acl_receipt()
             c231_policy_policies_before = await c231_policy_policy_receipt()
-            c231_policy_app_select = await owner.fetchval(
-                "SELECT has_table_privilege('frcaixinha_app_role','public.policies','SELECT')"
-            )
+            c231_policy_target_acl_before = await c231_policy_target_acl()
             c231_policy_owner_select = await owner.fetchval(
                 "SELECT has_table_privilege('frcaixinha_pg18_v23_owner_ci','public.policies','SELECT')"
             )
@@ -1667,26 +1681,38 @@ async def main():
                       AND coalesce(pg_catalog.pg_get_expr(p.polqual,p.polrelid),'true') IN ('true','(true)')
                 )
             """)
-            c231_policy_app_select_added = False
+            c231_policy_app_cutover_added = False
             c231_policy_owner_select_added = False
             c231_policy_owner_policy_added = False
             async def c231_restore_policy_prestate():
-                nonlocal c231_policy_app_select_added,c231_policy_owner_select_added,c231_policy_owner_policy_added
+                nonlocal c231_policy_app_cutover_added,c231_policy_owner_select_added,c231_policy_owner_policy_added
                 if c231_policy_owner_policy_added:
                     await owner.execute("DROP POLICY fr_v23_owner_read_policies ON public.policies")
                     c231_policy_owner_policy_added = False
                 if c231_policy_owner_select_added:
                     await owner.execute("REVOKE SELECT ON public.policies FROM frcaixinha_pg18_v23_owner_ci")
                     c231_policy_owner_select_added = False
-                if c231_policy_app_select_added:
-                    await owner.execute("GRANT SELECT ON public.policies TO frcaixinha_app_role")
-                    c231_policy_app_select_added = False
+                if c231_policy_app_cutover_added:
+                    allowed_grantees = {"frcaixinha_app_role", "frcaixinha_pg18_app"}
+                    allowed_privileges = {"SELECT", "INSERT", "UPDATE", "DELETE"}
+                    for grantee, privilege, is_grantable in c231_policy_target_acl_before:
+                        assert grantee in allowed_grantees and privilege in allowed_privileges
+                        grant_option = " WITH GRANT OPTION" if is_grantable else ""
+                        await owner.execute(
+                            f"GRANT {privilege} ON public.policies TO {grantee}{grant_option}"
+                        )
+                    c231_policy_app_cutover_added = False
                 assert await c231_policy_acl_receipt() == c231_policy_acl_before, "R105C231_POLICY_ACL_RESTORE_DRIFT"
                 assert await c231_policy_policy_receipt() == c231_policy_policies_before, "R105C231_POLICY_POLICY_RESTORE_DRIFT"
             try:
-                if c231_policy_app_select:
-                    await owner.execute("REVOKE SELECT ON public.policies FROM frcaixinha_app_role")
-                    c231_policy_app_select_added = True
+                # Model the already-defined R105C138 policies cutover in this
+                # disposable predecessor: remove all four legacy app grants,
+                # while retaining the exact direct ACL receipt for rollback.
+                await owner.execute(
+                    "REVOKE SELECT,INSERT,UPDATE,DELETE ON public.policies "
+                    "FROM frcaixinha_app_role,frcaixinha_pg18_app"
+                )
+                c231_policy_app_cutover_added = True
                 if not c231_policy_owner_select:
                     await owner.execute("GRANT SELECT ON public.policies TO frcaixinha_pg18_v23_owner_ci")
                     c231_policy_owner_select_added = True
