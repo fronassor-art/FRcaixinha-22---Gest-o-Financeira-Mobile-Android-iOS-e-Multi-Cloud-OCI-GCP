@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install pytest==8.3.4
+      - run: python -m pip install pytest==8.3.4 pydantic==2.10.6
       - run: python -B -m pytest -q -p no:cacheprovider backend/tests/test_m40600_source_sync_policy.py backend/tests/test_r105c258_member_readonly_pilot.py
       - name: R105C264 PG18 parser and wrong identity rejection (disposable only)
         run: |
