@@ -69,7 +69,7 @@ def test_only_three_candidate_sql_are_classified_without_historical_registry_cha
     if all(tree_blobs[path] == tracked[path] for path in plan.CANDIDATE_SQL):
         dossier = plan.build_plan(head)
         assert dossier["candidate_sql"] == rows
-        assert dossier["operational_candidates"] == (operational + plan.r105c175_inventory(ROOT, tree_blobs) + plan.r105c208_operational_inventory(ROOT, tree_blobs) + plan.r105c231_operational_inventory(ROOT, tree_blobs))
+        assert dossier["operational_candidates"] == (operational + plan.r105c175_inventory(ROOT, tree_blobs) + plan.r105c208_operational_inventory(ROOT, tree_blobs) + plan.r105c231_operational_inventory(ROOT, tree_blobs) + plan.r105c238_owner_acl_inventory(ROOT, tree_blobs))
         assert dossier["production"] == "BLOCKED"
         assert dossier["migrations_authorized"] is False
     else:
@@ -212,3 +212,22 @@ def test_r105c208_inventory_rejects_drift(drift, monkeypatch):
 
     with pytest.raises(plan.PlanDenied, match="M42540_R105C208"):
         plan.r105c208_ci_inventory(ROOT, tracked)
+
+
+@pytest.mark.parametrize("drift", ["missing", "blob", "hash"])
+def test_r105c238_owner_acl_closed_inventory(drift, monkeypatch):
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    tracked = plan.tracked_blobs(ROOT, head)
+    rows = plan.r105c238_owner_acl_inventory(ROOT, tracked)
+    assert len(rows) == 2
+    assert all(row["apply_authorized"] is False for row in rows)
+    assert all(row["application"] == "OWNER_AUTHORIZATION_REQUIRED" for row in rows)
+    path = next(iter(plan.R105C238_OWNER_ACL_CANDIDATES))
+    if drift == "missing":
+        tracked.pop(path)
+    elif drift == "blob":
+        tracked[path] = "a" * 40
+    else:
+        monkeypatch.setitem(plan.R105C238_OWNER_ACL_CANDIDATES, path, "0" * 64)
+    with pytest.raises(plan.PlanDenied, match="M42540_R105C238"):
+        plan.r105c238_owner_acl_inventory(ROOT, tracked)

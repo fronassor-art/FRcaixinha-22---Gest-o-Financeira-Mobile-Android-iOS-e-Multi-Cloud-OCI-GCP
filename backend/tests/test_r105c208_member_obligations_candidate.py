@@ -104,3 +104,32 @@ def test_operational_variant_preserves_ci_candidate_and_exact_inverse():
     assert "R105C208_OPERATIONAL_ROLLBACK_PRESTATE" in OPERATIONAL_ROLLBACK
     assert "REVOKE ALL ON FUNCTION" in OPERATIONAL_ROLLBACK
     assert OPERATIONAL_ROLLBACK.rstrip().endswith("COMMIT;")
+
+
+R238_FORWARD = (BASE / "r105c238_owner_read_columns.sql").read_text()
+R238_REVERSE = (BASE / "r105c238_owner_read_columns_rollback.sql").read_text()
+
+
+def test_r105c238_reconciles_only_missing_owner_columns():
+    assert "GRANT SELECT (%I) ON public.%I TO frc_ai_v23_owner" in R238_FORWARD
+    assert "REVOKE SELECT (%I) ON public.%I FROM frc_ai_v23_owner" in R238_REVERSE
+    assert "REVOKE SELECT" not in R238_FORWARD
+    assert "GRANT SELECT" not in R238_REVERSE
+    assert "CREATE POLICY" in R238_FORWARD and "DROP POLICY" in R238_REVERSE
+    matrix = lambda sql: sql.split("FROM (VALUES", 1)[1].split("AS matrix", 1)[0]
+    assert matrix(R238_FORWARD) == matrix(R238_REVERSE)
+    assert "('loan_installments',ARRAY[" in matrix(R238_FORWARD)
+    assert "('contributions',ARRAY['paid_at']" in matrix(R238_FORWARD)
+    assert "('policies'," not in matrix(R238_FORWARD)
+    for sql in (R238_FORWARD, R238_REVERSE):
+        assert "R105C238_IDENTITY_BOUNDARY" in sql
+        assert "R105C238_COLUMN_PRESTATE" in sql
+        assert "R105C238_COLUMN_POSTSTATE" in sql
+        assert "R105C238_DEPENDENT_PROJECTION_PRESENT" in sql
+        assert "R105C238_RESTRICTIVE_POLICY" in sql
+        assert "frfinance.m41320_ci',true) IS NOT NULL" in sql
+        assert "inet_server_addr() IS NOT NULL" in sql
+        assert "TO frc_ai_app" not in sql and "FROM frc_ai_app" not in sql
+        assert "TO frcaixinha_app_role" not in sql and "FROM frcaixinha_app_role" not in sql
+        assert "INSERT INTO" not in sql and "UPDATE public." not in sql
+        assert sql.rstrip().endswith("COMMIT;")
