@@ -12,7 +12,7 @@ from enum import Enum
 from uuid import UUID
 
 CONTRACT = "AI_STUDIO_M3100_PROVIDER_ACCOUNT_ROLE_CONTRACT_V1"
-_MP_ID = re.compile(r"[0-9]{1,40}\Z")
+_MP_ID = re.compile(r"[1-9][0-9]{0,39}\Z")
 USER_ROLES = frozenset({"MASTER", "TENANT_ADMIN", "TENANT_MEMBER"})
 
 
@@ -53,12 +53,58 @@ class AccountAccessReview:
     bank_reconciled: bool = False
 
 
+def _require_segregated_registry(
+    binding: MercadoPagoAccountBinding,
+    registry: tuple[MercadoPagoAccountBinding, ...] | None,
+) -> None:
+    """Review current server-side assignments, not a client-supplied list.
+
+    A production review must include the selected binding in the registry.
+    Inactive or revoked assignments still reserve their scope until reviewed.
+    Historical transaction/consent evidence is retained outside this snapshot.
+    This pure check does not attest registry completeness or create a binding.
+    """
+    if registry is None:
+        if binding.environment == "PRODUCAO":
+            raise AccountScopeRejected("Conta externa nao autorizada")
+        return
+    if type(registry) is not tuple or not registry:
+        raise AccountScopeRejected("Conta externa nao autorizada")
+    seen = set()
+    selected = 0
+    for entry in registry:
+        if (type(entry) is not MercadoPagoAccountBinding
+                or type(entry.provider_account_id) is not str
+                or not _MP_ID.fullmatch(entry.provider_account_id)
+                or type(entry.purpose) is not AccountPurpose
+                or type(entry.environment) is not str
+                or entry.environment not in ("DEMO", "HOMOLOGACAO", "PRODUCAO")
+                or entry.source != "SERVER_SIDE_BINDING_METADATA"
+                or type(entry.connection_active) is not bool
+                or type(entry.oauth_consent_valid) is not bool
+                or type(entry.verified_owner) is not bool
+                or (entry.purpose is AccountPurpose.PLATFORM_LICENSE
+                    and entry.tenant_id is not None)
+                or (entry.purpose is AccountPurpose.TENANT_FINANCIAL
+                    and type(entry.tenant_id) is not UUID)):
+            raise AccountScopeRejected("Conta externa nao autorizada")
+        key = (entry.environment, entry.provider_account_id)
+        if key in seen:
+            raise AccountScopeRejected("Conta externa nao autorizada")
+        seen.add(key)
+        if entry == binding:
+            selected += 1
+    if selected != 1:
+        raise AccountScopeRejected("Conta externa nao autorizada")
+
+
 def review_provider_account_access(
     *, binding: MercadoPagoAccountBinding,
     current_role: str,
     active_tenant_id: UUID | None,
     requested_purpose: AccountPurpose,
     requested_environment: str,
+    registry: tuple[MercadoPagoAccountBinding, ...] | None = None,
 ) -> AccountAccessReview:
     """Strong role/tenant/purpose separation before future authenticated GET.
 
@@ -88,6 +134,7 @@ def review_provider_account_access(
                 or type(binding.tenant_id) is not UUID
                 or active_tenant_id != binding.tenant_id):
             raise AccountScopeRejected("Conta externa nao autorizada")
+    _require_segregated_registry(binding, registry)
     return AccountAccessReview(
         account_purpose=binding.purpose,
         provider_account_id=binding.provider_account_id,

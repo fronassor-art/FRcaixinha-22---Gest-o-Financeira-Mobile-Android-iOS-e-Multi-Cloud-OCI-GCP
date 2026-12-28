@@ -1,6 +1,7 @@
 """M3100: no SELLER role, immutable business scope for MP connections."""
 from dataclasses import replace
 from uuid import UUID
+import unittest
 
 import pytest
 from fastapi.testclient import TestClient
@@ -108,3 +109,92 @@ def test_no_role_added_to_fastapi_routes():
     assert d["provider_account_is_technical_identifier"] is True
     assert d["mercado_pago_real_connected"] is False
     assert d["real_payments_enabled"] is False
+
+
+# R105C310: a production account cannot simultaneously be assigned to Master
+# and a tenant, nor be reused across two tenants. No financial effect here.
+class TestR105C310ProviderSegregation(unittest.TestCase):
+    def setUp(self):
+        self.a = replace(account(), environment="PRODUCAO")
+        self.master = replace(account(platform=True), environment="PRODUCAO")
+
+    def check(self, registry, **kwargs):
+        opts = dict(binding=self.a, requested_environment="PRODUCAO",
+                    registry=registry)
+        opts.update(kwargs)
+        return review(**opts)
+
+    def test_requires_registry_for_production(self):
+        with self.assertRaises(AccountScopeRejected):
+            self.check(None)
+
+    def test_separate_accounts_allow_read_review_only(self):
+        result = self.check((self.a, self.master))
+        self.assertTrue(result.allowed_to_query_provider)
+        self.assertFalse(result.real_financial_operation_authorized)
+        self.assertFalse(result.ledger_written)
+        self.assertFalse(result.bank_reconciled)
+
+    def test_master_separate_account_has_no_financial_authorization(self):
+        result = self.check((self.master, self.a), binding=self.master,
+                            current_role="MASTER", active_tenant_id=None,
+                            requested_purpose=AccountPurpose.PLATFORM_LICENSE)
+        self.assertFalse(result.real_financial_operation_authorized)
+
+    def test_master_and_tenant_same_seller_denied_both_directions(self):
+        conflict = replace(self.master, provider_account_id=self.a.provider_account_id)
+        registry = (self.a, conflict)
+        with self.assertRaises(AccountScopeRejected):
+            self.check(registry)
+        with self.assertRaises(AccountScopeRejected):
+            self.check(registry, binding=conflict, current_role="MASTER",
+                       active_tenant_id=None,
+                       requested_purpose=AccountPurpose.PLATFORM_LICENSE)
+
+    def test_two_tenants_same_seller_denied(self):
+        other = replace(self.a, tenant_id=T2)
+        with self.assertRaises(AccountScopeRejected):
+            self.check((self.a, other))
+        with self.assertRaises(AccountScopeRejected):
+            self.check((self.a, other), binding=other, active_tenant_id=T2)
+
+    def test_revoked_assignment_does_not_release_seller_scope(self):
+        other = replace(self.master, provider_account_id=self.a.provider_account_id,
+                        connection_active=False, oauth_consent_valid=False)
+        with self.assertRaises(AccountScopeRejected):
+            self.check((self.a, other))
+
+    def test_duplicate_binding_denied(self):
+        with self.assertRaises(AccountScopeRejected):
+            self.check((self.a, self.a))
+
+    def test_missing_empty_or_malformed_registry_denied(self):
+        for registry in ((), (self.master,), [self.a], (self.a, None),
+                         (self.a, replace(self.master, source="CLIENT_SUPPLIED")),
+                         (self.a, replace(self.master, tenant_id=T1)),
+                         (self.a, replace(self.master, provider_account_id="05005"))):
+            with self.subTest(registry=type(registry).__name__):
+                with self.assertRaises(AccountScopeRejected):
+                    self.check(registry)
+
+    def test_noncanonical_seller_id_denied(self):
+        for seller in ("0", "02002"):
+            invalid = replace(self.a, provider_account_id=seller)
+            with self.assertRaises(AccountScopeRejected):
+                self.check((invalid,), binding=invalid)
+
+    def test_sandbox_does_not_use_production_binding(self):
+        sandbox = replace(account(), provider_account_id=self.a.provider_account_id)
+        self.assertTrue(self.check((self.a, sandbox)).allowed_to_query_provider)
+        with self.assertRaises(AccountScopeRejected):
+            self.check((sandbox,))
+
+    def test_homologation_legacy_review_preserved(self):
+        self.assertFalse(review().real_financial_operation_authorized)
+
+    def test_role_and_consent_still_required_with_registry(self):
+        revoked = replace(self.a, oauth_consent_valid=False)
+        with self.assertRaises(AccountScopeRejected):
+            self.check((revoked,), binding=revoked)
+        with self.assertRaises(AccountScopeRejected):
+            self.check((self.a,), current_role="TENANT_MEMBER")
