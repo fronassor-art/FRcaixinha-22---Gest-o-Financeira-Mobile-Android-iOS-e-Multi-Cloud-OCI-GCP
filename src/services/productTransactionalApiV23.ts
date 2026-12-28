@@ -1,7 +1,8 @@
 import {authService,getApiBaseUrl} from './authService';
-import {readV23,type Scope,type Transport,type Directory,type Workspace,type FormOptions,type OptionKind,type ContributionPosition,type ExpenseSummary,type CapitalDaysScenario,type ClosingBasis,type ExitPosition,type ReconciliationPosition} from './productTransactionalBoundaryV23';
+import {readV23,type Scope,type Transport,type Directory,type Workspace,type FormOptions,type OptionKind,type ContributionPosition,type ExpenseSummary,type CapitalDaysScenario,type ClosingBasis,type ExitPosition,type ReconciliationPosition,type ManualReceipt} from './productTransactionalBoundaryV23';
 const transport:Transport={origin:getApiBaseUrl,captureSession:()=>authService.captureSession(),isCurrent:s=>authService.isSessionSnapshotCurrent(s),getUser:()=>authService.getUser(),invalidateIfCurrent:s=>authService.invalidateSessionIfCurrent(s),send:(url,options)=>fetch(url,options)};
 export const productTransactionalApiV23={
+ manualReceipt:async(s:Scope,cycleId:string,receiptId:string,contributionId:string)=>await readV23(transport,s,{kind:'manual-receipt',cycleId,receiptId,contributionId}) as ManualReceipt,
  capabilities:(s:Scope)=>readV23(transport,s,{kind:'capabilities'}),
  directory:async(s:Scope,offset:number)=>await readV23(transport,s,{kind:'directory',offset}) as Directory,
  options:async(s:Scope,optionKind:OptionKind,cycleId:string|null,offset:number)=>await readV23(transport,s,{kind:'options',optionKind,cycleId,offset}) as FormOptions,

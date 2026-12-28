@@ -170,12 +170,23 @@ export function parseFormOptions(v:unknown,s:Scope,kind:OptionKind,cycle:string|
  return {kind,cycle_id:cycle===null?null:uuid(cycle),scope:{userId:uuid(s.userId),tenantId:uuid(s.tenantId),role:s.role},items,has_more:p.has_more,offset};
 }
 export type FormOptions=ReturnType<typeof parseFormOptions>;
-type Read={kind:'reconciliation-position';cycleId:string;membershipId:string;policyHash:string}|{kind:'exit-position';cycleId:string;membershipId:string;policyHash:string}|{kind:'closing-basis';cycleId:string;cutoff:string;policyHash:string}|{kind:'capital-days';cycleId:string;membershipId:string;cutoff:string;policyHash:string}|{kind:'expenses';cycleId:string}|{kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
+/** Individual receipt readback: never equate documentary confirmation with bank reconciliation. */
+export function parseManualReceipt(v:unknown,cycle:string,receiptId:string,contributionId:string){
+ const x=exact(v,'receipt_id contribution_id cycle_id amount_cents method occurred state origin bank_reconciled');
+ if(uuid(x.receipt_id)!==uuid(receiptId)||uuid(x.cycle_id)!==uuid(cycle)||uuid(x.contribution_id)!==uuid(contributionId)||x.origin!=='MANUAL')fail();
+ return Object.freeze({receipt_id:uuid(x.receipt_id),contribution_id:uuid(x.contribution_id),cycle_id:uuid(x.cycle_id),amount_cents:num(x.amount_cents,1,100000000),method:one(x.method,['DINHEIRO','PIX_EXTERNO','TRANSFERENCIA','DEPOSITO']),occurred:date(x.occurred),state:one(x.state,['PENDING','CONFIRMED','CONTESTED','REVERSED']),origin:'MANUAL' as const,bank_reconciled:off(x.bank_reconciled)});
+}
+export type ManualReceipt=ReturnType<typeof parseManualReceipt>;
+export function matchesReceiptOption(receipt:ManualReceipt,option:{id:string;date?:string;cents?:number;state?:string;related_id?:string}){
+ return receipt.receipt_id===option.id&&receipt.contribution_id===option.related_id&&receipt.occurred===option.date&&receipt.amount_cents===option.cents&&receipt.state===option.state;
+}
+type Read={kind:'manual-receipt';cycleId:string;receiptId:string;contributionId:string}|{kind:'reconciliation-position';cycleId:string;membershipId:string;policyHash:string}|{kind:'exit-position';cycleId:string;membershipId:string;policyHash:string}|{kind:'closing-basis';cycleId:string;cutoff:string;policyHash:string}|{kind:'capital-days';cycleId:string;membershipId:string;cutoff:string;policyHash:string}|{kind:'expenses';cycleId:string}|{kind:'position';cycleId:string;membershipId:string;reference:string;policyHash:string}|{kind:'options';optionKind:OptionKind;cycleId:string|null;offset:number}|{kind:'capabilities'}|{kind:'directory';offset:number}|{kind:'workspace';cycleId:string;offset:number};
 export async function readV23(t:Transport,s:Scope,q:Read){
  const tenant=uuid(s.tenantId),userId=uuid(s.userId);if(s.role!=='TENANT_ADMIN'&&s.role!=='TENANT_MEMBER')fail();
  const snapshot=t.captureSession(),u=t.getUser();if(!snapshot.token||!u||!t.isCurrent(snapshot)||uuid(u.id)!==userId||!u.tenantId||uuid(u.tenantId)!==tenant||u.role!==s.role)throw Error('Sessão ou caixinha alterada.');
  const origin=classifyApiOrigin(t.origin());if(origin.kind==='BLOCKED')throw Error('Servidor FR Finance não configurado.');
  let path='/capabilities';if(q.kind==='directory')path='/cycles?offset='+num(q.offset,0,10000);if(q.kind==='workspace')path='/cycles/'+uuid(q.cycleId)+'/workspace?offset='+num(q.offset,0,10000);
+ if(q.kind==='manual-receipt'){uuid(q.cycleId);uuid(q.contributionId);path='/manual-receipts/'+uuid(q.receiptId);}
  if(q.kind==='expenses'){if(s.role!=='TENANT_ADMIN')fail();path='/cycles/'+uuid(q.cycleId)+'/expenses';}
  if(q.kind==='closing-basis'){if(s.role!=='TENANT_ADMIN')fail();path='/cycles/'+uuid(q.cycleId)+'/closing-basis?cutoff_exclusive='+date(q.cutoff);}
  if(q.kind==='reconciliation-position')path='/cycles/'+uuid(q.cycleId)+'/members/'+uuid(q.membershipId)+'/reconciliation-position';
@@ -195,5 +206,5 @@ export async function readV23(t:Transport,s:Scope,q:Read){
  if(res.status===404)throw Error('Rota V2.3 ausente (HTTP 404). Verifique a versão do servidor.');
  if(!res.ok)throw Error('Consulta V2.3 recusada (HTTP '+res.status+').');
  const v:unknown=await res.json();if(!t.isCurrent(snapshot))throw Error('Sessão alterada durante consulta.');
- return q.kind==='reconciliation-position'?parseReconciliationPosition(v,s,q.cycleId,q.membershipId,q.policyHash):q.kind==='exit-position'?parseExitPosition(v,s,q.cycleId,q.membershipId,q.policyHash):q.kind==='closing-basis'?parseClosingBasis(v,s,q.cycleId,q.cutoff,q.policyHash):q.kind==='capital-days'?parseCapitalDaysScenario(v,s,q.cycleId,q.membershipId,q.cutoff,q.policyHash):q.kind==='expenses'?parseExpenseSummary(v,s,q.cycleId):q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
+ return q.kind==='manual-receipt'?parseManualReceipt(v,q.cycleId,q.receiptId,q.contributionId):q.kind==='reconciliation-position'?parseReconciliationPosition(v,s,q.cycleId,q.membershipId,q.policyHash):q.kind==='exit-position'?parseExitPosition(v,s,q.cycleId,q.membershipId,q.policyHash):q.kind==='closing-basis'?parseClosingBasis(v,s,q.cycleId,q.cutoff,q.policyHash):q.kind==='capital-days'?parseCapitalDaysScenario(v,s,q.cycleId,q.membershipId,q.cutoff,q.policyHash):q.kind==='expenses'?parseExpenseSummary(v,s,q.cycleId):q.kind==='position'?parseContributionPosition(v,s,q.cycleId,q.membershipId,q.reference,q.policyHash):q.kind==='options'?parseFormOptions(v,s,q.optionKind,q.cycleId,q.offset):q.kind==='capabilities'?parseCapabilities(v):q.kind==='directory'?parseDirectory(v,s,q.offset):parseWorkspace(v,s,q.cycleId,q.offset);
 }
