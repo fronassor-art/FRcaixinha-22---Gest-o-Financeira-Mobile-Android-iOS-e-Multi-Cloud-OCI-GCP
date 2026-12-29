@@ -69,13 +69,74 @@ def test_only_three_candidate_sql_are_classified_without_historical_registry_cha
     if all(tree_blobs[path] == tracked[path] for path in plan.CANDIDATE_SQL):
         dossier = plan.build_plan(head)
         assert dossier["candidate_sql"] == rows
-        assert dossier["operational_candidates"] == (operational + plan.r105c175_inventory(ROOT, tree_blobs) + plan.r105c208_operational_inventory(ROOT, tree_blobs) + plan.r105c231_operational_inventory(ROOT, tree_blobs) + plan.r105c238_owner_acl_inventory(ROOT, tree_blobs) + plan.r105c258_pilot_acl_inventory(ROOT, tree_blobs))
+        assert dossier["operational_candidates"] == (
+            operational
+            + plan.r105c175_inventory(ROOT, tree_blobs)
+            + plan.r105c208_operational_inventory(ROOT, tree_blobs)
+            + plan.r105c231_operational_inventory(ROOT, tree_blobs)
+            + plan.r105c238_owner_acl_inventory(ROOT, tree_blobs)
+            + plan.r105c258_pilot_acl_inventory(ROOT, tree_blobs)
+            + plan.r105c322_owner_acl_inventory(ROOT, tree_blobs)
+        )
         assert dossier["production"] == "BLOCKED"
         assert dossier["migrations_authorized"] is False
     else:
         with pytest.raises(plan.PlanDenied, match="M42540_SOURCE_DRIFT"):
             plan.build_plan(head)
 
+
+
+def test_r105c322_manual_owner_pair_is_exact_candidate_only():
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    tracked = plan.tracked_blobs(ROOT, head)
+    expected = {
+        "backend/migrations/candidates/r105c322_manual_receipt_owner_acl.sql": (
+            "56e4c67d52fa427c38a897032a08328ea259410a",
+            "e6d7bf0b6d8e89ff9309878413c41ebd990fca725ffa9afeaab7c106a3ef09b7",
+        ),
+        "backend/migrations/candidates/r105c322_manual_receipt_owner_acl_rollback.sql": (
+            "f2f50b073b8c2087e4e88f1e71a6d611cc143140",
+            "0232671f759d89b28a4ec6b2c87e8971d466be316d6bda2d0c7dd0026c562ab2",
+        ),
+    }
+    assert set(plan.R105C322_MANUAL_OWNER_CANDIDATES) == set(expected)
+    rows = plan.r105c322_owner_acl_inventory(ROOT, tracked)
+    assert len(rows) == 2
+    assert {r["path"] for r in rows} == set(expected)
+    historical = {entry["source_path"] for entry in json.loads(inventory.CATALOG.read_text())["entries"]}
+    assert not historical.intersection(expected)
+    for row in rows:
+        path = row["path"]
+        raw = (ROOT / path).read_bytes()
+        git_blob, digest = expected[path]
+        assert blob(raw) == tracked[path] == git_blob
+        assert sha256(raw).hexdigest() == digest
+        assert row == {
+            "version": "R105C322_MANUAL_OWNER_ACL",
+            "path": path,
+            "git_blob": git_blob,
+            "sha256": digest,
+            "classification": "CANDIDATE_ONLY",
+            "application": "OWNER_AUTHORIZATION_REQUIRED",
+            "execution_scope": "ORACLE_OPERATIONAL_GUARDED",
+            "prerequisite": "READ_BOUNDARY_AND_RESTORE_PROOF_NO_APP_EXECUTE",
+            "apply_authorized": False,
+        }
+        assert delta.needs_independent_migration_review(path)
+
+    # The predecessor may have neither file; neither direction alone is valid.
+    assert plan.r105c322_owner_acl_inventory(
+        ROOT, {p: b for p, b in tracked.items() if p not in expected}
+    ) == []
+    for path in expected:
+        incomplete = dict(tracked)
+        incomplete.pop(path)
+        with pytest.raises(plan.PlanDenied, match="M42540_R105C322_CANDIDATE_SET"):
+            plan.r105c322_owner_acl_inventory(ROOT, incomplete)
+        wrong_blob = dict(tracked)
+        wrong_blob[path] = "0" * 40
+        with pytest.raises(plan.PlanDenied, match="M42540_R105C322_CANDIDATE_HASH"):
+            plan.r105c322_owner_acl_inventory(ROOT, wrong_blob)
 
 
 def test_sql110_113_historical_blobs_remain_exact():
