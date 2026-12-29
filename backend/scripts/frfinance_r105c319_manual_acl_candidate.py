@@ -77,14 +77,19 @@ def acl_steps(role: str, *, undo: bool = False) -> tuple[str, ...]:
     statements = []
     for command, grants in (("INSERT", INSERTS), ("UPDATE", UPDATES)):
         for table, columns in grants.items():
-            # Permissive policy enables eligible writes and restrictive policy
-            # prevents legacy public permissive rules widening this role.
+            # The permissive role-specific policy is unconditional, just as
+            # the existing definer SELECT/lock policies are. The paired
+            # restrictive policy is mandatory for every row. In PostgreSQL
+            # the permissive policies are ORed and restrictive policies ANDed:
+            # (true OR legacy) AND scope. This removes the dependency on
+            # legacy GUC helper execution, not the scope check. Never install
+            # the permissive half alone; both are in one transactional preview.
             for restrictive in (False, True):
                 name = f"{PREFIX}_{command.lower()}_{'limit' if restrictive else 'allow'}"
                 if undo:
                     statements.append(f"DROP POLICY {name} ON public.{table};")
                 else:
-                    predicate = PREDICATES[table]
+                    predicate = PREDICATES[table] if restrictive else 'true'
                     using = f" USING ({predicate})" if command == "UPDATE" else ""
                     mode = "RESTRICTIVE" if restrictive else "PERMISSIVE"
                     statements.append(

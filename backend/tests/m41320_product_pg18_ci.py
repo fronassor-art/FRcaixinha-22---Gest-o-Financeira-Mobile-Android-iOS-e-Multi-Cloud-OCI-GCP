@@ -149,8 +149,14 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
             SELECT count(*) FROM pg_policies WHERE schemaname='public'
             AND policyname LIKE 'r105c319_manual_%' AND roles=ARRAY[$1::name]
         """, role) == 14
+        # Do not grant the forbidden legacy GUC helper to make the test pass.
+        assert await owner.fetchval("""
+            SELECT count(*)>0 AND bool_and(NOT has_function_privilege($1::name,p.oid,'EXECUTE'))
+            FROM pg_proc p WHERE p.pronamespace='public'::regnamespace
+            AND p.proname='rls_user_active_tenants'
+        """, role) is True
         # A valid-shape INSERT with a wrong tenant/cycle pair must be rejected
-        # by RLS even under the definer role, before referential constraints.
+        # specifically by the restrictive RLS predicate, not by missing helper ACLs.
         await owner.execute(f"SET LOCAL ROLE {role}")
         try:
             async with owner.transaction():
@@ -159,8 +165,9 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
                     (tenant_id,cycle_id,cycle_account_kind,account_code,account_name,account_type,balance_cents)
                     VALUES($1,$2,'MANUAL_DOCUMENTED','R105C319-INVALID','CI','ASSET',0)
                 """, uuid4(), cycle)
-        except asyncpg.InsufficientPrivilegeError:
-            pass
+        except asyncpg.InsufficientPrivilegeError as exc:
+            assert "row-level security policy" in str(exc) and "ledger_accounts" in str(exc), (
+                "R105C320_SCOPE_NOT_PROVEN", type(exc).__name__, str(exc))
         else:
             raise AssertionError("R105C319_RLS_WRONG_SCOPE")
         await owner.execute("RESET ROLE")
@@ -263,6 +270,7 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
     assert before_policies == await owner.fetch(policy_sql,list(tables))
     print("R105C317_MANUAL_ONLY_NARROW_ACL_ROLLBACK=PASS")
     print("R105C319_MANUAL_ACL_RLS_INVERSE=PASS")
+    print("R105C320_LEGACY_HELPER_DENIED_AND_SCOPE_ENFORCED=PASS")
 
 async def main():
     expected={"GITHUB_ACTIONS":"true","FRCAIXINHA_CI_ISOLATED":"1","PGHOST":"127.0.0.1","PGPORT":"5432","PGUSER":"postgres","PGPASSWORD":"ci-test-only","PGDATABASE":"frcaixinha_ci","PIX_REAL":"OFF","PAGAMENTOS_REAIS":"OFF","ATIVACAO_REAL":"OFF"}
