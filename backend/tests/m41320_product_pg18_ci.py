@@ -72,17 +72,16 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
     entry = ("public.fr_v23_record(text,uuid,uuid,uuid,bigint,text,date,text,text)",
              "public.fr_v23_review(text,uuid,uuid,text,uuid,date,text)",
              "public.fr_v23_receipt(text,uuid,uuid)")
-    inserts = {
-        "fr_v23_receipts": "tenant_id,cycle_id,contribution_id,request_id,actor,cents,method,occurred,reference,evidence",
-        "fr_v23_events": "receipt_id,tenant_id,request_id,actor,action,occurred,evidence,ledger_id",
-        "ledger_accounts": "tenant_id,cycle_id,cycle_account_kind,account_code,account_name,account_type,balance_cents",
-        "ledger_transactions": "tenant_id,cycle_id,transaction_date,description,reference_id",
-        "ledger_entries": "tenant_id,transaction_id,account_id,entry_type,amount_cents",
-    }
-    updates = {
-        "contributions": "amount_paid,payment_status,due_status,paid_at",
-        "ledger_accounts": "balance_cents",
-    }
+    # Same SQL statements as the review-only Oracle renderer, with fixed CI role.
+    import runpy
+    candidate = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                    "scripts/frfinance_r105c319_manual_acl_candidate.py"))
+    assert candidate["CI_OWNER"] == role
+    for undo in (False, True):
+        preview = candidate["render_review"](undo=undo)
+        assert preview.endswith("ROLLBACK;\n") and "COMMIT;" not in preview
+        assert "GRANT EXECUTE" not in preview
+    inserts, updates = candidate["INSERTS"], candidate["UPDATES"]
     acl = await owner.fetch("""
         SELECT c.oid, c.relacl::text AS acl
         FROM pg_class c WHERE c.relnamespace='public'::regnamespace
@@ -93,6 +92,13 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
         AND c.relname=ANY($1::text[]) AND a.attnum>0 AND NOT a.attisdropped
         ORDER BY a.attrelid,a.attnum"""
     column_acl = await owner.fetch(column_acl_sql,list(tables))
+    policy_sql = """SELECT polrelid,polname,polcmd,polpermissive,polroles,
+        pg_get_expr(polqual,polrelid) AS qual,pg_get_expr(polwithcheck,polrelid) AS check_expr
+        FROM pg_policy WHERE polrelid IN (SELECT oid FROM pg_class
+        WHERE relnamespace='public'::regnamespace AND relname=ANY($1::text[]))
+        ORDER BY polrelid,polname"""
+    before_policies = await owner.fetch(policy_sql,list(tables))
+    cycle = await owner.fetchval("SELECT cycle_id FROM public.contributions WHERE id=$1", contribution)
     before_ledger = await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",tenant)
     f_acl = await owner.fetch("""
         SELECT p.oid,p.proacl::text AS acl FROM pg_proc p
@@ -126,12 +132,38 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
             if table not in ("sessions","users","tenants","memberships"):
                 await owner.execute(f"REVOKE UPDATE ON public.{table} FROM {role}")
                 await owner.execute(f"REVOKE UPDATE ({cols}) ON public.{table} FROM {role}")
-        for table, cols in inserts.items():
-            await owner.execute(f"GRANT INSERT ({cols}) ON public.{table} TO {role}")
-        for table, cols in updates.items():
-            await owner.execute(f"GRANT UPDATE ({cols}) ON public.{table} TO {role}")
-        # Keep the existing owner-only RLS policies from the CI fixture.
-        # The operational policy delta will need its own reviewed candidate.
+        # Remove the broad CI-only owner write policies on the candidate tables,
+        # retaining public legacy policies, owner SELECT and identity locks.
+        for cmd, mapping in (("INSERT", inserts), ("UPDATE", updates)):
+            for table in mapping:
+                prior_policies = await owner.fetch("""
+                    SELECT quote_ident(policyname) AS name FROM pg_policies
+                    WHERE schemaname='public' AND tablename=$1
+                    AND cmd=$2 AND roles=ARRAY[$3::name]
+                """, table, cmd, role)
+                for policy in prior_policies:
+                    await owner.execute(f"DROP POLICY {policy['name']} ON public.{table}")
+        for stmt in candidate["acl_steps"](role):
+            await owner.execute(stmt)
+        assert await owner.fetchval("""
+            SELECT count(*) FROM pg_policies WHERE schemaname='public'
+            AND policyname LIKE 'r105c319_manual_%' AND roles=ARRAY[$1::name]
+        """, role) == 14
+        # A valid-shape INSERT with a wrong tenant/cycle pair must be rejected
+        # by RLS even under the definer role, before referential constraints.
+        await owner.execute(f"SET LOCAL ROLE {role}")
+        try:
+            async with owner.transaction():
+                await owner.execute("""
+                    INSERT INTO public.ledger_accounts
+                    (tenant_id,cycle_id,cycle_account_kind,account_code,account_name,account_type,balance_cents)
+                    VALUES($1,$2,'MANUAL_DOCUMENTED','R105C319-INVALID','CI','ASSET',0)
+                """, uuid4(), cycle)
+        except asyncpg.InsufficientPrivilegeError:
+            pass
+        else:
+            raise AssertionError("R105C319_RLS_WRONG_SCOPE")
+        await owner.execute("RESET ROLE")
         functions = await owner.fetch("""
             SELECT format('%I.%I(%s)',n.nspname,p.proname,oidvectortypes(p.proargtypes)) AS sig
             FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
@@ -173,6 +205,13 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
             pass
         else:
             raise AssertionError("R105C317_DIRECT_DML")
+        try:
+            async with owner.transaction():
+                await owner.fetchval(record, admin_token, uuid4(), *args[1:])
+        except asyncpg.InsufficientPrivilegeError:
+            pass
+        else:
+            raise AssertionError("R105C319_WRONG_TENANT")
         rid = await owner.fetchval(record, admin_token, *args)
         assert await owner.fetchval(record, admin_token, *args) == rid
         try:
@@ -191,6 +230,22 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
         await owner.execute("SET CONSTRAINTS ALL IMMEDIATE")
         assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",contribution) == before
         assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_events WHERE receipt_id=$1",rid) == 3
+        # Exercise the inverse DDL too. It removes only candidate grants/policies,
+        # never the ledger or audit history; outer transaction restores fixture.
+        for sig in entry[:2]:
+            await owner.execute(f"REVOKE EXECUTE ON FUNCTION {sig} FROM {app}")
+        for stmt in candidate["acl_steps"](role, undo=True):
+            await owner.execute(stmt)
+        for cmd, mapping in (("INSERT", inserts), ("UPDATE", updates)):
+            for table in mapping:
+                assert await owner.fetchval(
+                    "SELECT has_any_column_privilege($1::name,to_regclass('public.'||$2),$3)",
+                    role, table, cmd) is False
+        assert await owner.fetchval("""
+            SELECT count(*) FROM pg_policies WHERE schemaname='public'
+            AND policyname LIKE 'r105c319_manual_%'
+        """) == 0
+        assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_events WHERE receipt_id=$1",rid) == 3
     finally:
         await tx.rollback()
     assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",contribution) == before
@@ -205,7 +260,9 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
         SELECT p.oid,p.proacl::text AS acl FROM pg_proc p
         WHERE p.pronamespace='public'::regnamespace AND left(p.proname,7)='fr_v23_' ORDER BY p.oid
     """)
+    assert before_policies == await owner.fetch(policy_sql,list(tables))
     print("R105C317_MANUAL_ONLY_NARROW_ACL_ROLLBACK=PASS")
+    print("R105C319_MANUAL_ACL_RLS_INVERSE=PASS")
 
 async def main():
     expected={"GITHUB_ACTIONS":"true","FRCAIXINHA_CI_ISOLATED":"1","PGHOST":"127.0.0.1","PGPORT":"5432","PGUSER":"postgres","PGPASSWORD":"ci-test-only","PGDATABASE":"frcaixinha_ci","PIX_REAL":"OFF","PAGAMENTOS_REAIS":"OFF","ATIVACAO_REAL":"OFF"}
