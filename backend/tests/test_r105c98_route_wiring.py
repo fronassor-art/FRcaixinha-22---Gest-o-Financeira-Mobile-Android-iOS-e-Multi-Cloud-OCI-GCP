@@ -1,19 +1,67 @@
 from pathlib import Path
+from uuid import uuid4
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from backend.app import v23_transaction
 from backend.app.routers import product_v23
 
 
 def test_existing_read_routes_use_only_the_attested_read_executor():
+    prefix = "/tenants/{tenant_id}/v23"
+    manual = {prefix + "/manual-receipts", prefix + "/manual-receipts/{receipt_id}/{action}"}
+    seen = set()
     for route in product_v23.router.routes:
-        if route.path.endswith("/capabilities"):
+        deps = route.dependant.dependencies
+        if route.methods == {"GET"}:
+            expected = [] if route.path == prefix + "/capabilities" else [product_v23.read_only_transaction]
+            assert [dep.call for dep in deps] == expected, route.path
+            assert all(not dep.dependencies for dep in deps), route.path
             continue
-        dependencies = {item.call for item in route.dependant.dependencies}
-        if "GET" in route.methods:
-            assert product_v23.read_only_transaction in dependencies, route.path
-            assert product_v23.unreleased_transaction not in dependencies, route.path
-        elif "POST" in route.methods:
-            assert product_v23.unreleased_transaction in dependencies, route.path
-            assert product_v23.read_only_transaction not in dependencies, route.path
+
+        assert route.methods == {"POST"}, route.path
+        if route.path in manual:
+            assert route.path not in seen, route.path
+            seen.add(route.path)
+            executor = product_v23.manual_receipt_transaction
+            gate = product_v23.require_manual_receipt_runtime_release
+        else:
+            executor = product_v23.unreleased_transaction
+            gate = product_v23.require_v23_runtime_release
+        assert [dep.call for dep in deps] == [executor], route.path
+        assert [dep.call for dep in deps[0].dependencies] == [gate], route.path
+    assert seen == manual
+
+
+def test_r105c337_independent_denials_before_pool(monkeypatch):
+    app = FastAPI()
+    app.include_router(product_v23.router)
+    attempts = []
+
+    async def forbidden_pool():
+        attempts.append("pool")
+        raise AssertionError("Denied requests must never acquire the financial pool")
+
+    monkeypatch.setattr(v23_transaction, "get_db_pool", forbidden_pool)
+    prefix = f"/tenants/{uuid4()}/v23"
+    manual = ("/manual-receipts", f"/manual-receipts/{uuid4()}/CONFIRM")
+    general = ("/policies/preview",)
+    with TestClient(app) as client:
+        for override, paths in (
+            (None, manual + general),
+            (product_v23.require_v23_runtime_release, manual),
+            (product_v23.require_manual_receipt_runtime_release, general),
+        ):
+            app.dependency_overrides.clear()
+            if override is not None:
+                app.dependency_overrides[override] = lambda: None
+            for path in paths:
+                # The gate must deny even before body validation (422).
+                response = client.post(prefix + path, json={})
+                assert response.status_code == 503, path
+                assert response.headers["cache-control"] == "no-store", path
+                assert not attempts, path
 
 
 def test_pg18_harness_reaches_real_read_transaction_without_legacy_override():
