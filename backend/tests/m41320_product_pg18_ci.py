@@ -49,6 +49,10 @@ from app.routers import product_v23
 from app.config import settings
 from app.database import get_db_pool, close_db_pool
 from app.v23_transaction import require_v23_runtime_release
+from app.v23_manual_boundary import (
+    require_manual_receipt_runtime_release, inspect_manual_owner_profile,
+    require_reviewed_policy_digest, ManualCatalogDrift,
+)
 from app.v23_onboarding_execution import require_onboarding_executor
 
 
@@ -235,6 +239,27 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
                 has_table_privilege($2::name,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE')
                 OR has_any_column_privilege($2::name,c.oid,'INSERT,UPDATE,REFERENCES')))
         """, list(tables), app) is True
+        # The SELECT-only profile inspector runs against the same narrowed
+        # fixture, after the canonical expression checks above. This CI digest
+        # is not an Oracle pin or an operational release token.
+        policy_digest = await inspect_manual_owner_profile(owner, disposable_ci=True)
+        require_reviewed_policy_digest(policy_digest, policy_digest)
+        try:
+            async with owner.transaction():
+                await owner.execute("""
+                    ALTER POLICY r105c319_manual_update_limit ON public.contributions
+                    USING (tenant_id IS NOT NULL) WITH CHECK (tenant_id IS NOT NULL)
+                """)
+                changed = await inspect_manual_owner_profile(owner, disposable_ci=True)
+                require_reviewed_policy_digest(changed, policy_digest)
+        except ManualCatalogDrift:
+            pass
+        else:
+            raise AssertionError("R105C336_POLICY_DIGEST_DRIFT_ACCEPTED")
+        require_reviewed_policy_digest(
+            await inspect_manual_owner_profile(owner, disposable_ci=True), policy_digest
+        )
+        print("R105C336_NARROW_OWNER_PROFILE_AND_DIGEST=PASS")
         await owner.execute("SET LOCAL ROLE frcaixinha_pg18_app")
         request, ref, day = uuid4(), "CI-R105C317-"+uuid4().hex, date(2027,1,10)
         record = "SELECT public.fr_v23_record($1,$2,$3,$4,$5,$6,$7,$8,$9)"
@@ -356,7 +381,7 @@ async def main():
         return None
     assert product_v23.unreleased_transaction not in app.dependency_overrides
     assert not any(dependency in app.dependency_overrides for dependency in (
-        require_v23_runtime_release, product_v23.read_only_transaction,
+        require_v23_runtime_release, require_manual_receipt_runtime_release, product_v23.read_only_transaction,
         require_onboarding_executor,
     ))
     async def user():
@@ -377,6 +402,7 @@ async def main():
     try:
         product_v23.V23Transaction.fetchrow=capture_admission_error
         app.dependency_overrides[require_v23_runtime_release]=isolated_ci_release
+        app.dependency_overrides[require_manual_receipt_runtime_release]=isolated_ci_release
         app.dependency_overrides[product_v23.read_only_transaction]=lambda:product_v23.V23Transaction()
         # M42867: additional tenant-bound FK on the new event table only.
         # This suite is already fenced to the original disposable CI service.
@@ -2737,11 +2763,11 @@ async def main():
                   AND m.role='TENANT_ADMIN' AND m.status='ATIVA'
             )
         """, race_headers["Authorization"].split()[1], race_admin, race_tenant) is True
-        for dependency in (require_onboarding_executor, require_v23_runtime_release,
+        for dependency in (require_onboarding_executor, require_v23_runtime_release, require_manual_receipt_runtime_release,
                            product_v23.read_only_transaction):
             app.dependency_overrides.pop(dependency, None)
         assert not any(dependency in app.dependency_overrides for dependency in (
-            require_onboarding_executor, require_v23_runtime_release,
+            require_onboarding_executor, require_v23_runtime_release, require_manual_receipt_runtime_release,
             product_v23.read_only_transaction, product_v23.unreleased_transaction,
         ))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://ci.invalid") as client:
@@ -2750,6 +2776,10 @@ async def main():
             assert blocked_write.status_code==503 and blocked_write.headers["cache-control"]=="no-store"
             assert blocked_write.json()=={"detail":"Integração V2.3 aguarda instalação e aceite da fronteira SQL."}
             print("R105C136_WRITE_RELEASE_GATE_503=PASS")
+            blocked_manual=await client.post(race_prefix+"/manual-receipts",
+                json=selected,headers=race_headers)
+            assert blocked_manual.status_code==503 and blocked_manual.headers["cache-control"]=="no-store"
+            assert blocked_manual.json()=={"detail":"Recebimentos manuais aguardam autorização específica."}
             # ACL restoration intentionally returns the fixture to its legacy
             # state. The real read transaction must reject that catalog.
             from app.v23_read_boundary import V23ReadAttestationError, verify_v23_read_catalog
@@ -2790,7 +2820,7 @@ async def main():
         print("M41410_PRELIMINARY_ADMIN_A_INDEPENDENT_SAAS_PERIODS_DRAFT_GATE_B=PASS")
     finally:
         primary_failure = sys.exception()
-        for dependency in (require_onboarding_executor, require_v23_runtime_release,
+        for dependency in (require_onboarding_executor, require_v23_runtime_release, require_manual_receipt_runtime_release,
                            product_v23.read_only_transaction):
             app.dependency_overrides.pop(dependency, None)
         product_v23.V23Transaction.fetchrow = original_fetchrow

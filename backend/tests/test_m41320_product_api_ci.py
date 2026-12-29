@@ -75,6 +75,7 @@ def test_m41660_private_product_boundary_and_ambiguous_transport():
 
     conn=Connection()
     app.dependency_overrides[product_v23.unreleased_transaction]=lambda:conn
+    app.dependency_overrides[product_v23.manual_receipt_transaction]=lambda:conn
     app.dependency_overrides[product_v23.read_only_transaction]=lambda:conn
     headers={"Authorization":"Bearer "+"a"*64}
     body=dict(request_id=receipt,contribution_id=cycle,cents=50,method="DINHEIRO",
@@ -199,3 +200,147 @@ def test_m42853_financial_readbacks_fail_closed():
     # Documentary shortage is a real review state, not a negative bank balance.
     assert product_v23._financial_reserves({**reserves,"contested_cents":6000,
         "unreserved_documented_cents":0,"reserve_deficit_cents":4000})["reserve_deficit_cents"]==4000
+
+
+def test_r105c336_independent_manual_http_release(monkeypatch):
+    from app.v23_transaction import require_v23_runtime_release
+    from app.v23_manual_boundary import require_manual_receipt_runtime_release
+    from app.v23_sql_contract import PRODUCT_SQL
+    app = FastAPI()
+    app.include_router(product_v23.router)
+    calls = []
+
+    class ExistingTransaction:
+        async def fetchrow(self, statement, *args):
+            calls.append((statement, args))
+            return {"receipt_id": str(uuid4())}
+
+    monkeypatch.setattr(product_v23, "V23Transaction", ExistingTransaction)
+    tenant, receipt = uuid4(), uuid4()
+    prefix = f"/tenants/{tenant}/v23"
+    body = dict(request_id=str(receipt), contribution_id=str(uuid4()), cents=50,
+                method="DINHEIRO", occurred="2027-01-10",
+                reference="CI-REF", evidence_ref="CI-EVIDENCE")
+    review = dict(request_id=str(uuid4()), occurred="2027-01-10", evidence_ref="CI-EVIDENCE")
+    headers = {"Authorization": "Bearer " + "a"*64}
+    with TestClient(app) as client:
+        app.dependency_overrides[require_v23_runtime_release] = lambda: None
+        for path, data in (("/manual-receipts", body),
+                           (f"/manual-receipts/{receipt}/CONFIRM", review),
+                           (f"/manual-receipts/{receipt}/CONTEST", review),
+                           (f"/manual-receipts/{receipt}/REVERSE", review)):
+            result = client.post(prefix+path, json=data, headers=headers)
+            assert result.status_code == 503 and result.headers["cache-control"] == "no-store"
+        assert not calls
+        app.dependency_overrides.clear()
+        app.dependency_overrides[require_manual_receipt_runtime_release] = lambda: None
+        result = client.post(prefix+"/manual-receipts", json=body, headers=headers)
+        assert result.status_code == 200 and len(calls) == 1
+        assert calls[0][0] in PRODUCT_SQL and "fr_v23_record(" in calls[0][0]
+        for action in ("CONFIRM", "CONTEST", "REVERSE"):
+            result = client.post(prefix+f"/manual-receipts/{receipt}/{action}", json=review, headers=headers)
+            assert result.status_code == 200 and "fr_v23_review(" in calls[-1][0]
+            assert calls[-1][1][3] == action
+        assert len(calls) == 4
+        result = client.post(prefix+"/policies/preview", json={}, headers=headers)
+        assert result.status_code == 503 and len(calls) == 4
+        assert client.get(prefix+"/capabilities").json()["manual_receipts_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_r105c336_manual_executor_scope_and_one_use():
+    import asyncio
+    from datetime import date
+    from uuid import UUID
+    from fastapi import HTTPException
+    from app.v23_manual_boundary import ManualReceiptTransaction, RECORD, REVIEW
+    from app.v23_sql_contract import PRODUCT_SQL
+    args = ("a"*64, uuid4(), uuid4(), uuid4(), 15000, "DINHEIRO",
+            date(2027, 1, 10), "CI-REF", "CI-EVIDENCE")
+    calls = []
+
+    class ExistingTransaction:
+        async def fetchrow(self, statement, *values):
+            calls.append(statement)
+            await asyncio.sleep(0)
+            return {"receipt_id": uuid4()}
+
+    for statement in PRODUCT_SQL:
+        if statement not in (RECORD, REVIEW):
+            with pytest.raises(HTTPException):
+                await ManualReceiptTransaction(ExistingTransaction()).fetchrow(statement, *args)
+    for invalid in (
+        args[:-1], (*args, "extra"), ("short", *args[1:]),
+        (*args[:2], UUID(int=0), *args[3:]),
+        (*args[:4], True, *args[5:]), (*args[:4], 0, *args[5:]),
+        (*args[:5], "PIX", *args[6:]), (*args[:6], "2027-01-10", *args[7:]),
+    ):
+        with pytest.raises(HTTPException):
+            await ManualReceiptTransaction(ExistingTransaction()).fetchrow(RECORD, *invalid)
+    assert not calls
+    executor = ManualReceiptTransaction(ExistingTransaction())
+    results = await asyncio.gather(
+        executor.fetchrow(RECORD, *args), executor.fetchrow(RECORD, *args),
+        return_exceptions=True,
+    )
+    assert calls == [RECORD]
+    assert sum(isinstance(r, HTTPException) for r in results) == 1
+    with pytest.raises(HTTPException):
+        await executor.fetchrow(RECORD, *args)
+
+
+def test_r105c336_exact_catalog_contract_and_no_self_authorization():
+    import re
+    from pathlib import Path
+    from app.v23_manual_boundary import (
+        EXPECTED_WRITES, EXPECTED_POLICIES, verify_manual_profile_rows,
+        require_reviewed_policy_digest, ManualCatalogDrift,
+    )
+    root = Path(__file__).resolve().parents[2]
+    sql = (root / "backend/migrations/candidates/r105c322_manual_receipt_owner_acl.sql").read_text()
+    grants = {(table, column.strip(), cmd)
+              for cmd, cols, table in re.findall(
+                  r"^GRANT (INSERT|UPDATE) \(([^)]+)\) ON public\.(\w+) TO frc_ai_v23_owner;$", sql, re.M)
+              for column in cols.split(",")}
+    policies = {(table, name, cmd, kind)
+                for name, table, kind, cmd in re.findall(
+                    r"^CREATE POLICY (r105c319_manual_\w+) ON public\.(\w+) AS "
+                    r"(PERMISSIVE|RESTRICTIVE) FOR (INSERT|UPDATE) TO frc_ai_v23_owner ", sql, re.M)}
+    assert grants == EXPECTED_WRITES and len(grants) == 40
+    assert policies == EXPECTED_POLICIES and len(policies) == 14
+    owner, grantor = "frc_ai_v23_owner", "frc_ai_owner"
+    effective = [dict(table_name=t, column_name=c, command=cmd) for t,c,cmd in sorted(grants)]
+    explicit = [dict(**row, grantor=grantor, grantee=owner, grantable=False) for row in effective]
+    rows = [dict(tablename=t, policyname=n, cmd=cmd, permissive=k, roles=[owner],
+                 qual=None if cmd=="INSERT" else ("true" if k=="PERMISSIVE" else "tenant_id IS NOT NULL"),
+                 with_check="true" if k=="PERMISSIVE" else "tenant_id IS NOT NULL")
+            for t,n,cmd,k in sorted(policies)]
+
+    def validate(e=explicit, f=effective, p=rows):
+        return verify_manual_profile_rows(e,f,p,owner=owner,grantor=grantor)
+
+    digest = validate()
+    require_reviewed_policy_digest(digest, digest)
+    for invalid in (None, "", "0"*64, True):
+        with pytest.raises(ManualCatalogDrift):
+            require_reviewed_policy_digest(digest, invalid)
+    for e,f,p in (
+        (explicit[:-1],effective,rows),
+        (explicit+[explicit[0]],effective,rows),
+        ([{**explicit[0],"grantable":True},*explicit[1:]],effective,rows),
+        ([{**explicit[0],"grantor":"other"},*explicit[1:]],effective,rows),
+        (explicit,effective[:-1],rows),
+        (explicit,effective+[dict(table_name="contributions",column_name="tenant_id",command="UPDATE")],rows),
+        (explicit,effective,rows[:-1]),
+        (explicit,effective,[{**rows[0],"roles":[owner,"public"]},*rows[1:]]),
+    ):
+        with pytest.raises(ManualCatalogDrift):
+            validate(e,f,p)
+    modified = [dict(r) for r in rows]
+    restrictive = next(r for r in modified if r["permissive"]=="RESTRICTIVE")
+    restrictive["with_check"] = "tenant_id IS NULL"
+    with pytest.raises(ManualCatalogDrift):
+        require_reviewed_policy_digest(validate(p=modified), digest)
+    restrictive["with_check"] = "true"
+    with pytest.raises(ManualCatalogDrift):
+        validate(p=modified)

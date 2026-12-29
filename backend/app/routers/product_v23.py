@@ -12,6 +12,7 @@ from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field
 from ..dependencies import bearer_token
 from ..v23_transaction import V23ReadTransaction, V23Transaction, require_v23_runtime_release
+from ..v23_manual_boundary import ManualReceiptTransaction, require_manual_receipt_runtime_release
 
 class PrivateProductRoute(APIRoute):
     """Do not echo evidence references or cache private V2.3 responses."""
@@ -48,6 +49,11 @@ async def unreleased_transaction(_release=Depends(require_v23_runtime_release)):
     # The original application owns the pool and commits each SQL operation.
     # No pool is acquired while the release gate denies execution.
     return V23Transaction()
+
+
+async def manual_receipt_transaction(_release=Depends(require_manual_receipt_runtime_release)):
+    # Separate release dependency; no general financial gate override enables this route.
+    return ManualReceiptTransaction(V23Transaction())
 
 
 async def read_only_transaction():
@@ -407,12 +413,12 @@ async def admit(tenant_id:UUID,cycle_id:UUID,p:AdmissionInput,request:Request,co
         bearer_token(request),tenant_id,cycle_id,p.membership_id,p.joined,p.quotas))
 
 @router.post("/manual-receipts")
-async def record(tenant_id:UUID,p:ReceiptInput,request:Request,conn=Depends(unreleased_transaction)):
+async def record(tenant_id:UUID,p:ReceiptInput,request:Request,conn=Depends(manual_receipt_transaction)):
     return await call(conn.fetchrow("SELECT public.fr_v23_record($1,$2,$3,$4,$5,$6,$7,$8,$9) AS receipt_id",
         bearer_token(request),tenant_id,p.request_id,p.contribution_id,p.cents,p.method,p.occurred,p.reference,p.evidence_ref))
 
 @router.post("/manual-receipts/{receipt_id}/{action}")
-async def review(tenant_id:UUID,receipt_id:UUID,action:Literal["CONFIRM","REVERSE","CONTEST"],p:ReviewInput,request:Request,conn=Depends(unreleased_transaction)):
+async def review(tenant_id:UUID,receipt_id:UUID,action:Literal["CONFIRM","REVERSE","CONTEST"],p:ReviewInput,request:Request,conn=Depends(manual_receipt_transaction)):
     return await call(conn.fetchrow("SELECT public.fr_v23_review($1,$2,$3,$4,$5,$6,$7) AS state",
         bearer_token(request),tenant_id,receipt_id,action,p.request_id,p.occurred,p.evidence_ref))
 
