@@ -152,7 +152,7 @@ BEGIN
 ('ledger_accounts','r105c319_manual_update_limit','UPDATE',false)) x(tbl,policy,cmd,permissive) LOOP
   SELECT count(*) INTO n FROM pg_policies WHERE schemaname='public' AND tablename=target.tbl
     AND policyname=target.policy;
-  IF n <> CASE WHEN false THEN 1 ELSE 0 END
+  IF n <> (CASE WHEN false THEN 1 ELSE 0 END)
   THEN RAISE EXCEPTION 'R105C319_POLICY_STATE:%:%',target.tbl,target.policy; END IF;
   IF false AND NOT EXISTS(SELECT 1 FROM pg_policies WHERE schemaname='public'
     AND tablename=target.tbl AND policyname=target.policy AND cmd=target.cmd
@@ -240,7 +240,7 @@ BEGIN
 ('ledger_accounts','r105c319_manual_update_limit','UPDATE',false)) x(tbl,policy,cmd,permissive) LOOP
   SELECT count(*) INTO n FROM pg_policies WHERE schemaname='public' AND tablename=target.tbl
     AND policyname=target.policy;
-  IF n <> CASE WHEN true THEN 1 ELSE 0 END
+  IF n <> (CASE WHEN true THEN 1 ELSE 0 END)
   THEN RAISE EXCEPTION 'R105C319_POLICY_STATE:%:%',target.tbl,target.policy; END IF;
   IF true AND NOT EXISTS(SELECT 1 FROM pg_policies WHERE schemaname='public'
     AND tablename=target.tbl AND policyname=target.policy AND cmd=target.cmd
