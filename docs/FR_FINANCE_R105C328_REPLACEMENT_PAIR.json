@@ -1,0 +1,26 @@
+{
+  "schema": "FR_FINANCE_R105C328_REVIEWED_REPLACEMENT_PAIR",
+  "base": "df731e512c17773b317404b9fc6a29c1deafd698",
+  "classification": "CANDIDATE_ONLY",
+  "apply_authorized": false,
+  "previous_files": {
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl.sql": {
+      "blob": "56e4c67d52fa427c38a897032a08328ea259410a",
+      "sha256": "e6d7bf0b6d8e89ff9309878413c41ebd990fca725ffa9afeaab7c106a3ef09b7"
+    },
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl_rollback.sql": {
+      "blob": "f2f50b073b8c2087e4e88f1e71a6d611cc143140",
+      "sha256": "0232671f759d89b28a4ec6b2c87e8971d466be316d6bda2d0c7dd0026c562ab2"
+    }
+  },
+  "files": {
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl.sql": {
+      "blob": "02be5b1b92dbf17bf17544f3a1244e7238bca738",
+      "sha256": "be2dd10c9fdfba16d0ab59df139db8da5520baac68a19fec9e1e99c73810510f"
+    },
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl_rollback.sql": {
+      "blob": "ded532571271cf37b02f170c05117b0bc6d6de9a",
+      "sha256": "bc1ee92ac86bfb6c369d9be6bc91284b88d88dd1cce3683b7a14438a0e3d2199"
+    }
+  }
+}

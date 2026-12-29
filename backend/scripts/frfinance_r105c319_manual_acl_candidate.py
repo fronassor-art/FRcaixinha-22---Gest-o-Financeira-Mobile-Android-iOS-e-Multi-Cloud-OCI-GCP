@@ -176,7 +176,7 @@ BEGIN
  FOR target IN SELECT * FROM (VALUES {pv}) x(tbl,policy,cmd,permissive) LOOP
   SELECT count(*) INTO n FROM pg_policies WHERE schemaname='public' AND tablename=target.tbl
     AND policyname=target.policy;
-  IF n <> CASE WHEN {state} THEN 1 ELSE 0 END
+  IF n <> (CASE WHEN {state} THEN 1 ELSE 0 END)
   THEN RAISE EXCEPTION 'R105C319_POLICY_STATE:%:%',target.tbl,target.policy; END IF;
   IF {state} AND NOT EXISTS(SELECT 1 FROM pg_policies WHERE schemaname='public'
     AND tablename=target.tbl AND policyname=target.policy AND cmd=target.cmd

@@ -342,8 +342,8 @@ def test_r105c322_prepared_manifest_pins_exact_pair():
     from unittest import TestCase
 
     artifacts = runpy.run_path(str(ROOT / "backend/scripts/frfinance_r105c322_manual_acl_artifacts.py"))
-    pins = artifacts["candidate_pins"]()
-    assert pins == policy.ORACLE_R105C322_REVIEWED_SQL
+    pins = policy.ORACLE_R105C322_REVIEWED_SQL
+    assert artifacts["candidate_pins"]() == policy.ORACLE_R105C328_REVIEWED_SQL
     manifest = (ROOT / policy.ORACLE_R105C322_MANIFEST).read_text()
     assert hashlib.sha256(manifest.encode()).hexdigest() == policy.ORACLE_R105C322_MANIFEST_SHA256
     assert json.loads(manifest)["files"] == pins
@@ -352,7 +352,12 @@ def test_r105c322_prepared_manifest_pins_exact_pair():
     old, target = "b"*40, "a"*40
     delta = list(paths)
     predecessor_tree = ""
-    content = {p: artifacts["render_candidate"](undo=p.endswith("_rollback.sql")).encode() for p in paths}
+    # Reconstruct the historical rejected bytes solely for exercising the old
+    # source admission tests; the actual renderer must emit the repaired pair.
+    content = {p: artifacts["render_candidate"](undo=p.endswith("_rollback.sql")).replace(
+        "IF n <> (CASE WHEN true THEN 1 ELSE 0 END)", "IF n <> CASE WHEN true THEN 1 ELSE 0 END").replace(
+        "IF n <> (CASE WHEN false THEN 1 ELSE 0 END)", "IF n <> CASE WHEN false THEN 1 ELSE 0 END").encode() for p in paths}
+    assert all(hashlib.sha256(content[p]).hexdigest() == pins[p]["sha256"] for p in paths)
     blob = {p: pins[p]["blob"] for p in paths}
     manifests = {old: manifest, target: manifest}
 
@@ -393,4 +398,59 @@ def test_r105c322_prepared_manifest_pins_exact_pair():
         content[paths[0]] = content[paths[0]][:-1]
         blob[paths[1]] = "0"*40
         with check(RuntimeError,"SQL_HASH"):
+            policy.verify_oracle_sql(old,target)
+
+def test_r105c328_replacement_requires_both_manifests_and_exact_predecessor():
+    import hashlib
+    import json
+    import runpy
+    import subprocess
+    from unittest.mock import patch
+    from unittest import TestCase
+    artifacts = runpy.run_path(str(ROOT / "backend/scripts/frfinance_r105c322_manual_acl_artifacts.py"))
+    previous, revised = policy.ORACLE_R105C322_REVIEWED_SQL, policy.ORACLE_R105C328_REVIEWED_SQL
+    paths = sorted(revised)
+    old, target = "b"*40, "a"*40
+    original = (ROOT / policy.ORACLE_R105C322_MANIFEST).read_text()
+    manifest = (ROOT / policy.ORACLE_R105C328_MANIFEST).read_text()
+    assert hashlib.sha256(manifest.encode()).hexdigest() == policy.ORACLE_R105C328_MANIFEST_SHA256
+    assert json.loads(manifest)["previous_files"] == previous
+    assert json.loads(manifest)["files"] == revised == artifacts["candidate_pins"]()
+    assert json.loads(manifest)["apply_authorized"] is False
+    new = {p: artifacts["render_candidate"](undo=p.endswith("_rollback.sql")) for p in paths}
+    prior = {p: new[p].replace("IF n <> (CASE WHEN true THEN 1 ELSE 0 END)", "IF n <> CASE WHEN true THEN 1 ELSE 0 END").replace("IF n <> (CASE WHEN false THEN 1 ELSE 0 END)", "IF n <> CASE WHEN false THEN 1 ELSE 0 END") for p in paths}
+    manifests = {(ref, policy.ORACLE_R105C322_MANIFEST): original for ref in (old,target)}
+    manifests.update({(ref, policy.ORACLE_R105C328_MANIFEST): manifest for ref in (old,target)})
+    delta = list(paths)
+    blobs = {(old,p):previous[p]["blob"] for p in paths}
+    blobs.update({(target,p):revised[p]["blob"] for p in paths})
+    def git(*args):
+        if args[0] == "diff":
+            return "\n".join(delta)
+        if args[0] == "ls-tree":
+            return "\n".join(paths)
+        assert args[0] == "rev-parse"
+        return blobs[tuple(args[1].split(":",1))]
+    def source(ref,path):
+        return manifests[(ref,path)] if (ref,path) in manifests else prior[path]
+    def read(args, **kwargs):
+        return subprocess.CompletedProcess(args,0,new[args[2].split(":",1)[1]].encode())
+    check = TestCase().assertRaisesRegex
+    with patch.object(policy,"git",git), patch.object(policy,"target_source",source), patch.object(policy.subprocess,"run",read):
+        policy.verify_oracle_sql(old,target)
+        for ref in (old,target):
+            manifests[(ref,policy.ORACLE_R105C328_MANIFEST)] += " "
+            with check(RuntimeError,"R105C328_MANIFEST"):
+                policy.verify_oracle_sql(old,target)
+            manifests[(ref,policy.ORACLE_R105C328_MANIFEST)] = manifest
+        prior[paths[0]] += " "
+        with check(RuntimeError,"R105C328_PREDECESSOR"):
+            policy.verify_oracle_sql(old,target)
+        prior[paths[0]] = prior[paths[0]][:-1]
+        new[paths[1]] += " "
+        with check(RuntimeError,"SQL_HASH"):
+            policy.verify_oracle_sql(old,target)
+        new[paths[1]] = new[paths[1]][:-1]
+        delta.pop()
+        with check(RuntimeError,"NEW_SQL_REVIEW"):
             policy.verify_oracle_sql(old,target)

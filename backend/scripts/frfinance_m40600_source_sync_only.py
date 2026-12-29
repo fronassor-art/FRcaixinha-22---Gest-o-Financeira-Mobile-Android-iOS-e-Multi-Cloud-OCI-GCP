@@ -183,6 +183,20 @@ ORACLE_R105C322_REVIEWED_SQL = {
     }
 }
 
+# R105C328 syntax repair: replace only the exact previously reviewed pair.
+ORACLE_R105C328_MANIFEST = "docs/FR_FINANCE_R105C328_REPLACEMENT_PAIR.json"
+ORACLE_R105C328_MANIFEST_SHA256 = "49805323f210602e79525b239f343883564c5ef1db6246930835099ec442e35f"
+ORACLE_R105C328_REVIEWED_SQL = {
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl.sql": {
+        "blob": "02be5b1b92dbf17bf17544f3a1244e7238bca738",
+        "sha256": "be2dd10c9fdfba16d0ab59df139db8da5520baac68a19fec9e1e99c73810510f"
+    },
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl_rollback.sql": {
+        "blob": "ded532571271cf37b02f170c05117b0bc6d6de9a",
+        "sha256": "bc1ee92ac86bfb6c369d9be6bc91284b88d88dd1cce3683b7a14438a0e3d2199"
+    }
+}
+
 ORACLE_MAIN_CI = "Validação da atualização AI Studio"
 ORACLE_POLICY_CI = "FR Finance M40600 guarded Termux source-only sync policy"
 
@@ -304,9 +318,22 @@ def verify_oracle_sql(old, target):
             manifest = target_source(ref, ORACLE_R105C322_MANIFEST)
             if hashlib.sha256(manifest.encode("utf-8")).hexdigest() != ORACLE_R105C322_MANIFEST_SHA256:
                 raise RuntimeError("M40600_BLOCKED_R105C322_MANIFEST")
-        if git("ls-tree", "--name-only", old, "--", *sorted(sql)):
+        predecessor_paths = set(git("ls-tree", "--name-only", old, "--", *sorted(sql)).splitlines())
+        if not predecessor_paths:
+            reviewed = ORACLE_R105C322_REVIEWED_SQL
+        elif predecessor_paths == sql:
+            for ref in (old, target):
+                manifest = target_source(ref, ORACLE_R105C328_MANIFEST)
+                if hashlib.sha256(manifest.encode("utf-8")).hexdigest() != ORACLE_R105C328_MANIFEST_SHA256:
+                    raise RuntimeError("M40600_BLOCKED_R105C328_MANIFEST")
+            for path in sorted(sql):
+                previous = ORACLE_R105C322_REVIEWED_SQL[path]
+                if (git("rev-parse", old + ":" + path) != previous["blob"]
+                    or hashlib.sha256(target_source(old, path).encode("utf-8")).hexdigest() != previous["sha256"]):
+                    raise RuntimeError("M40600_BLOCKED_R105C328_PREDECESSOR")
+            reviewed = ORACLE_R105C328_REVIEWED_SQL
+        else:
             raise RuntimeError("M40600_BLOCKED_R105C322_NOT_NEW_PAIR")
-        reviewed = ORACLE_R105C322_REVIEWED_SQL
     if reviewed is None:
         raise RuntimeError("M40600_BLOCKED_NEW_SQL_REVIEW")
 

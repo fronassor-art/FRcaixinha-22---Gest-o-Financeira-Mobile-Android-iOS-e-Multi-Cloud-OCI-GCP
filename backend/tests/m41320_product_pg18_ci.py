@@ -143,8 +143,26 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
                 """, table, cmd, role)
                 for policy in prior_policies:
                     await owner.execute(f"DROP POLICY {policy['name']} ON public.{table}")
+        # Execute actual PL/pgSQL profiles, not just the DDL builder.
+        artifacts = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                    "scripts/frfinance_r105c322_manual_acl_artifacts.py"))
+        async def exact_profile(installed):
+            for guard in (candidate["_profile"](installed=installed),
+                          artifacts["_explicit_grants"](installed=installed)):
+                await owner.execute(guard.replace(candidate["OWNER"], role))
+        await exact_profile(False)
         for stmt in candidate["acl_steps"](role):
             await owner.execute(stmt)
+        await exact_profile(True)
+        try:
+            async with owner.transaction():
+                await owner.execute("DROP POLICY r105c319_manual_insert_limit ON public.fr_v23_receipts")
+                await exact_profile(True)
+        except asyncpg.PostgresError as exc:
+            assert exc.sqlstate == "P0001" and "R105C319_POLICY_STATE" in str(exc)
+        else:
+            raise AssertionError("R105C328_PARTIAL_POLICY_ACCEPTED")
+        await exact_profile(True)
         assert await owner.fetchval("""
             SELECT count(*) FROM pg_policies WHERE schemaname='public'
             AND policyname LIKE 'r105c319_manual_%' AND roles=ARRAY[$1::name]
@@ -268,6 +286,7 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
             await owner.execute(f"REVOKE EXECUTE ON FUNCTION {sig} FROM {app}")
         for stmt in candidate["acl_steps"](role, undo=True):
             await owner.execute(stmt)
+        await exact_profile(False)
         for cmd, mapping in (("INSERT", inserts), ("UPDATE", updates)):
             for table in mapping:
                 assert await owner.fetchval(
@@ -297,6 +316,7 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
     print("R105C319_MANUAL_ACL_RLS_INVERSE=PASS")
     print("R105C320_LEGACY_HELPER_DENIED_AND_SCOPE_ENFORCED=PASS")
     print("R105C322_CANONICAL_POLICY_DRIFT_DENIED=PASS")
+    print("R105C328_ACTUAL_PLPGSQL_PROFILES_AND_INVERSE=PASS")
 
 async def main():
     expected={"GITHUB_ACTIONS":"true","FRCAIXINHA_CI_ISOLATED":"1","PGHOST":"127.0.0.1","PGPORT":"5432","PGUSER":"postgres","PGPASSWORD":"ci-test-only","PGDATABASE":"frcaixinha_ci","PIX_REAL":"OFF","PAGAMENTOS_REAIS":"OFF","ATIVACAO_REAL":"OFF"}

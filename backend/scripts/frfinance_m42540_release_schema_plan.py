@@ -98,24 +98,37 @@ R105C322_MANUAL_OWNER_CANDIDATES = {
     "backend/migrations/candidates/r105c322_manual_receipt_owner_acl_rollback.sql": "0232671f759d89b28a4ec6b2c87e8971d466be316d6bda2d0c7dd0026c562ab2"
 }
 
+R105C328_MANUAL_OWNER_CANDIDATES = {
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl.sql": "be2dd10c9fdfba16d0ab59df139db8da5520baac68a19fec9e1e99c73810510f",
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl_rollback.sql": "bc1ee92ac86bfb6c369d9be6bc91284b88d88dd1cce3683b7a14438a0e3d2199"
+}
+
 def r105c322_owner_acl_inventory(root=ROOT, tracked=None):
     """Absent pair is valid in the reviewed predecessor; partial pair is not."""
     expected = set(R105C322_MANUAL_OWNER_CANDIDATES)
     present = expected.intersection(tracked) if tracked is not None else {p for p in expected if (Path(root)/p).is_file()}
     if present and present != expected:
         raise PlanDenied("M42540_R105C322_CANDIDATE_SET")
+    if not present:
+        return []
+    raw_files = {path: (Path(root)/path).read_bytes() for path in present}
+    digests = {path: sha256(raw).hexdigest() for path, raw in raw_files.items()}
+    if digests == R105C322_MANUAL_OWNER_CANDIDATES:
+        superseded = True
+    elif digests == R105C328_MANUAL_OWNER_CANDIDATES:
+        superseded = False
+    else:
+        raise PlanDenied("M42540_R105C322_CANDIDATE_HASH")
     rows = []
     for path in sorted(present):
-        raw = (Path(root)/path).read_bytes()
-        digest = R105C322_MANUAL_OWNER_CANDIDATES[path]
-        blob = blob_sha(raw)
-        if sha256(raw).hexdigest() != digest or (tracked is not None and tracked[path] != blob):
+        blob = blob_sha(raw_files[path])
+        if tracked is not None and tracked[path] != blob:
             raise PlanDenied("M42540_R105C322_CANDIDATE_HASH")
-        rows.append({"version":"R105C322_MANUAL_OWNER_ACL","path":path,"git_blob":blob,
-            "sha256":digest,"classification":"CANDIDATE_ONLY",
+        rows.append({"version":"R105C322_MANUAL_OWNER_ACL" if superseded else "R105C328_MANUAL_OWNER_ACL","path":path,"git_blob":blob,
+            "sha256":digests[path],"classification":"CANDIDATE_ONLY",
             "execution_scope":"ORACLE_OPERATIONAL_GUARDED",
-            "application":"OWNER_AUTHORIZATION_REQUIRED",
-            "prerequisite":"READ_BOUNDARY_AND_RESTORE_PROOF_NO_APP_EXECUTE",
+            "application":"DO_NOT_APPLY" if superseded else "OWNER_AUTHORIZATION_REQUIRED",
+            "prerequisite":"SUPERSEDED_PLPGSQL_SYNTAX_ERROR" if superseded else "READ_BOUNDARY_AND_RESTORE_PROOF_NO_APP_EXECUTE",
             "apply_authorized":False})
     return rows
 

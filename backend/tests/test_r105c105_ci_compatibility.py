@@ -99,7 +99,22 @@ def test_r105c322_manual_owner_pair_is_exact_candidate_only():
             "0232671f759d89b28a4ec6b2c87e8971d466be316d6bda2d0c7dd0026c562ab2",
         ),
     }
-    assert set(plan.R105C322_MANUAL_OWNER_CANDIDATES) == set(expected)
+    revised = {
+        "backend/migrations/candidates/r105c322_manual_receipt_owner_acl.sql": [
+                "02be5b1b92dbf17bf17544f3a1244e7238bca738",
+                "be2dd10c9fdfba16d0ab59df139db8da5520baac68a19fec9e1e99c73810510f"
+        ],
+        "backend/migrations/candidates/r105c322_manual_receipt_owner_acl_rollback.sql": [
+                "ded532571271cf37b02f170c05117b0bc6d6de9a",
+                "bc1ee92ac86bfb6c369d9be6bc91284b88d88dd1cce3683b7a14438a0e3d2199"
+        ]
+}
+    assert set(plan.R105C322_MANUAL_OWNER_CANDIDATES) == set(expected) == set(revised)
+    current = {p: (blob((ROOT / p).read_bytes()), sha256((ROOT / p).read_bytes()).hexdigest()) for p in expected}
+    revised = {p: tuple(v) for p, v in revised.items()}
+    assert current in (expected, revised)
+    superseded = current == expected
+    expected = current
     rows = plan.r105c322_owner_acl_inventory(ROOT, tracked)
     assert len(rows) == 2
     assert {r["path"] for r in rows} == set(expected)
@@ -112,14 +127,14 @@ def test_r105c322_manual_owner_pair_is_exact_candidate_only():
         assert blob(raw) == tracked[path] == git_blob
         assert sha256(raw).hexdigest() == digest
         assert row == {
-            "version": "R105C322_MANUAL_OWNER_ACL",
+            "version": "R105C322_MANUAL_OWNER_ACL" if superseded else "R105C328_MANUAL_OWNER_ACL",
             "path": path,
             "git_blob": git_blob,
             "sha256": digest,
             "classification": "CANDIDATE_ONLY",
-            "application": "OWNER_AUTHORIZATION_REQUIRED",
+            "application": "DO_NOT_APPLY" if superseded else "OWNER_AUTHORIZATION_REQUIRED",
             "execution_scope": "ORACLE_OPERATIONAL_GUARDED",
-            "prerequisite": "READ_BOUNDARY_AND_RESTORE_PROOF_NO_APP_EXECUTE",
+            "prerequisite": "SUPERSEDED_PLPGSQL_SYNTAX_ERROR" if superseded else "READ_BOUNDARY_AND_RESTORE_PROOF_NO_APP_EXECUTE",
             "apply_authorized": False,
         }
         assert delta.needs_independent_migration_review(path)
