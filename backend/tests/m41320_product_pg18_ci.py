@@ -349,6 +349,11 @@ async def main():
             winner=next(i for i,x in enumerate(responses) if x.status_code==200)
             selected=(row,row2)[winner];rid=responses[winner].json()["receipt_id"]
             assert (await post("/manual-receipts",selected))["receipt_id"]==rid
+            # Different request ID and amount, same external reference: not a new payment.
+            duplicate={**selected,"request_id":str(uuid4()),"cents":100}
+            await post("/manual-receipts",duplicate,h,409)
+            assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_receipts WHERE tenant_id=$1 AND contribution_id=$2",t,obligation)==1
+            print("R105C314_DUPLICATE_EXTERNAL_REFERENCE_DENIED=PASS")
             assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==0
             waiting=await position("2027-01-11")
             assert waiting["overdue_cents"]==10000 and waiting["pending_overdue_cents"]==6000

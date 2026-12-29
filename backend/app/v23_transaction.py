@@ -1,6 +1,8 @@
 """V2.3 execution in the original FastAPI / original financial pool.
 
-One stored-function call per HTTP operation, committed before returning data.
+One mutation per HTTP operation, committed before returning data.
+Manual receipt mutations additionally verify the existing receipt projection
+inside the same transaction, before the commit.
 No legacy custom-GUC context, separate pool, database, startup task or retry.
 The release dependency is deliberately denied until the authoritative schema,
 executor privileges and custody have been independently accepted.
@@ -108,6 +110,30 @@ def _check_financial_ack(statement, args, row):
     except (KeyError, TypeError, ValueError, AttributeError, IndexError):
         _financial_ack_denied()
     if not valid:
+        _financial_ack_denied()
+
+
+# R105C314: a valid acknowledgement alone is not evidence of a matching
+# receipt. Read the same authorized receipt inside the open transaction.
+# Do not return the readback, retry the mutation, or claim bank settlement.
+_MANUAL_RECORD = "SELECT public.fr_v23_record($1,$2,$3,$4,$5,$6,$7,$8,$9) AS receipt_id"
+
+
+async def _verify_manual_receipt_readback(conn, statement, args, ack):
+    if statement not in (_MANUAL_RECORD, _FINANCIAL_REVIEW):
+        return
+    receipt_id = ack["receipt_id"] if statement == _MANUAL_RECORD else args[2]
+    read_args = (args[0], args[1], receipt_id)
+    receipt = await conn.fetchrow(_FINANCIAL_RECEIPT, *read_args)
+    _check_financial_ack(_FINANCIAL_RECEIPT, read_args, receipt)
+    if statement == _MANUAL_RECORD:
+        # Idempotent record replay may return a receipt in a later state.
+        # Its original contribution, amount, method and occurrence are immutable.
+        expected = (args[3], args[4], args[5], args[6])
+        actual = tuple(receipt[k] for k in ("contribution_id", "amount_cents", "method", "occurred"))
+        if actual != expected:
+            _financial_ack_denied()
+    elif receipt["state"] != ack["state"]:
         _financial_ack_denied()
 
 
@@ -377,6 +403,8 @@ class V23ReadTransaction:
                     if row is None:
                         _ci_read_diagnostic("empty_readback")
                         raise HTTPException(503, "Authenticated read unavailable.")
+                    if statement == _FINANCIAL_RECEIPT:
+                        _check_financial_ack(statement, args, row)
                 return row
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
             raise
@@ -426,6 +454,7 @@ class V23Transaction:
                         raise
                     try:
                         _check_financial_ack(statement, args, row)
+                        await _verify_manual_receipt_readback(conn, statement, args, row)
                     except Exception as exc:
                         _ci_read_diagnostic("transaction_ack", exc)
                         raise

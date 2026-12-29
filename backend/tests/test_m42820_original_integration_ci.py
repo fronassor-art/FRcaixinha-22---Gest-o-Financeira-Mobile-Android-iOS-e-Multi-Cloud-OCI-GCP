@@ -214,8 +214,10 @@ async def test_m42854_financial_acknowledgement_before_commit(monkeypatch):
                     if self.connection.lost_commit:
                         raise TimeoutError("private commit outcome")
     class Connection:
-        def __init__(self, result, *, lost_commit=False, identity=True):
+        def __init__(self, result, *, readback=None, lost_commit=False, identity=True):
             self.result = result
+            self.readback = readback
+            self.queries = []
             self.identity = identity
             self.lost_commit = lost_commit
             self.calls = self.commits = self.rollbacks = 0
@@ -233,7 +235,12 @@ async def test_m42854_financial_acknowledgement_before_commit(monkeypatch):
         async def fetchrow(self, query, *args):
             assert self.open
             self.calls += 1
+            self.queries.append((query, args))
             await asyncio.sleep(0)
+            if self.calls == 2:
+                assert query == v23_transaction._FINANCIAL_RECEIPT
+                assert args == (token, tenant, receipt)
+                return self.readback
             return self.result
     day = date(2027, 1, 10)
     record_args = (token, tenant, request, actor, 15000, "DINHEIRO", day, "CI-REF", "CI-EVIDENCE")
@@ -276,7 +283,8 @@ async def test_m42854_financial_acknowledgement_before_commit(monkeypatch):
     ]
     for name, args, valid, invalid in cases:
         for row in [valid,*invalid]:
-            conn = Connection(row)
+            readback = {**receipt_row, "state": valid["state"]} if name == "review" else receipt_row
+            conn = Connection(row, readback=readback)
             async def pool():
                 return conn
             monkeypatch.setattr(v23_transaction, "get_db_pool", pool)
@@ -291,23 +299,41 @@ async def test_m42854_financial_acknowledgement_before_commit(monkeypatch):
                 assert (conn.commits,conn.rollbacks) == (0,1)
             with pytest.raises(HTTPException):
                 await executor.fetchrow(sql[name], *args)
-            assert conn.calls == 1
+            assert conn.calls == (2 if row is valid and name in ("record", "review") else 1)
+    # A syntactically valid write ACK must roll back on inconsistent readback.
+    for invalid_readback in (None, {**receipt_row,"receipt_id":uuid4()},
+                             {**receipt_row,"contribution_id":uuid4()},
+                             {**receipt_row,"amount_cents":14999},
+                             {**receipt_row,"method":"PIX_EXTERNO"},
+                             {**receipt_row,"occurred":date(2027,1,11)},
+                             {**receipt_row,"bank_reconciled":True}):
+        conn = Connection({"receipt_id":receipt}, readback=invalid_readback)
+        with pytest.raises(HTTPException) as exc:
+            await v23_transaction.V23Transaction().fetchrow(sql["record"], *record_args)
+        assert exc.value.status_code == 503
+        assert (conn.calls,conn.commits,conn.rollbacks) == (2,0,1)
+    # A review state must be corroborated by the same receipt projection.
+    conn = Connection({"state":"CONFIRMED"}, readback=receipt_row)
+    with pytest.raises(HTTPException) as exc:
+        await v23_transaction.V23Transaction().fetchrow(sql["review"], token,tenant,receipt,"CONFIRM",request,day,"CI-EVIDENCE")
+    assert exc.value.status_code == 503
+    assert (conn.calls,conn.commits,conn.rollbacks) == (2,0,1)
     # Concurrent use of one request executor must not issue a second SQL call.
-    conn = Connection({"receipt_id": receipt})
+    conn = Connection({"receipt_id": receipt}, readback=receipt_row)
     executor = v23_transaction.V23Transaction()
     outcomes = await asyncio.gather(executor.fetchrow(sql["record"], *record_args),
                                     executor.fetchrow(sql["record"], *record_args),
                                     return_exceptions=True)
     assert sum(isinstance(x, HTTPException) for x in outcomes) == 1
-    assert (conn.calls,conn.commits,conn.rollbacks) == (1,1,0)
+    assert (conn.calls,conn.commits,conn.rollbacks) == (2,1,0)
     # A lost response after commit remains ambiguous; no rollback claim or retry.
-    conn = Connection({"receipt_id": receipt}, lost_commit=True)
+    conn = Connection({"receipt_id": receipt}, readback=receipt_row, lost_commit=True)
     executor = v23_transaction.V23Transaction()
     with pytest.raises(TimeoutError):
         await executor.fetchrow(sql["record"], *record_args)
     with pytest.raises(HTTPException):
         await executor.fetchrow(sql["record"], *record_args)
-    assert (conn.calls,conn.commits,conn.rollbacks) == (1,1,0)
+    assert (conn.calls,conn.commits,conn.rollbacks) == (2,1,0)
 
     # M42914: reject mismatched/missing server identity before any product SQL.
     for identity in (False, None):
