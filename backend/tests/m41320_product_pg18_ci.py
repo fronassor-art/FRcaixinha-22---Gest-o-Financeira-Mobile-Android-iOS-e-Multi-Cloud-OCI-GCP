@@ -149,6 +149,31 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
             SELECT count(*) FROM pg_policies WHERE schemaname='public'
             AND policyname LIKE 'r105c319_manual_%' AND roles=ARRAY[$1::name]
         """, role) == 14
+        # The actual candidate rollback must reject policy expression drift,
+        # not just matching names/roles. Reparse expected expressions under
+        # the same relation OIDs; the transient comparison policies disappear.
+        artifacts = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                    "scripts/frfinance_r105c322_manual_acl_artifacts.py"))
+        for stmt in artifacts["expression_check_steps"](role):
+            await owner.execute(stmt)
+        try:
+            async with owner.transaction():
+                await owner.execute("""
+                    ALTER POLICY r105c319_manual_update_limit ON public.contributions
+                    USING (true) WITH CHECK (true)
+                """)
+                for stmt in artifacts["expression_check_steps"](role):
+                    await owner.execute(stmt)
+        except asyncpg.PostgresError as exc:
+            assert exc.sqlstate == "P0001" and "R105C322_POLICY_EXPRESSION" in str(exc)
+        else:
+            raise AssertionError("R105C322_DRIFT_ACCEPTED")
+        for stmt in artifacts["expression_check_steps"](role):
+            await owner.execute(stmt)
+        assert await owner.fetchval("""
+            SELECT count(*) FROM pg_policies WHERE schemaname='public'
+            AND policyname LIKE 'r105c322_verify_%'
+        """) == 0
         # Do not grant the forbidden legacy GUC helper to make the test pass.
         assert await owner.fetchval("""
             SELECT count(*)>0 AND bool_and(NOT has_function_privilege($1::name,p.oid,'EXECUTE'))
@@ -271,6 +296,7 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
     print("R105C317_MANUAL_ONLY_NARROW_ACL_ROLLBACK=PASS")
     print("R105C319_MANUAL_ACL_RLS_INVERSE=PASS")
     print("R105C320_LEGACY_HELPER_DENIED_AND_SCOPE_ENFORCED=PASS")
+    print("R105C322_CANONICAL_POLICY_DRIFT_DENIED=PASS")
 
 async def main():
     expected={"GITHUB_ACTIONS":"true","FRCAIXINHA_CI_ISOLATED":"1","PGHOST":"127.0.0.1","PGPORT":"5432","PGUSER":"postgres","PGPASSWORD":"ci-test-only","PGDATABASE":"frcaixinha_ci","PIX_REAL":"OFF","PAGAMENTOS_REAIS":"OFF","ATIVACAO_REAL":"OFF"}

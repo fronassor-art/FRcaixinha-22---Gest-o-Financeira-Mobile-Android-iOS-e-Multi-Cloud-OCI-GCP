@@ -1,0 +1,16 @@
+{
+  "schema": "FR_FINANCE_R105C322_REVIEWED_SOURCE_PAIR",
+  "base": "3121a9856cc402e2552c30812996a2c5d1b92ee2",
+  "classification": "CANDIDATE_ONLY",
+  "apply_authorized": false,
+  "files": {
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl.sql": {
+      "blob": "56e4c67d52fa427c38a897032a08328ea259410a",
+      "sha256": "e6d7bf0b6d8e89ff9309878413c41ebd990fca725ffa9afeaab7c106a3ef09b7"
+    },
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl_rollback.sql": {
+      "blob": "f2f50b073b8c2087e4e88f1e71a6d611cc143140",
+      "sha256": "0232671f759d89b28a4ec6b2c87e8971d466be316d6bda2d0c7dd0026c562ab2"
+    }
+  }
+}

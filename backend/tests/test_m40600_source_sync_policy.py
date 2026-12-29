@@ -331,3 +331,66 @@ def test_r105c265_reviewed_pair_includes_unchanged_forward_sql():
     }
     assert paths["backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql"]["sha256"] == "c5582531caaa97714e8a74dce0fccfd7d29e2d4ce0bc49a22a170728f5fcf298"
     assert paths["backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql"]["blob"] == "755be89951fbc9a115d4746d2dd386728211520c"
+
+
+def test_r105c322_prepared_manifest_pins_exact_pair():
+    import hashlib
+    import json
+    import runpy
+    import subprocess
+    from unittest.mock import patch
+    from unittest import TestCase
+
+    artifacts = runpy.run_path(str(ROOT / "backend/scripts/frfinance_r105c322_manual_acl_artifacts.py"))
+    pins = artifacts["candidate_pins"]()
+    assert pins == policy.ORACLE_R105C322_REVIEWED_SQL
+    manifest = (ROOT / policy.ORACLE_R105C322_MANIFEST).read_text()
+    assert hashlib.sha256(manifest.encode()).hexdigest() == policy.ORACLE_R105C322_MANIFEST_SHA256
+    assert json.loads(manifest)["files"] == pins
+    assert json.loads(manifest)["apply_authorized"] is False
+    paths = sorted(pins)
+    old, target = "b"*40, "a"*40
+    delta = list(paths)
+    predecessor_tree = ""
+    content = {p: artifacts["render_candidate"](undo=p.endswith("_rollback.sql")).encode() for p in paths}
+    blob = {p: pins[p]["blob"] for p in paths}
+    manifests = {old: manifest, target: manifest}
+
+    def git(*args):
+        if args[0] == "diff":
+            return "\n".join(delta)
+        if args[0] == "ls-tree":
+            return predecessor_tree
+        assert args[0] == "rev-parse"
+        return blob[args[1].split(":",1)[1]]
+
+    def read(args, **kwargs):
+        assert args[:2] == ["git", "show"]
+        return subprocess.CompletedProcess(args, 0, content[args[2].split(":",1)[1]])
+
+    check = TestCase().assertRaisesRegex
+    with patch.object(policy,"git",git), patch.object(policy,"target_source",lambda ref,path: manifests[ref]), patch.object(policy.subprocess,"run",read):
+        policy.verify_oracle_sql(old,target)
+        manifests[old] += " "
+        with check(RuntimeError,"R105C322_MANIFEST"):
+            policy.verify_oracle_sql(old,target)
+        manifests[old] = manifest
+        manifests[target] += " "
+        with check(RuntimeError,"R105C322_MANIFEST"):
+            policy.verify_oracle_sql(old,target)
+        manifests[target] = manifest
+        predecessor_tree = paths[0]
+        with check(RuntimeError,"R105C322_NOT_NEW_PAIR"):
+            policy.verify_oracle_sql(old,target)
+        predecessor_tree = ""
+        delta.pop()
+        with check(RuntimeError,"NEW_SQL_REVIEW"):
+            policy.verify_oracle_sql(old,target)
+        delta.append(paths[1])
+        content[paths[0]] += b" "
+        with check(RuntimeError,"SQL_HASH"):
+            policy.verify_oracle_sql(old,target)
+        content[paths[0]] = content[paths[0]][:-1]
+        blob[paths[1]] = "0"*40
+        with check(RuntimeError,"SQL_HASH"):
+            policy.verify_oracle_sql(old,target)

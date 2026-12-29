@@ -167,6 +167,22 @@ ORACLE_R105C265_REVIEWED_SQL = {
     "backend/migrations/candidates/r105c258_member_readonly_pilot_acl_rollback.sql": {"sha256": "c5582531caaa97714e8a74dce0fccfd7d29e2d4ce0bc49a22a170728f5fcf298", "blob": "755be89951fbc9a115d4746d2dd386728211520c"},
 }
 
+# R105C322 two-phase review: predecessor must already contain the immutable
+# manifest, neither SQL file may exist there, and both new blobs must match.
+# This is source transfer only; no authority to apply either artifact.
+ORACLE_R105C322_MANIFEST = "docs/FR_FINANCE_R105C322_SOURCE_PAIR.json"
+ORACLE_R105C322_MANIFEST_SHA256 = "7cb1952771f0a2592419972236536575feabcf980b158b40a6919cd3077a91eb"
+ORACLE_R105C322_REVIEWED_SQL = {
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl.sql": {
+        "blob": "56e4c67d52fa427c38a897032a08328ea259410a",
+        "sha256": "e6d7bf0b6d8e89ff9309878413c41ebd990fca725ffa9afeaab7c106a3ef09b7"
+    },
+    "backend/migrations/candidates/r105c322_manual_receipt_owner_acl_rollback.sql": {
+        "blob": "f2f50b073b8c2087e4e88f1e71a6d611cc143140",
+        "sha256": "0232671f759d89b28a4ec6b2c87e8971d466be316d6bda2d0c7dd0026c562ab2"
+    }
+}
+
 ORACLE_MAIN_CI = "Validação da atualização AI Studio"
 ORACLE_POLICY_CI = "FR Finance M40600 guarded Termux source-only sync policy"
 
@@ -281,6 +297,16 @@ def verify_oracle_sql(old, target):
         ORACLE_R105C264_PREDECESSOR: ORACLE_R105C264_REVIEWED_SQL,
         ORACLE_R105C265_PREDECESSOR: ORACLE_R105C265_REVIEWED_SQL,
     }.get(old)
+    if reviewed is None and sql == set(ORACLE_R105C322_REVIEWED_SQL):
+        # Review is pinned in the already-synchronized predecessor, not in
+        # untrusted incoming SQL. The pair must be new and the manifest unchanged.
+        for ref in (old, target):
+            manifest = target_source(ref, ORACLE_R105C322_MANIFEST)
+            if hashlib.sha256(manifest.encode("utf-8")).hexdigest() != ORACLE_R105C322_MANIFEST_SHA256:
+                raise RuntimeError("M40600_BLOCKED_R105C322_MANIFEST")
+        if git("ls-tree", "--name-only", old, "--", *sorted(sql)):
+            raise RuntimeError("M40600_BLOCKED_R105C322_NOT_NEW_PAIR")
+        reviewed = ORACLE_R105C322_REVIEWED_SQL
     if reviewed is None:
         raise RuntimeError("M40600_BLOCKED_NEW_SQL_REVIEW")
 
