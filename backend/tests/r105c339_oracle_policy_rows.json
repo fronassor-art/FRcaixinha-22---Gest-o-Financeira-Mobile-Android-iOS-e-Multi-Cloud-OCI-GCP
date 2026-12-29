@@ -1,0 +1,162 @@
+{
+  "checkpoint": "R105C339",
+  "source": "operator read-only Oracle output, 2026-12-29",
+  "search_path": "pg_catalog, pg_temp",
+  "digest": "83a407ea926a367a9559677c601b4f10c6acacabda9894b5a2a3a60cc4b56fa0",
+  "policies": [
+    {
+      "tablename": "fr_v23_receipts",
+      "policyname": "r105c319_manual_insert_allow",
+      "cmd": "INSERT",
+      "permissive": "PERMISSIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": null,
+      "with_check": "true"
+    },
+    {
+      "tablename": "fr_v23_receipts",
+      "policyname": "r105c319_manual_insert_limit",
+      "cmd": "INSERT",
+      "permissive": "RESTRICTIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": null,
+      "with_check": "((EXISTS ( SELECT 1\n   FROM (public.cycles cy\n     JOIN public.fr_v23_policy p ON ((p.cycle_id = cy.id)))\n  WHERE ((cy.id = fr_v23_receipts.cycle_id) AND (cy.tenant_id = fr_v23_receipts.tenant_id) AND ((cy.status)::text = 'ABERTO'::text) AND (p.mode = ANY (ARRAY['MANUAL'::text, 'HYBRID'::text]))))) AND (EXISTS ( SELECT 1\n   FROM public.contributions co\n  WHERE ((co.id = fr_v23_receipts.contribution_id) AND (co.tenant_id = fr_v23_receipts.tenant_id) AND (co.cycle_id = fr_v23_receipts.cycle_id)))))"
+    },
+    {
+      "tablename": "fr_v23_events",
+      "policyname": "r105c319_manual_insert_allow",
+      "cmd": "INSERT",
+      "permissive": "PERMISSIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": null,
+      "with_check": "true"
+    },
+    {
+      "tablename": "fr_v23_events",
+      "policyname": "r105c319_manual_insert_limit",
+      "cmd": "INSERT",
+      "permissive": "RESTRICTIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": null,
+      "with_check": "(EXISTS ( SELECT 1\n   FROM public.fr_v23_receipts r\n  WHERE ((r.id = fr_v23_events.receipt_id) AND (r.tenant_id = fr_v23_events.tenant_id))))"
+    },
+    {
+      "tablename": "ledger_accounts",
+      "policyname": "r105c319_manual_insert_allow",
+      "cmd": "INSERT",
+      "permissive": "PERMISSIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": null,
+      "with_check": "true"
+    },
+    {
+      "tablename": "ledger_accounts",
+      "policyname": "r105c319_manual_insert_limit",
+      "cmd": "INSERT",
+      "permissive": "RESTRICTIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": null,
+      "with_check": "((EXISTS ( SELECT 1\n   FROM (public.cycles cy\n     JOIN public.fr_v23_policy p ON ((p.cycle_id = cy.id)))\n  WHERE ((cy.id = ledger_accounts.cycle_id) AND (cy.tenant_id = ledger_accounts.tenant_id) AND ((cy.status)::text = 'ABERTO'::text) AND (p.mode = ANY (ARRAY['MANUAL'::text, 'HYBRID'::text]))))) AND (((cycle_account_kind = 'MANUAL_DOCUMENTED'::text) AND ((account_type)::text = 'ASSET'::text)) OR ((cycle_account_kind = 'MEMBER_CAPITAL'::text) AND ((account_type)::text = 'EQUITY'::text))))"
+    },
+    {
+      "tablename": "ledger_transactions",
+      "policyname": "r105c319_manual_insert_allow",
+      "cmd": "INSERT",
+      "permissive": "PERMISSIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": null,
+      "with_check": "true"
+    },
+    {
+      "tablename": "ledger_transactions",
+      "policyname": "r105c319_manual_insert_limit",
+      "cmd": "INSERT",
+      "permissive": "RESTRICTIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": null,
+      "with_check": "((EXISTS ( SELECT 1\n   FROM (public.cycles cy\n     JOIN public.fr_v23_policy p ON ((p.cycle_id = cy.id)))\n  WHERE ((cy.id = ledger_transactions.cycle_id) AND (cy.tenant_id = ledger_transactions.tenant_id) AND ((cy.status)::text = 'ABERTO'::text) AND (p.mode = ANY (ARRAY['MANUAL'::text, 'HYBRID'::text]))))) AND ((reference_id)::text ~~ 'V23:%'::text))"
+    },
+    {
+      "tablename": "ledger_entries",
+      "policyname": "r105c319_manual_insert_allow",
+      "cmd": "INSERT",
+      "permissive": "PERMISSIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": null,
+      "with_check": "true"
+    },
+    {
+      "tablename": "ledger_entries",
+      "policyname": "r105c319_manual_insert_limit",
+      "cmd": "INSERT",
+      "permissive": "RESTRICTIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": null,
+      "with_check": "(EXISTS ( SELECT 1\n   FROM (public.ledger_transactions tx\n     JOIN public.ledger_accounts a ON (((a.id = ledger_entries.account_id) AND (a.tenant_id = tx.tenant_id) AND (a.cycle_id = tx.cycle_id))))\n  WHERE ((tx.id = ledger_entries.transaction_id) AND (tx.tenant_id = ledger_entries.tenant_id) AND ((tx.reference_id)::text ~~ 'V23:%'::text) AND (a.cycle_account_kind = ANY (ARRAY['MANUAL_DOCUMENTED'::text, 'MEMBER_CAPITAL'::text])))))"
+    },
+    {
+      "tablename": "contributions",
+      "policyname": "r105c319_manual_update_allow",
+      "cmd": "UPDATE",
+      "permissive": "PERMISSIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": "true",
+      "with_check": "true"
+    },
+    {
+      "tablename": "contributions",
+      "policyname": "r105c319_manual_update_limit",
+      "cmd": "UPDATE",
+      "permissive": "RESTRICTIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": "(EXISTS ( SELECT 1\n   FROM (public.cycles cy\n     JOIN public.fr_v23_policy p ON ((p.cycle_id = cy.id)))\n  WHERE ((cy.id = contributions.cycle_id) AND (cy.tenant_id = contributions.tenant_id) AND ((cy.status)::text = 'ABERTO'::text) AND (p.mode = ANY (ARRAY['MANUAL'::text, 'HYBRID'::text])))))",
+      "with_check": "(EXISTS ( SELECT 1\n   FROM (public.cycles cy\n     JOIN public.fr_v23_policy p ON ((p.cycle_id = cy.id)))\n  WHERE ((cy.id = contributions.cycle_id) AND (cy.tenant_id = contributions.tenant_id) AND ((cy.status)::text = 'ABERTO'::text) AND (p.mode = ANY (ARRAY['MANUAL'::text, 'HYBRID'::text])))))"
+    },
+    {
+      "tablename": "ledger_accounts",
+      "policyname": "r105c319_manual_update_allow",
+      "cmd": "UPDATE",
+      "permissive": "PERMISSIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": "true",
+      "with_check": "true"
+    },
+    {
+      "tablename": "ledger_accounts",
+      "policyname": "r105c319_manual_update_limit",
+      "cmd": "UPDATE",
+      "permissive": "RESTRICTIVE",
+      "roles": [
+        "frc_ai_v23_owner"
+      ],
+      "qual": "((EXISTS ( SELECT 1\n   FROM (public.cycles cy\n     JOIN public.fr_v23_policy p ON ((p.cycle_id = cy.id)))\n  WHERE ((cy.id = ledger_accounts.cycle_id) AND (cy.tenant_id = ledger_accounts.tenant_id) AND ((cy.status)::text = 'ABERTO'::text) AND (p.mode = ANY (ARRAY['MANUAL'::text, 'HYBRID'::text]))))) AND (((cycle_account_kind = 'MANUAL_DOCUMENTED'::text) AND ((account_type)::text = 'ASSET'::text)) OR ((cycle_account_kind = 'MEMBER_CAPITAL'::text) AND ((account_type)::text = 'EQUITY'::text))))",
+      "with_check": "((EXISTS ( SELECT 1\n   FROM (public.cycles cy\n     JOIN public.fr_v23_policy p ON ((p.cycle_id = cy.id)))\n  WHERE ((cy.id = ledger_accounts.cycle_id) AND (cy.tenant_id = ledger_accounts.tenant_id) AND ((cy.status)::text = 'ABERTO'::text) AND (p.mode = ANY (ARRAY['MANUAL'::text, 'HYBRID'::text]))))) AND (((cycle_account_kind = 'MANUAL_DOCUMENTED'::text) AND ((account_type)::text = 'ASSET'::text)) OR ((cycle_account_kind = 'MEMBER_CAPITAL'::text) AND ((account_type)::text = 'EQUITY'::text))))"
+    }
+  ]
+}

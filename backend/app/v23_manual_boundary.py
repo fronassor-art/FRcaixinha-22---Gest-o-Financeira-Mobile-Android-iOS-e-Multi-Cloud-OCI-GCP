@@ -41,6 +41,47 @@ PROTECTED = ("sessions", "users", "tenants", "memberships", "cycles",
              "ledger_accounts", "ledger_transactions", "ledger_entries")
 assert len(EXPECTED_WRITES) == 40 and len(EXPECTED_POLICIES) == 14
 
+# R105C339: independent Oracle catalog output, reviewed against the frozen R105C322 SQL.
+ORACLE_REVIEWED_POLICY_DIGEST = "83a407ea926a367a9559677c601b4f10c6acacabda9894b5a2a3a60cc4b56fa0"
+ORACLE_PREDECESSOR_EXECUTE = frozenset({
+    "fr_v23_capital_days_scenario(text,uuid,uuid,uuid,date)",
+    "fr_v23_closing_basis(text,uuid,uuid,date)",
+    "fr_v23_contribution_position(text,uuid,uuid,uuid,date)",
+    "fr_v23_cycle_directory(text,uuid,integer)",
+    "fr_v23_cycle_summary(text,uuid,uuid)",
+    "fr_v23_dashboard(text,uuid)",
+    "fr_v23_exit_position(text,uuid,uuid,uuid)",
+    "fr_v23_expense_summary(text,uuid,uuid)",
+    "fr_v23_financial_integrity_preview(text,uuid,integer)",
+    "fr_v23_form_options(text,uuid,uuid,text,integer)",
+    "fr_v23_loan_directory(text,uuid)",
+    "fr_v23_member_cycle_preview(text,uuid,integer,uuid)",
+    "fr_v23_member_loan_simulation_inputs(text,uuid,uuid)",
+    "fr_v23_member_obligations(text,uuid,integer,uuid,uuid)",
+    "fr_v23_member_summary(text,uuid,uuid)",
+    "fr_v23_own_contracts(text,uuid)",
+    "fr_v23_quota_directory(text,uuid)",
+    "fr_v23_read_policy(text,uuid,uuid)",
+    "fr_v23_receipt(text,uuid,uuid)",
+    "fr_v23_reconciliation_position(text,uuid,uuid,uuid)",
+    "fr_v23_reserves(text,uuid,uuid)",
+    "fr_v23_workspace(text,uuid,uuid,integer)",
+})
+ORACLE_MANUAL_EXECUTE = frozenset({
+    "fr_v23_record(text,uuid,uuid,uuid,bigint,text,date,text,text)",
+    "fr_v23_review(text,uuid,uuid,text,uuid,date,text)",
+})
+ORACLE_CRITICAL_HASHES = {
+    "fr_v23_actor(text,uuid,boolean)": "a2e1b0e63ede8d93c15df7be99d6af9de397e665cb41325891b94a24bc383d61",
+    "fr_v23_record(text,uuid,uuid,uuid,bigint,text,date,text,text)": "16a535cd8758ed86a6fec502c085b55ac853527e49274e014d73f69363de52ac",
+    "fr_v23_review(text,uuid,uuid,text,uuid,date,text)": "a901383ca29dc09077b717dffa1c21494d8f818c7988c14936ea31f59ce23b69",
+    "fr_v23_receipt(text,uuid,uuid)": "3ef421b0a5da348805400a83d6fb8bf50c585fc5773d91644a7477987c55f386",
+    "fr_v23_state(uuid)": "77d8797cab4318078d7c2f5781274e0e13420080b4e279d85403aebf253e74d8",
+}
+ORACLE_LOCK_WRITES = frozenset((table, "id", "UPDATE") for table in
+                               ("sessions", "users", "tenants", "memberships"))
+
+
 
 async def require_manual_receipt_runtime_release():
     # Deliberately no environment flag, DSN, catalog receipt or general
@@ -143,7 +184,12 @@ async def inspect_manual_owner_profile(connection, *, disposable_ci=False):
     not an alternative Oracle identity. The owner-only report deliberately
     does not attest application EXECUTE, entire schema, or operational release.
     """
-    _need(type(disposable_ci) is bool, "MANUAL_PROFILE_KIND")
+    return await _inspect_manual_profile(connection, disposable_ci=disposable_ci, runtime=False)
+
+
+async def _inspect_manual_profile(connection, *, disposable_ci, runtime):
+    _need(type(disposable_ci) is bool and type(runtime) is bool and not (disposable_ci and runtime),
+          "MANUAL_PROFILE_KIND")
     owner, grantor, app = (
         ("frcaixinha_pg18_v23_owner_ci", "postgres", "frcaixinha_pg18_app")
         if disposable_ci else ("frc_ai_v23_owner", "frc_ai_owner", "frc_ai_app")
@@ -153,10 +199,16 @@ async def inspect_manual_owner_profile(connection, *, disposable_ci=False):
         AND current_setting('port')::int=$3
         AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999
         AND ($4::boolean OR (
-            inet_server_addr() IS NULL AND current_setting('transaction_read_only')='on'
+            NOT pg_is_in_recovery() AND (
+                (NOT $5::boolean AND inet_server_addr() IS NULL
+                 AND current_setting('transaction_read_only')='on')
+                OR ($5::boolean AND host(inet_server_addr())='127.0.0.1'
+                    AND host(inet_client_addr())='127.0.0.1'
+                    AND current_setting('transaction_read_only')='off')
+            )
         ))
     """, "frcaixinha_ci" if disposable_ci else "frcaixinha_aistudio_dev",
-        grantor, 5432 if disposable_ci else 5433, disposable_ci)
+        app if runtime else grantor, 5432 if disposable_ci else 5433, disposable_ci, runtime)
     _need(identity is True, "MANUAL_CATALOG_IDENTITY")
     roles = await connection.fetchval("""
         SELECT count(*)=2 AND bool_and(
@@ -209,3 +261,88 @@ async def inspect_manual_owner_profile(connection, *, disposable_ci=False):
              OR starts_with(policyname::text,'r105c322_verify_'))
     """)
     return verify_manual_profile_rows(explicit, effective, policies, owner=owner, grantor=grantor)
+
+
+def verify_oracle_manual_functions(rows, *, successor):
+    """Exact EXECUTE sets; the proposed successor is never inferred from a count."""
+    _need(type(successor) is bool, "MANUAL_EXECUTE_PROFILE")
+    indexed = {}
+    for row in rows:
+        signature = row["signature"].replace(" ", "")
+        _need(signature not in indexed, "MANUAL_FUNCTION_DUPLICATE")
+        indexed[signature] = row
+    legacy = indexed.pop("rls_user_active_tenants(uuid)", None)
+    _need(legacy is not None and legacy["owner_execute"] is False,
+          "MANUAL_LEGACY_HELPER")
+    _need(all(sig.startswith("fr_v23_") for sig in indexed), "MANUAL_FUNCTION_SCOPE")
+    _need(all(type(row["app_execute"]) is bool and row["public_execute"] is False
+              for row in indexed.values()), "MANUAL_FUNCTION_PUBLIC")
+    expected = ORACLE_PREDECESSOR_EXECUTE
+    if successor:
+        expected = expected | ORACLE_MANUAL_EXECUTE
+    _need({sig for sig, row in indexed.items() if row["app_execute"]} == expected,
+          "MANUAL_FUNCTION_EXECUTE")
+    for signature, digest in ORACLE_CRITICAL_HASHES.items():
+        row = indexed.get(signature)
+        _need(row is not None and row["sha256"] == digest
+              and row["owner"] == "frc_ai_v23_owner"
+              and row["security_definer"] is True and row["owner_execute"] is True
+              and tuple(row["config"]) == ("search_path=pg_catalog, pg_temp",),
+              "MANUAL_FUNCTION_DEFINITION")
+
+
+async def _attest_reviewed_oracle_profile(connection, *, successor):
+    """Catalog checks on the supplied transaction, no pool acquisition or release."""
+    _need(connection.is_in_transaction(), "MANUAL_TRANSACTION_REQUIRED")
+    mode = await connection.fetchval("""
+        SELECT current_setting('transaction_isolation')='repeatable read'
+          AND current_setting('search_path')='pg_catalog, pg_temp'
+    """)
+    _need(mode is True, "MANUAL_TRANSACTION_MODE")
+    digest = await _inspect_manual_profile(connection, disposable_ci=False, runtime=successor)
+    require_reviewed_policy_digest(digest, ORACLE_REVIEWED_POLICY_DIGEST)
+    broad = await connection.fetchval("""
+        SELECT count(*) FROM pg_class c
+        WHERE c.relnamespace='public'::regnamespace AND c.relname=ANY($1::text[])
+        AND has_table_privilege('frc_ai_v23_owner',c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+    """, list(PROTECTED))
+    _need(broad == 0, "MANUAL_PROTECTED_TABLE_WRITE")
+    writes = await connection.fetch("""
+        SELECT c.relname::text AS table_name,a.attname::text AS column_name,p.command
+        FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+        CROSS JOIN (VALUES ('INSERT'),('UPDATE')) p(command)
+        WHERE c.relnamespace='public'::regnamespace AND c.relname=ANY($1::text[])
+        AND a.attnum>0 AND NOT a.attisdropped
+        AND has_column_privilege('frc_ai_v23_owner',c.oid,a.attnum,p.command)
+    """, list(PROTECTED))
+    actual = {(row["table_name"],row["column_name"],row["command"]) for row in writes}
+    _need(len(writes) == len(actual) and actual == EXPECTED_WRITES | ORACLE_LOCK_WRITES,
+          "MANUAL_PROTECTED_COLUMN_WRITE")
+    functions = await connection.fetch("""
+        SELECT p.proname||'('||oidvectortypes(p.proargtypes)||')' AS signature,
+          pg_get_userbyid(p.proowner) AS owner,p.prosecdef AS security_definer,
+          coalesce(p.proconfig,ARRAY[]::text[]) AS config,
+          encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex') AS sha256,
+          has_function_privilege('frc_ai_app',p.oid,'EXECUTE') AS app_execute,
+          has_function_privilege('frc_ai_v23_owner',p.oid,'EXECUTE') AS owner_execute,
+          EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                 WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS public_execute
+        FROM pg_proc p WHERE p.pronamespace='public'::regnamespace
+        AND (starts_with(p.proname::text,'fr_v23_') OR p.proname='rls_user_active_tenants')
+    """)
+    verify_oracle_manual_functions(functions, successor=successor)
+
+
+async def attest_oracle_manual_predecessor(connection):
+    """Reviewed 22-EXECUTE Oracle profile: existing owner read-only transaction."""
+    await _attest_reviewed_oracle_profile(connection, successor=False)
+
+
+async def attest_oracle_manual_successor(connection):
+    """Proposed 24-EXECUTE profile: app transaction, still NO-GO.
+
+    No current router or executor calls this function. A separate reviewed
+    transaction integration, read-catalog compatibility, SQL cut and
+    operational authorization are required before any runtime use.
+    """
+    await _attest_reviewed_oracle_profile(connection, successor=True)

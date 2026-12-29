@@ -344,3 +344,115 @@ def test_r105c336_exact_catalog_contract_and_no_self_authorization():
     restrictive["with_check"] = "true"
     with pytest.raises(ManualCatalogDrift):
         validate(p=modified)
+
+
+def test_r105c340_reviewed_oracle_profile_and_distinct_successor():
+    import asyncio
+    from fastapi import HTTPException
+    import json
+    import re
+    from pathlib import Path
+    from app import v23_manual_boundary as m
+    from app.v23_read_boundary import (
+        READ_EXECUTE, R105C138_READ_EXECUTE, R105C174_READ_EXECUTE,
+        R105C215_SIGNATURE, R105C231_READ_EXECUTE, R105C244_SIGNATURE,
+    )
+    evidence = json.loads(Path(__file__).with_name("r105c339_oracle_policy_rows.json").read_text())
+    policies = evidence["policies"]
+    assert evidence["digest"] == m.ORACLE_REVIEWED_POLICY_DIGEST
+    candidate = (Path(__file__).resolve().parents[1] / "migrations/candidates/r105c322_manual_receipt_owner_acl.sql").read_text()
+    assert dict(re.findall(r"\('public\.(fr_v23_\w+\([^']+\))','([0-9a-f]{64})'\)",candidate)) == m.ORACLE_CRITICAL_HASHES
+    assert m.ORACLE_PREDECESSOR_EXECUTE == (
+        READ_EXECUTE | {R105C138_READ_EXECUTE,R105C215_SIGNATURE,R105C244_SIGNATURE}
+        | R105C174_READ_EXECUTE | R105C231_READ_EXECUTE
+    )
+    assert len(m.ORACLE_PREDECESSOR_EXECUTE) == 22
+    assert len(m.ORACLE_PREDECESSOR_EXECUTE | m.ORACLE_MANUAL_EXECUTE) == 24
+    effective = [dict(table_name=t,column_name=c,command=v)
+                 for t,c,v in sorted(m.EXPECTED_WRITES)]
+    explicit = [dict(**row, grantor="frc_ai_owner",grantee="frc_ai_v23_owner",grantable=False)
+                for row in effective]
+    full_writes = effective + [dict(table_name=t,column_name=c,command=v)
+                              for t,c,v in sorted(m.ORACLE_LOCK_WRITES)]
+    digest = m.verify_manual_profile_rows(explicit,effective,policies,
+                                          owner="frc_ai_v23_owner",grantor="frc_ai_owner")
+    m.require_reviewed_policy_digest(digest,m.ORACLE_REVIEWED_POLICY_DIGEST)
+    tampered = [dict(row) for row in policies]
+    limit = next(r for r in tampered if r["permissive"] == "RESTRICTIVE")
+    limit["with_check"] = "tenant_id IS NOT NULL"
+    with pytest.raises(m.ManualCatalogDrift):
+        m.require_reviewed_policy_digest(
+            m.verify_manual_profile_rows(explicit,effective,tampered,
+                owner="frc_ai_v23_owner",grantor="frc_ai_owner"),
+            m.ORACLE_REVIEWED_POLICY_DIGEST,
+        )
+
+    def functions(successor):
+        allowed = m.ORACLE_PREDECESSOR_EXECUTE | (m.ORACLE_MANUAL_EXECUTE if successor else set())
+        signatures = m.ORACLE_PREDECESSOR_EXECUTE | set(m.ORACLE_CRITICAL_HASHES)
+        return [dict(signature=sig, owner="frc_ai_v23_owner", security_definer=True,
+                     config=["search_path=pg_catalog, pg_temp"], sha256=m.ORACLE_CRITICAL_HASHES.get(sig,"0"*64),
+                     app_execute=sig in allowed, owner_execute=True, public_execute=False)
+                for sig in sorted(signatures)] + [
+                    dict(signature="rls_user_active_tenants(uuid)",owner_execute=False)
+                ]
+
+    for successor in (False,True):
+        rows = functions(successor)
+        m.verify_oracle_manual_functions(rows,successor=successor)
+        with pytest.raises(m.ManualCatalogDrift):
+            m.verify_oracle_manual_functions(rows,successor=not successor)
+        for field,value in (("sha256","0"*64),("security_definer",False),
+                            ("config",[]),("public_execute",True),("owner_execute",False)):
+            altered = [dict(row) for row in rows]
+            record = next(r for r in altered if r["signature"].startswith("fr_v23_record("))
+            record[field] = value
+            with pytest.raises(m.ManualCatalogDrift):
+                m.verify_oracle_manual_functions(altered,successor=successor)
+        for sig in ("fr_v23_actor(text,uuid,boolean)","fr_v23_receipt(text,uuid,uuid)"):
+            altered = [dict(row) for row in rows]
+            row = next(r for r in altered if r["signature"] == sig)
+            row["app_execute"] = not row["app_execute"]
+            with pytest.raises(m.ManualCatalogDrift):
+                m.verify_oracle_manual_functions(altered,successor=successor)
+        altered = [dict(row) for row in rows]
+        altered[-1]["owner_execute"] = True
+        with pytest.raises(m.ManualCatalogDrift):
+            m.verify_oracle_manual_functions(altered,successor=successor)
+
+    class Connection:
+        def __init__(self, successor=False, *, in_transaction=True, mode=True,
+                     identity=True, writes=full_writes, policy_rows=policies, wrong_execute=False):
+            self.in_transaction = in_transaction
+            self.scalars = iter((mode,identity,True,14,0,0))
+            self.rows = iter((explicit,effective,policy_rows,writes,
+                              functions(not successor if wrong_execute else successor)))
+            self.successor = successor
+            self.calls = []
+        def is_in_transaction(self):
+            return self.in_transaction
+        async def fetchval(self, statement, *args):
+            self.calls.append(statement)
+            if "current_database()" in statement:
+                assert args == ("frcaixinha_aistudio_dev","frc_ai_app" if self.successor else "frc_ai_owner",
+                                5433,False,self.successor)
+            return next(self.scalars)
+        async def fetch(self, statement, *args):
+            self.calls.append(statement)
+            return next(self.rows)
+
+    for successor, check in ((False,m.attest_oracle_manual_predecessor),
+                             (True,m.attest_oracle_manual_successor)):
+        connection = Connection(successor)
+        asyncio.run(check(connection))
+        assert len(connection.calls) == 11
+        assert all(query.lstrip().startswith("SELECT") for query in connection.calls)
+        for kwargs in (dict(in_transaction=False),dict(mode=False),dict(identity=False),
+                       dict(writes=full_writes[:-1]),dict(policy_rows=tampered),
+                       dict(wrong_execute=True)):
+            with pytest.raises(m.ManualCatalogDrift):
+                asyncio.run(check(Connection(successor,**kwargs)))
+
+    with pytest.raises(HTTPException) as denied:
+        asyncio.run(m.require_manual_receipt_runtime_release())
+    assert denied.value.status_code == 503
