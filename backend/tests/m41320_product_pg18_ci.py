@@ -51,6 +51,162 @@ from app.database import get_db_pool, close_db_pool
 from app.v23_transaction import require_v23_runtime_release
 from app.v23_onboarding_execution import require_onboarding_executor
 
+
+async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token, member_token):
+    """Rehearse a narrow manual-only ACL in the existing disposable transaction.
+
+    No role, schema, database or service creation. All grants, policies and
+    synthetic financial changes are rolled back, even on test failure.
+    """
+    assert await owner.fetchval("""
+        SELECT current_database()='frcaixinha_ci' AND current_user='postgres'
+        AND session_user='postgres' AND inet_server_port()=5432
+        AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999
+    """) is True
+    before = await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1", contribution)
+    tables = ("sessions","users","tenants","memberships","cycles","contributions",
+              "fr_v23_policy","fr_v23_admission","fr_v23_receipts","fr_v23_events",
+              "pix_payment_intents","ledger_accounts","ledger_transactions","ledger_entries")
+    role = "frcaixinha_pg18_v23_owner_ci"
+    app = "frcaixinha_pg18_app"
+    entry = ("public.fr_v23_record(text,uuid,uuid,uuid,bigint,text,date,text,text)",
+             "public.fr_v23_review(text,uuid,uuid,text,uuid,date,text)",
+             "public.fr_v23_receipt(text,uuid,uuid)")
+    inserts = {
+        "fr_v23_receipts": "tenant_id,cycle_id,contribution_id,request_id,actor,cents,method,occurred,reference,evidence",
+        "fr_v23_events": "receipt_id,tenant_id,request_id,actor,action,occurred,evidence,ledger_id",
+        "ledger_accounts": "tenant_id,cycle_id,cycle_account_kind,account_code,account_name,account_type,balance_cents",
+        "ledger_transactions": "tenant_id,cycle_id,transaction_date,description,reference_id",
+        "ledger_entries": "tenant_id,transaction_id,account_id,entry_type,amount_cents",
+    }
+    updates = {
+        "contributions": "amount_paid,payment_status,due_status,paid_at",
+        "ledger_accounts": "balance_cents",
+    }
+    acl = await owner.fetch("""
+        SELECT c.oid, c.relacl::text AS acl
+        FROM pg_class c WHERE c.relnamespace='public'::regnamespace
+        AND c.relname=ANY($1::text[]) ORDER BY c.oid
+    """, list(tables))
+    column_acl_sql = """SELECT a.attrelid,a.attnum,a.attacl::text AS acl FROM pg_attribute a
+        JOIN pg_class c ON c.oid=a.attrelid WHERE c.relnamespace='public'::regnamespace
+        AND c.relname=ANY($1::text[]) AND a.attnum>0 AND NOT a.attisdropped
+        ORDER BY a.attrelid,a.attnum"""
+    column_acl = await owner.fetch(column_acl_sql,list(tables))
+    before_ledger = await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",tenant)
+    f_acl = await owner.fetch("""
+        SELECT p.oid,p.proacl::text AS acl FROM pg_proc p
+        WHERE p.pronamespace='public'::regnamespace AND left(p.proname,7)='fr_v23_'
+        ORDER BY p.oid
+    """)
+    tx = owner.transaction()
+    await tx.start()
+    try:
+        assert await owner.fetchval("""
+            SELECT NOT rolcanlogin AND NOT rolsuper AND NOT rolbypassrls
+            AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication
+            AND NOT EXISTS(SELECT 1 FROM pg_auth_members WHERE roleid=r.oid OR member=r.oid)
+            FROM pg_roles r WHERE rolname=$1
+        """, role) is True
+        for table in tables:
+            assert await owner.fetchval("""
+                SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+                WHERE oid=to_regclass('public.'||$1)
+            """, table) is True
+            cols = await owner.fetchval("""
+                SELECT string_agg(quote_ident(attname),',' ORDER BY attnum)
+                FROM pg_attribute WHERE attrelid=to_regclass('public.'||$1)
+                AND attnum>0 AND NOT attisdropped
+            """, table)
+            # Only fixed relation/role names and catalog-quoted column identifiers.
+            await owner.execute(f"REVOKE ALL ON public.{table} FROM {app},frcaixinha_app_role,PUBLIC")
+            await owner.execute(f"REVOKE ALL PRIVILEGES ({cols}) ON public.{table} FROM {app},frcaixinha_app_role,PUBLIC")
+            await owner.execute(f"REVOKE INSERT,DELETE,TRUNCATE ON public.{table} FROM {role}")
+            await owner.execute(f"REVOKE INSERT ({cols}) ON public.{table} FROM {role}")
+            if table not in ("sessions","users","tenants","memberships"):
+                await owner.execute(f"REVOKE UPDATE ON public.{table} FROM {role}")
+                await owner.execute(f"REVOKE UPDATE ({cols}) ON public.{table} FROM {role}")
+        for table, cols in inserts.items():
+            await owner.execute(f"GRANT INSERT ({cols}) ON public.{table} TO {role}")
+        for table, cols in updates.items():
+            await owner.execute(f"GRANT UPDATE ({cols}) ON public.{table} TO {role}")
+        # Keep the existing owner-only RLS policies from the CI fixture.
+        # The operational policy delta will need its own reviewed candidate.
+        functions = await owner.fetch("""
+            SELECT format('%I.%I(%s)',n.nspname,p.proname,oidvectortypes(p.proargtypes)) AS sig
+            FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+            WHERE n.nspname='public' AND left(p.proname,7)='fr_v23_'
+        """)
+        for fn in functions:
+            await owner.execute(f"REVOKE EXECUTE ON FUNCTION {fn['sig']} FROM {app},frcaixinha_app_role,PUBLIC")
+        for sig in entry:
+            await owner.execute(f"GRANT EXECUTE ON FUNCTION {sig} TO {app}")
+        enabled = set(await owner.fetchval("""
+            SELECT array_agg(p.oid) FROM pg_proc p WHERE p.pronamespace='public'::regnamespace
+            AND left(p.proname,7)='fr_v23_' AND has_function_privilege($1::name,p.oid,'EXECUTE')
+        """, app))
+        assert enabled == set(await owner.fetchval(
+            "SELECT array_agg(to_regprocedure(s)::oid) FROM unnest($1::text[]) u(s)", list(entry)))
+        assert await owner.fetchval("""
+            SELECT NOT EXISTS(SELECT 1 FROM pg_class c WHERE c.relnamespace='public'::regnamespace
+            AND c.relname=ANY($1::text[]) AND (
+                has_table_privilege($2::name,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE')
+                OR has_any_column_privilege($2::name,c.oid,'INSERT,UPDATE,REFERENCES')))
+        """, list(tables), app) is True
+        await owner.execute("SET LOCAL ROLE frcaixinha_pg18_app")
+        request, ref, day = uuid4(), "CI-R105C317-"+uuid4().hex, date(2027,1,10)
+        record = "SELECT public.fr_v23_record($1,$2,$3,$4,$5,$6,$7,$8,$9)"
+        review = "SELECT public.fr_v23_review($1,$2,$3,$4,$5,$6,$7)"
+        args = (tenant,request,contribution,100,"DINHEIRO",day,ref,"CI-R105C317")
+        for invalid_token in (member_token, "z"*64):
+            try:
+                async with owner.transaction():
+                    await owner.fetchval(record, invalid_token, *args)
+            except asyncpg.InsufficientPrivilegeError:
+                pass
+            else:
+                raise AssertionError("R105C317_UNAUTHORIZED_RECORD")
+        try:
+            async with owner.transaction():
+                await owner.execute("UPDATE public.contributions SET amount_paid=0 WHERE id=$1", contribution)
+        except asyncpg.InsufficientPrivilegeError:
+            pass
+        else:
+            raise AssertionError("R105C317_DIRECT_DML")
+        rid = await owner.fetchval(record, admin_token, *args)
+        assert await owner.fetchval(record, admin_token, *args) == rid
+        try:
+            async with owner.transaction():
+                await owner.fetchval(review, member_token,tenant,rid,"CONFIRM",uuid4(),day,"CI-R105C317")
+        except asyncpg.InsufficientPrivilegeError:
+            pass
+        else:
+            raise AssertionError("R105C317_MEMBER_CONFIRM")
+        assert await owner.fetchval(review, admin_token,tenant,rid,"CONFIRM",uuid4(),day,"CI-R105C317") == "CONFIRMED"
+        receipt = await owner.fetchrow("SELECT * FROM public.fr_v23_receipt($1,$2,$3)",member_token,tenant,rid)
+        assert receipt["state"] == "CONFIRMED" and receipt["amount_cents"] == 100 and receipt["bank_reconciled"] is False
+        assert await owner.fetchval(review, member_token,tenant,rid,"CONTEST",uuid4(),day,"CI-R105C317") == "CONTESTED"
+        assert await owner.fetchval(review, admin_token,tenant,rid,"REVERSE",uuid4(),day,"CI-R105C317") == "REVERSED"
+        await owner.execute("RESET ROLE")
+        await owner.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",contribution) == before
+        assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_events WHERE receipt_id=$1",rid) == 3
+    finally:
+        await tx.rollback()
+    assert await owner.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",contribution) == before
+    assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_receipts WHERE tenant_id=$1 AND reference=$2",tenant,ref) == 0
+    assert acl == await owner.fetch("""
+        SELECT c.oid,c.relacl::text AS acl FROM pg_class c WHERE c.relnamespace='public'::regnamespace
+        AND c.relname=ANY($1::text[]) ORDER BY c.oid
+    """, list(tables))
+    assert column_acl == await owner.fetch(column_acl_sql,list(tables))
+    assert await owner.fetchval("SELECT count(*) FROM public.ledger_transactions WHERE tenant_id=$1",tenant) == before_ledger
+    assert f_acl == await owner.fetch("""
+        SELECT p.oid,p.proacl::text AS acl FROM pg_proc p
+        WHERE p.pronamespace='public'::regnamespace AND left(p.proname,7)='fr_v23_' ORDER BY p.oid
+    """)
+    print("R105C317_MANUAL_ONLY_NARROW_ACL_ROLLBACK=PASS")
+
 async def main():
     expected={"GITHUB_ACTIONS":"true","FRCAIXINHA_CI_ISOLATED":"1","PGHOST":"127.0.0.1","PGPORT":"5432","PGUSER":"postgres","PGPASSWORD":"ci-test-only","PGDATABASE":"frcaixinha_ci","PIX_REAL":"OFF","PAGAMENTOS_REAIS":"OFF","ATIVACAO_REAL":"OFF"}
     if any(os.getenv(k)!=v for k,v in expected.items()): raise RuntimeError("M41320_DISPOSABLE_ONLY")
@@ -285,6 +441,7 @@ async def main():
             assert await owner.fetchval("SELECT count(*) FROM public.platform_license_plans WHERE tier='AMPLIADO' AND members_limit=200 AND quotas_limit=400 AND status='BLOCKED_PENDING_CEILING'")==1
             assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_member_consent WHERE cycle_id=$1 AND id=$2",UUID(c),UUID(consent_id))==1
             obligation=await owner.fetchval("SELECT id FROM public.contributions WHERE cycle_id=$1 AND membership_id=$2 ORDER BY due_date LIMIT 1",UUID(c),ma)
+            await exercise_r105c317_manual_acl(owner,t,obligation,h["Authorization"].split()[1],ha["Authorization"].split()[1])
             row=dict(request_id=str(uuid4()),contribution_id=str(obligation),cents=6000,method="DINHEIRO",occurred="2027-01-10",reference="CI-"+uuid4().hex,evidence_ref="CI-RECIBO-001")
             # M41660: the same selection and centavo preparation used by Android,
             # fed with actual scoped API readback. No network or secrets in Node.
