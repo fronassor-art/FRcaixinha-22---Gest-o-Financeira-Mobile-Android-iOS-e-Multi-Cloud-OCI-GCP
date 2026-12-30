@@ -7,6 +7,8 @@ existing route/session/catalog checks.
 import re
 
 _MODE = "FRFINANCE_MEMBER_READONLY_PILOT"
+IDENTITY_ROUTE = "/internal/frfinance/r105c386/identity"
+IDENTITY_ENABLE = "FRFINANCE_R105C386_IDENTITY_ONLY"
 _FLAGS = (
     "PIX_REAL", "PAGAMENTOS_REAIS", "ATIVACAO_REAL",
     "FR_FINANCE_REAL_PAYMENTS",
@@ -56,7 +58,18 @@ def pilot_configured(env):
     )
 
 
+def identity_probe_http_allowed(env):
+    """Only the configured staging consultation perimeter permits the local probe.
+
+    This predicate is not credential, session or operation authorization.
+    """
+    return (pilot_configured(env) and env.get("ENVIRONMENT") == "staging"
+            and env.get(IDENTITY_ENABLE) == "1")
+
+
 def pilot_request_allowed(method, path, env):
+    if path == IDENTITY_ROUTE:
+        return method == "POST" and identity_probe_http_allowed(env)
     if not pilot_active(env):
         return True
     # The public status endpoint is not an authorization/attestation.

@@ -14,8 +14,10 @@ via D-Bus tipado; a representação textual anterior causou falso bloqueio.
   credencial unit-scoped; mantém o leitor e as condições anteriores.
 - A rota POST interna exata /internal/frfinance/r105c386/identity está
   desligada por padrão; não faz parte da API pública nem do OpenAPI.
-  Exceção estrita no middleware de consultas para essa rota não financeira;
-  todas as demais decisões de pilot e gates financeiros continuam intactas.
+  A função central pilot_request_allowed controla também essa rota não financeira;
+  exige staging, perfil de consultas íntegro e enable explícito. O middleware
+  permanece com uma única fronteira antes de call_next. Todas as demais
+  decisões e gates financeiros continuam intactos.
 - Requer flags financeiras OFF, UID não-root, diretório systemd exato,
   origem 127.0.0.1, Host 127.0.0.1:8000, sem encaminhamento, query ou corpo,
   permit separado com prazo máximo de 600 segundos, fingerprint, UUID

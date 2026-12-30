@@ -22,9 +22,10 @@ from uuid import UUID
 from fastapi import APIRouter, Request, HTTPException
 from . import r105c382_systemd_mp as custody
 from .m40840_financial_sql_release_no_go import require_nonproduction_financial_sql
+from .member_readonly_pilot import IDENTITY_ROUTE, IDENTITY_ENABLE, identity_probe_http_allowed
 
-ROUTE="/internal/frfinance/r105c386/identity"
-ENABLE="FRFINANCE_R105C386_IDENTITY_ONLY"
+ROUTE=IDENTITY_ROUTE
+ENABLE=IDENTITY_ENABLE
 SOCKET_DIR=Path("/run/frfinance-mp-identity")
 SOCKET_PATH=SOCKET_DIR/"caddy.sock"
 UPSTREAM_HOST="frfinance-mp-identity.internal"
@@ -60,7 +61,7 @@ def _enabled():
     env=os.environ
     try:
         require_nonproduction_financial_sql(env)
-        return (env.get(ENABLE)=="1" and env.get("ENVIRONMENT")=="staging"
+        return (identity_probe_http_allowed(env) and env.get(ENABLE)=="1" and env.get("ENVIRONMENT")=="staging"
                 and env.get("PRODUCTION")=="BLOCKED"
                 and env.get("FR_FINANCE_REAL_PAYMENTS")=="OFF"
                 and env.get("FR_FINANCE_PIX_REAL")=="0"

@@ -320,3 +320,21 @@ def test_r105c353_only_manual_routes_may_use_scoped_host_permit(monkeypatch):
     assert not pilot_request_allowed("POST","/api/v1/tenants/"+str(uuid4())+"/v23/manual-receipts",env)
     assert not pilot_request_allowed("POST","/api/v1/master/tenant-registry",env)
     assert pilot_request_allowed("GET",T+"/dashboard",env)
+
+
+# R105C387: operator-only identity path is centrally contained, not a bypass.
+def test_r105c386_identity_probe_central_pilot():
+    from backend.app.member_readonly_pilot import IDENTITY_ROUTE, IDENTITY_ENABLE
+    env = staging_env()
+    assert not pilot_request_allowed("POST", IDENTITY_ROUTE, env)
+    assert not pilot_request_allowed("POST", IDENTITY_ROUTE, {})
+    env[IDENTITY_ENABLE] = "1"
+    assert pilot_request_allowed("POST", IDENTITY_ROUTE, env)
+    for method, path in (("GET", IDENTITY_ROUTE), ("POST", IDENTITY_ROUTE+"/extra"),
+                         ("POST", T+"/loans/request"), ("POST", T+"/v23/cycles"),
+                         ("POST", "/api/v1/webhooks/orders")):
+        assert not pilot_request_allowed(method, path, env)
+    for k,v in (("FRFINANCE_MEMBER_READONLY_PILOT","0"),
+                ("FRFINANCE_MEMBER_READ_CONTRACTS","0"), ("PIX_REAL","ON"),
+                ("ENVIRONMENT","production"), ("FRCAIXINHA_TEST_AUTH","1")):
+        assert not pilot_request_allowed("POST", IDENTITY_ROUTE, {**env,k:v})

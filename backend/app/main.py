@@ -56,9 +56,6 @@ async def security_headers_middleware(request: Request, call_next):
             status_code=403,
             content={"detail":"Origem não autorizada para sessão com cookie."},
         )
-    elif (request.method == "POST" and request.url.path == _r105c386_mp_identity.ROUTE):
-        # Exact non-financial operator diagnostic; its own gate denies by default.
-        response = await call_next(request)
     elif not pilot_request_allowed(request.method, request.url.path, os.environ):
         response = JSONResponse(
             status_code=503,
@@ -74,8 +71,10 @@ async def security_headers_middleware(request: Request, call_next):
     # Tokens de sessão, convites e dados SaaS nunca devem ser guardados por
     # proxies, navegadores compartilhados ou previews externos.
     response.headers["Referrer-Policy"] = "no-referrer"
-    if (request.url.path == _r105c386_mp_identity.ROUTE
-            or request.url.path.startswith(("/api/v1/", "/api/health"))):
+    if request.url.path.startswith(("/api/v1/", "/api/health")):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    elif request.url.path == _r105c386_mp_identity.ROUTE:
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
     return response

@@ -18,7 +18,8 @@ NONCE="a"*64
 TOKEN="APP_USR-SYNTHETIC_NOT_REAL_1234"
 NOW=1770000000
 DIGEST=lambda v:hashlib.sha256(v.encode()).hexdigest()
-ENV=dict(ENVIRONMENT="staging",PRODUCTION="BLOCKED",PIX_REAL="OFF",
+ENV=dict(FRFINANCE_MEMBER_READONLY_PILOT="1",FRFINANCE_MEMBER_READ_CONTRACTS="1",
+ ENVIRONMENT="staging",PRODUCTION="BLOCKED",PIX_REAL="OFF",
  PAGAMENTOS_REAIS="OFF",ATIVACAO_REAL="OFF",FR_FINANCE_REAL_PAYMENTS="OFF",
  FR_FINANCE_PIX_REAL="0",FR_FINANCE_REAL_USER_ACTIVATION="0",
  CREDENTIALS_DIRECTORY=custody.CREDENTIAL_DIR,FRFINANCE_R105C386_IDENTITY_ONLY="1")
@@ -61,7 +62,8 @@ class IdentityTests(unittest.TestCase):
             self.assertTrue(probe._enabled())
             for k,v in (("PIX_REAL","ON"),("PRODUCTION","ACTIVE"),
                 ("FRFINANCE_R105C386_IDENTITY_ONLY","0"),("CREDENTIALS_DIRECTORY","/tmp"),
-                ("FR_FINANCE_REAL_PAYMENTS","ON"),("FRCAIXINHA_TEST_AUTH","1")):
+                ("FR_FINANCE_REAL_PAYMENTS","ON"),("FRCAIXINHA_TEST_AUTH","1"),
+                ("FRFINANCE_MEMBER_READONLY_PILOT","0"),("FRFINANCE_MEMBER_READ_CONTRACTS","0")):
                 with patch.dict(os.environ,{k:v}):
                     self.assertFalse(probe._enabled())
         with patch.dict(os.environ,ENV,clear=True),patch.object(os,"geteuid",return_value=0):
