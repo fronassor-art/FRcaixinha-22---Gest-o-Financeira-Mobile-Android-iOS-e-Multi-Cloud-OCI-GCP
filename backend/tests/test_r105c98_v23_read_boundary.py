@@ -413,3 +413,56 @@ def test_r105c173_quota_acl_profile_allows_select_only():
     quota["app_table_privileges"] = ["SELECT", "UPDATE"]
     with pytest.raises(boundary.V23ReadAttestationError):
         boundary.verify_v23_relation_rows(rows, expected, expected_relations=expected)
+
+
+def test_r105c342_read_profile_requires_explicit_exact_manual_successor(monkeypatch):
+    from backend.app import v23_manual_boundary as manual, v23_previews_read as previews
+    # Synthetic bodies isolate ACL selection; all original pin/metadata checks
+    # remain exercised by the existing tests and PG18 disposable harness.
+    signatures = manual.ORACLE_PREDECESSOR_EXECUTE | manual.ORACLE_MANUAL_EXECUTE
+    definitions = {sig:"reviewed body "+sig for sig in signatures}
+    hashes = {sig:hashlib.sha256(body.encode()).hexdigest() for sig,body in definitions.items()}
+    monkeypatch.setattr(boundary,"EXPECTED_V23_DEFINITIONS",hashes)
+    monkeypatch.setattr(boundary,"EXPECTED_R105C138_DEFINITIONS",{boundary.R105C138_READ_EXECUTE:hashes[boundary.R105C138_READ_EXECUTE]})
+    monkeypatch.setattr(boundary,"_INVOKER_FUNCTIONS",frozenset())
+    for name,sig in (
+        ("EXPECTED_R105C173_DASHBOARD_SOURCE_SHA256",boundary.DASHBOARD_SIGNATURE),
+        ("EXPECTED_R105C173_DASHBOARD_DEFINITION_SHA256",boundary.DASHBOARD_SIGNATURE),
+        ("EXPECTED_R105C174_QUOTA_SOURCE_SHA256",boundary.QUOTA_DIRECTORY_SIGNATURE),
+        ("EXPECTED_R105C174_QUOTA_DEFINITION_SHA256",boundary.QUOTA_DIRECTORY_SIGNATURE),
+        ("EXPECTED_R105C174_CONTRACTS_SOURCE_SHA256",boundary.OWN_CONTRACTS_SIGNATURE),
+        ("EXPECTED_R105C174_CONTRACTS_DEFINITION_SHA256",boundary.OWN_CONTRACTS_SIGNATURE),
+        ("R105C215_SOURCE_SHA256",boundary.R105C215_SIGNATURE),
+        ("R105C215_DEFINITION_SHA256",boundary.R105C215_SIGNATURE),
+        ("R105C231_MEMBER_DEFINITION_SHA256",boundary.R105C231_MEMBER_SIGNATURE),
+        ("R105C231_INTEGRITY_DEFINITION_SHA256",boundary.R105C231_INTEGRITY_SIGNATURE),
+        ("R105C244_SOURCE_SHA256",boundary.R105C244_SIGNATURE),
+        ("R105C244_DEFINITION_SHA256",boundary.R105C244_SIGNATURE),
+    ):
+        monkeypatch.setattr(boundary,name,hashes[sig])
+    monkeypatch.setattr(previews,"EXPECTED_MEMBER_SOURCE_SHA256",hashes[boundary.R105C231_MEMBER_SIGNATURE])
+    monkeypatch.setattr(previews,"EXPECTED_INTEGRITY_SOURCE_SHA256",hashes[boundary.R105C231_INTEGRITY_SIGNATURE])
+    rows = _rows(definitions)
+    for row in rows:
+        sig = boundary.normalize_signature(row["signature"])
+        row.update(source=definitions[sig],language_name="plpgsql",
+                   app_execute=sig in manual.ORACLE_PREDECESSOR_EXECUTE)
+    boundary.verify_v23_catalog_rows(rows)
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(rows,manual_successor=True)
+    successor = [dict(row,app_execute=True) for row in rows]
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(successor)
+    boundary.verify_v23_catalog_rows(successor,manual_successor=True)
+    for sig in manual.ORACLE_MANUAL_EXECUTE | {next(iter(manual.ORACLE_PREDECESSOR_EXECUTE))}:
+        denied = [dict(row,app_execute=False) if boundary.normalize_signature(row["signature"])==sig else row
+                  for row in successor]
+        with pytest.raises(boundary.V23ReadAttestationError):
+            boundary.verify_v23_catalog_rows(denied,manual_successor=True)
+    for field,value in (("definition","changed"),("public_execute",True),("owner_name","other")):
+        denied = [dict(row,**{field:value}) if boundary.normalize_signature(row["signature"]) in manual.ORACLE_MANUAL_EXECUTE else row
+                  for row in successor]
+        with pytest.raises(boundary.V23ReadAttestationError):
+            boundary.verify_v23_catalog_rows(denied,manual_successor=True)
+    with pytest.raises(boundary.V23ReadAttestationError):
+        boundary.verify_v23_catalog_rows(successor,manual_successor="true")

@@ -465,3 +465,28 @@ class V23Transaction:
             raise
         except RuntimeError:
             raise HTTPException(503, "Integração transacional indisponível.") from None
+
+
+async def _execute_attested_oracle_manual_call(connection, statement, *args):
+    """Prepared same-transaction path, without a caller or operational release.
+
+    The future Oracle adapter must obtain separate authorization before calling.
+    Catalog and acknowledgement checks share the caller's transaction. This
+    helper cannot create a pool, change identity, commit, or retry a request.
+    """
+    from .v23_manual_boundary import (
+        valid_manual_call, attest_oracle_manual_successor, require_manual_receipt_runtime_release,
+    )
+    if not valid_manual_call(statement, args):
+        _executor_denied()
+    await require_manual_receipt_runtime_release()
+    await attest_oracle_manual_successor(connection)
+    await verify_v23_read_catalog(
+        connection, owner_name="frc_ai_v23_owner",
+        relation_owner="frc_ai_owner", disposable_ci=False,
+        require_obligations=True, manual_successor=True,
+    )
+    row = await connection.fetchrow(statement, *args)
+    _check_financial_ack(statement, args, row)
+    await _verify_manual_receipt_readback(connection, statement, args, row)
+    return row

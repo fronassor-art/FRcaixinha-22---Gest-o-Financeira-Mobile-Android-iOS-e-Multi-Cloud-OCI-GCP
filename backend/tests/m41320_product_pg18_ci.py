@@ -225,8 +225,33 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
         """)
         for fn in functions:
             await owner.execute(f"REVOKE EXECUTE ON FUNCTION {fn['sig']} FROM {app},frcaixinha_app_role,PUBLIC")
-        for sig in entry:
-            await owner.execute(f"GRANT EXECUTE ON FUNCTION {sig} TO {app}")
+        # R105C342 exercise the exact generated GRANT/REVOKE statements with
+        # only the already isolated test role substituted. The full Oracle
+        # guard must reject this disposable identity.
+        from app.v23_manual_execute_candidate import render_manual_execute_candidates
+        evidence = json.loads(Path(__file__).with_name("r105c339_oracle_policy_rows.json").read_text())
+        forward, inverse = render_manual_execute_candidates(evidence["policies"])
+        guard = forward[forward.index("DO $r105c342$"):forward.index("END $r105c342$;")+len("END $r105c342$;")]
+        try:
+            async with owner.transaction():
+                await owner.execute(guard)
+        except asyncpg.PostgresError as exc:
+            assert exc.sqlstate=="P0001" and "R105C342_IDENTITY" in str(exc)
+        else:
+            raise AssertionError("R105C342_ORACLE_GUARD_ACCEPTED_CI")
+        await owner.execute(f"GRANT EXECUTE ON FUNCTION {entry[2]} TO {app}")
+        manual_acl_sql = """
+            SELECT p.oid,ARRAY(SELECT format('%s:%s:%s:%s',x.grantor,x.grantee,
+               x.privilege_type,x.is_grantable)
+               FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) x
+               ORDER BY x.grantor,x.grantee,x.privilege_type,x.is_grantable) AS acl
+            FROM pg_proc p WHERE p.pronamespace='public'::regnamespace
+            AND starts_with(p.proname::text,'fr_v23_') ORDER BY p.oid
+        """
+        before_manual_execute = await owner.fetch(manual_acl_sql)
+        for stmt in forward.splitlines():
+            if stmt.startswith("GRANT EXECUTE "):
+                await owner.execute(stmt.replace(" TO frc_ai_app;",f" TO {app};"))
         enabled = set(await owner.fetchval("""
             SELECT array_agg(p.oid) FROM pg_proc p WHERE p.pronamespace='public'::regnamespace
             AND left(p.proname,7)='fr_v23_' AND has_function_privilege($1::name,p.oid,'EXECUTE')
@@ -307,8 +332,15 @@ async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token,
         assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_events WHERE receipt_id=$1",rid) == 3
         # Exercise the inverse DDL too. It removes only candidate grants/policies,
         # never the ledger or audit history; outer transaction restores fixture.
-        for sig in entry[:2]:
-            await owner.execute(f"REVOKE EXECUTE ON FUNCTION {sig} FROM {app}")
+        for stmt in inverse.splitlines():
+            if stmt.startswith("REVOKE EXECUTE "):
+                await owner.execute(stmt.replace(" FROM frc_ai_app RESTRICT;",f" FROM {app} RESTRICT;"))
+        assert before_manual_execute == await owner.fetch(manual_acl_sql)
+        assert set(await owner.fetchval("""
+            SELECT array_agg(p.oid) FROM pg_proc p WHERE p.pronamespace='public'::regnamespace
+            AND left(p.proname,7)='fr_v23_' AND has_function_privilege($1::name,p.oid,'EXECUTE')
+        """, app)) == {await owner.fetchval("SELECT to_regprocedure($1)::oid", entry[2])}
+        print("R105C342_GENERATED_EXECUTE_ROUNDTRIP_CI=PASS")
         for stmt in candidate["acl_steps"](role, undo=True):
             await owner.execute(stmt)
         await exact_profile(False)

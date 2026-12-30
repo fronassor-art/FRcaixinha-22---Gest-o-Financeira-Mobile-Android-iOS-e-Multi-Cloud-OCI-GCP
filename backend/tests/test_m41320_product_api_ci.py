@@ -456,3 +456,122 @@ def test_r105c340_reviewed_oracle_profile_and_distinct_successor():
     with pytest.raises(HTTPException) as denied:
         asyncio.run(m.require_manual_receipt_runtime_release())
     assert denied.value.status_code == 503
+
+
+def test_r105c342_candidate_pair_is_exact_and_never_executes():
+    import json
+    from pathlib import Path
+    from app import v23_manual_boundary as boundary
+    import hashlib
+    from app.v23_manual_execute_candidate import render_manual_execute_candidates
+    evidence = json.loads(Path(__file__).with_name("r105c339_oracle_policy_rows.json").read_text())
+    rows = evidence["policies"]
+    forward, inverse = render_manual_execute_candidates(rows)
+    assert (forward,inverse) == render_manual_execute_candidates(reversed(rows))
+    assert hashlib.sha256(forward.encode()).hexdigest()=="8a0a97dcb412744987a0b915b89dc48012f469732b5993b9cb73243a4b6435ff"
+    assert hashlib.sha256(inverse.encode()).hexdigest()=="0676fd272df1d08f25a21d4188d8d176dc770e673ba6879f6da6b453c196a5fe"
+    assert forward.splitlines()[1] == "BEGIN;" and inverse.splitlines()[1] == "BEGIN;"
+    assert forward.endswith("COMMIT;\n") and inverse.endswith("COMMIT;\n")
+    grants = [line for line in forward.splitlines() if line.startswith("GRANT ")]
+    revokes = [line for line in inverse.splitlines() if line.startswith("REVOKE ")]
+    assert grants == ["GRANT EXECUTE ON FUNCTION public."+s+" TO frc_ai_app;"
+                      for s in sorted(boundary.ORACLE_MANUAL_EXECUTE)]
+    assert revokes == ["REVOKE EXECUTE ON FUNCTION public."+s+" FROM frc_ai_app RESTRICT;"
+                       for s in sorted(boundary.ORACLE_MANUAL_EXECUTE)]
+    assert not any(line.startswith(("GRANT ","ALTER ","INSERT ","UPDATE ","DELETE "))
+                   for line in inverse.splitlines())
+    assert not any(line.startswith(("REVOKE ","ALTER ","INSERT ","UPDATE ","DELETE "))
+                   for line in forward.splitlines())
+    for sql in (forward,inverse):
+        assert sql.count("DO $r105c342$") == 2
+        for guard in ("IDENTITY","ROLE","EXECUTE","DIRECT_EXECUTE","CRITICAL",
+                      "RELATIONS","COLUMN_ACL","EXPLICIT_ACL","POLICY","PUBLIC_OR_HELPER"):
+            assert sql.count("RAISE EXCEPTION 'R105C342_"+guard+"'") == 2
+    changed = [dict(row) for row in rows]
+    next(row for row in changed if row["permissive"]=="RESTRICTIVE")["with_check"]="tenant_id IS NOT NULL"
+    with pytest.raises(boundary.ManualCatalogDrift):
+        render_manual_execute_candidates(changed)
+
+
+@pytest.mark.asyncio
+async def test_r105c342_manual_same_transaction_order_and_denials(monkeypatch):
+    from datetime import date
+    from fastapi import HTTPException
+    from app import v23_transaction as tx, v23_manual_boundary as boundary
+    from app.v23_read_boundary import V23ReadAttestationError
+    tenant, request, contribution, receipt, cycle = (uuid4() for _ in range(5))
+    record = ("a"*64,tenant,request,contribution,15000,"DINHEIRO",date(2027,1,10),"CI-REF","CI-EVIDENCE")
+    review = ("a"*64,tenant,receipt,"CONFIRM",request,date(2027,1,10),"CI-EVIDENCE")
+    phases = []
+    class Connection:
+        async def fetchrow(self, statement, *args):
+            if statement in boundary.MANUAL_STATEMENTS:
+                phases.append("mutation")
+                return {"receipt_id":receipt} if statement==boundary.RECORD else {"state":"CONFIRMED"}
+            assert statement == tx._FINANCIAL_RECEIPT
+            phases.append("readback")
+            assert args == (record[0],tenant,receipt)
+            return dict(receipt_id=receipt,contribution_id=contribution,cycle_id=cycle,
+                        amount_cents=15000,method="DINHEIRO",occurred=record[6],
+                        state="CONFIRMED",origin="MANUAL",bank_reconciled=False)
+    conn = Connection()
+    async def manual(candidate):
+        assert candidate is conn
+        phases.append("manual_catalog")
+    async def read(candidate, **kwargs):
+        assert candidate is conn
+        assert kwargs == dict(owner_name="frc_ai_v23_owner",relation_owner="frc_ai_owner",
+                              disposable_ci=False,require_obligations=True,manual_successor=True)
+        phases.append("read_catalog")
+    monkeypatch.setattr(boundary,"attest_oracle_manual_successor",manual)
+    monkeypatch.setattr(tx,"verify_v23_read_catalog",read)
+    original_release = boundary.require_manual_receipt_runtime_release
+    with pytest.raises(HTTPException) as denied:
+        await tx._execute_attested_oracle_manual_call(conn,boundary.RECORD,*record)
+    assert denied.value.status_code==503 and not phases
+    async def isolated_release():
+        return None
+    monkeypatch.setattr(boundary,"require_manual_receipt_runtime_release",isolated_release)
+    for statement,args,expected in (
+        (boundary.RECORD,record,{"receipt_id":receipt}),
+        (boundary.REVIEW,review,{"state":"CONFIRMED"}),
+    ):
+        phases.clear()
+        assert await tx._execute_attested_oracle_manual_call(conn,statement,*args)==expected
+        assert phases==["manual_catalog","read_catalog","mutation","readback"]
+    phases.clear()
+    with pytest.raises(HTTPException):
+        await tx._execute_attested_oracle_manual_call(conn,"SELECT 1",*record)
+    assert not phases
+    async def manual_denied(candidate):
+        phases.append("manual_denied")
+        raise boundary.ManualCatalogDrift("MANUAL_TEST")
+    monkeypatch.setattr(boundary,"attest_oracle_manual_successor",manual_denied)
+    with pytest.raises(boundary.ManualCatalogDrift):
+        await tx._execute_attested_oracle_manual_call(conn,boundary.RECORD,*record)
+    assert phases==["manual_denied"]
+    phases.clear()
+    monkeypatch.setattr(boundary,"attest_oracle_manual_successor",manual)
+    async def read_denied(candidate, **kwargs):
+        phases.append("read_denied")
+        raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
+    monkeypatch.setattr(tx,"verify_v23_read_catalog",read_denied)
+    with pytest.raises(V23ReadAttestationError):
+        await tx._execute_attested_oracle_manual_call(conn,boundary.RECORD,*record)
+    assert phases==["manual_catalog","read_denied"]
+    phases.clear()
+    monkeypatch.setattr(tx,"verify_v23_read_catalog",read)
+    good = conn.fetchrow
+    async def mismatched(statement, *args):
+        row = await good(statement,*args)
+        if statement==tx._FINANCIAL_RECEIPT:
+            row["amount_cents"]+=1
+        return row
+    monkeypatch.setattr(conn,"fetchrow",mismatched)
+    with pytest.raises(HTTPException):
+        await tx._execute_attested_oracle_manual_call(conn,boundary.RECORD,*record)
+    assert phases==["manual_catalog","read_catalog","mutation","readback"]
+    monkeypatch.setattr(boundary,"require_manual_receipt_runtime_release",original_release)
+    with pytest.raises(HTTPException) as denied:
+        await boundary.require_manual_receipt_runtime_release()
+    assert denied.value.status_code==503
