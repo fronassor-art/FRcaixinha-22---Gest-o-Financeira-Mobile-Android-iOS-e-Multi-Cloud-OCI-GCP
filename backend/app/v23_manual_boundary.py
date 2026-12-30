@@ -291,6 +291,25 @@ def verify_oracle_manual_functions(rows, *, successor):
               "MANUAL_FUNCTION_DEFINITION")
 
 
+def verify_oracle_manual_direct_acl(rows, *, successor):
+    """Require the same direct non-grantable grants as the exact SQL cut."""
+    _need(type(successor) is bool, "MANUAL_EXECUTE_PROFILE")
+    observed = []
+    try:
+        for row in rows:
+            signature = row["signature"].replace(" ", "")
+            _need(signature in ORACLE_MANUAL_EXECUTE
+                  and row["grantor"] == "frc_ai_v23_owner"
+                  and row["privilege_type"] == "EXECUTE"
+                  and row["is_grantable"] is False, "MANUAL_DIRECT_EXECUTE")
+            observed.append(signature)
+    except (KeyError, TypeError, AttributeError):
+        raise ManualCatalogDrift("MANUAL_DIRECT_EXECUTE") from None
+    expected = ORACLE_MANUAL_EXECUTE if successor else frozenset()
+    _need(len(observed) == len(expected) and set(observed) == expected,
+          "MANUAL_DIRECT_EXECUTE")
+
+
 async def _attest_reviewed_oracle_profile(connection, *, successor):
     """Catalog checks on the supplied transaction, no pool acquisition or release."""
     _need(connection.is_in_transaction(), "MANUAL_TRANSACTION_REQUIRED")
@@ -331,6 +350,18 @@ async def _attest_reviewed_oracle_profile(connection, *, successor):
         AND (starts_with(p.proname::text,'fr_v23_') OR p.proname='rls_user_active_tenants')
     """)
     verify_oracle_manual_functions(functions, successor=successor)
+    direct = await connection.fetch("""
+        SELECT p.proname||'('||oidvectortypes(p.proargtypes)||')' AS signature,
+               pg_get_userbyid(a.grantor) AS grantor,
+               a.privilege_type,a.is_grantable
+        FROM pg_proc p
+        CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+        WHERE p.pronamespace='public'::regnamespace
+        AND (p.proname||'('||replace(oidvectortypes(p.proargtypes),' ','')||')')=ANY($1::text[])
+        AND a.grantee='frc_ai_app'::regrole
+        AND a.privilege_type='EXECUTE'
+    """, sorted(ORACLE_MANUAL_EXECUTE))
+    verify_oracle_manual_direct_acl(direct, successor=successor)
 
 
 async def attest_oracle_manual_predecessor(connection):
@@ -341,8 +372,7 @@ async def attest_oracle_manual_predecessor(connection):
 async def attest_oracle_manual_successor(connection):
     """Proposed 24-EXECUTE profile: app transaction, still NO-GO.
 
-    No current router or executor calls this function. A separate reviewed
-    transaction integration, read-catalog compatibility, SQL cut and
-    operational authorization are required before any runtime use.
+    The staging transaction adapter is gated independently; catalog evidence
+    never authorizes a runtime call or replaces operational approval.
     """
     await _attest_reviewed_oracle_profile(connection, successor=True)

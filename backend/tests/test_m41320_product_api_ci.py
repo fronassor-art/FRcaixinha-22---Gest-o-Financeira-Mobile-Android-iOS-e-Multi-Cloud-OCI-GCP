@@ -422,11 +422,19 @@ def test_r105c340_reviewed_oracle_profile_and_distinct_successor():
 
     class Connection:
         def __init__(self, successor=False, *, in_transaction=True, mode=True,
-                     identity=True, writes=full_writes, policy_rows=policies, wrong_execute=False):
+                     identity=True, writes=full_writes, policy_rows=policies, wrong_execute=False,
+                     bad_direct=False):
             self.in_transaction = in_transaction
             self.scalars = iter((mode,identity,True,14,0,0))
+            direct = [dict(signature=sig, grantor="frc_ai_v23_owner",
+                           privilege_type="EXECUTE", is_grantable=bad_direct)
+                      for sig in sorted(m.ORACLE_MANUAL_EXECUTE)] if successor else []
+            if bad_direct and not successor:
+                direct = [dict(signature=next(iter(m.ORACLE_MANUAL_EXECUTE)),
+                               grantor="frc_ai_v23_owner", privilege_type="EXECUTE",
+                               is_grantable=False)]
             self.rows = iter((explicit,effective,policy_rows,writes,
-                              functions(not successor if wrong_execute else successor)))
+                              functions(not successor if wrong_execute else successor),direct))
             self.successor = successor
             self.calls = []
         def is_in_transaction(self):
@@ -445,11 +453,11 @@ def test_r105c340_reviewed_oracle_profile_and_distinct_successor():
                              (True,m.attest_oracle_manual_successor)):
         connection = Connection(successor)
         asyncio.run(check(connection))
-        assert len(connection.calls) == 11
+        assert len(connection.calls) == 12
         assert all(query.lstrip().startswith("SELECT") for query in connection.calls)
         for kwargs in (dict(in_transaction=False),dict(mode=False),dict(identity=False),
                        dict(writes=full_writes[:-1]),dict(policy_rows=tampered),
-                       dict(wrong_execute=True)):
+                       dict(wrong_execute=True),dict(bad_direct=True)):
             with pytest.raises(m.ManualCatalogDrift):
                 asyncio.run(check(Connection(successor,**kwargs)))
 
@@ -575,3 +583,180 @@ async def test_r105c342_manual_same_transaction_order_and_denials(monkeypatch):
     with pytest.raises(HTTPException) as denied:
         await boundary.require_manual_receipt_runtime_release()
     assert denied.value.status_code==503
+
+
+def _r105c351_staging_env():
+    dsn = "postgresql://frc_ai_app:unit-only@127.0.0.1:5433/frcaixinha_aistudio_dev?sslmode=verify-full"
+    return dsn, {
+        "DATABASE_URL": dsn, "ENVIRONMENT": "staging",
+        "FRFINANCE_MEMBER_READONLY_PILOT": "1",
+        "FRFINANCE_MEMBER_READ_CONTRACTS": "1",
+        "PRODUCTION": "BLOCKED",
+        "PIX_REAL": "OFF", "PAGAMENTOS_REAIS": "OFF", "ATIVACAO_REAL": "OFF",
+        "FR_FINANCE_REAL_PAYMENTS": "OFF", "FR_FINANCE_PIX_REAL": "0",
+        "FR_FINANCE_REAL_USER_ACTIVATION": "0",
+        "FRFINANCE_V23_READ_EXECUTE_PROFILE": "R105C342_SUCCESSOR",
+    }
+
+
+def test_r105c351_staging_binding_and_direct_acl_are_exact():
+    from fastapi import HTTPException
+    from app import v23_transaction as tx, v23_manual_boundary as m
+    dsn, env = _r105c351_staging_env()
+    assert tx._manual_oracle_binding(dsn, env) == (
+        "frc_ai_app", "frcaixinha_app_role", "frcaixinha_aistudio_dev", 5433
+    )
+    for changed in (
+        {"FRFINANCE_V23_READ_EXECUTE_PROFILE": "R105C342_TRANSITION"},
+        {"FRFINANCE_V23_READ_EXECUTE_PROFILE": ""},
+        {"ENVIRONMENT": "production"}, {"ENVIRONMENT": "development"},
+        {"FRCAIXINHA_TEST_AUTH": "1"}, {"FRCAIXINHA_CI_ISOLATED": "1"},
+        {"GITHUB_ACTIONS": "true"}, {"FRFINANCE_MEMBER_READONLY_PILOT": "0"},
+        {"FR_FINANCE_PIX_REAL": "1"}, {"PIX_REAL": "ON"},
+        {"DATABASE_URL": dsn.replace("verify-full","disable")},
+    ):
+        with pytest.raises(HTTPException):
+            tx._manual_oracle_binding(dsn, dict(env, **changed))
+    direct = [dict(signature=sig,grantor="frc_ai_v23_owner",
+                   privilege_type="EXECUTE",is_grantable=False)
+              for sig in sorted(m.ORACLE_MANUAL_EXECUTE)]
+    m.verify_oracle_manual_direct_acl([],successor=False)
+    m.verify_oracle_manual_direct_acl(direct,successor=True)
+    for altered in (
+        direct[:1], direct + direct[:1],
+        [dict(direct[0],is_grantable=True),direct[1]],
+        [dict(direct[0],grantor="frc_ai_owner"),direct[1]],
+        [dict(direct[0],privilege_type="UPDATE"),direct[1]],
+        [{}],
+    ):
+        with pytest.raises(m.ManualCatalogDrift):
+            m.verify_oracle_manual_direct_acl(altered,successor=True)
+    with pytest.raises(m.ManualCatalogDrift):
+        m.verify_oracle_manual_direct_acl(direct,successor=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    None, "gate", "binding", "role", "manual_catalog", "read_catalog",
+    "readback", "config", "release_withdrawn", "commit",
+])
+@pytest.mark.parametrize("operation", ["record", "review"])
+async def test_r105c351_original_pool_manual_transaction_is_dormant_and_atomic(monkeypatch, failure, operation):
+    from datetime import date
+    from fastapi import HTTPException
+    from app import v23_transaction as tx, v23_manual_boundary as m, runtime_role_boundary as roles
+    from app.v23_read_boundary import V23ReadAttestationError
+    from app.routers import product_v23
+    dsn, env = _r105c351_staging_env()
+    monkeypatch.setattr(tx.settings,"DATABASE_URL",dsn)
+    monkeypatch.setattr(tx.os,"environ",env)
+    if failure == "binding":
+        env["FRFINANCE_V23_READ_EXECUTE_PROFILE"] = "R105C342_TRANSITION"
+    events = []
+    tenant, request, contribution, receipt, cycle = (uuid4() for _ in range(5))
+    occurred = date(2027,1,10)
+    statement = m.RECORD if operation == "record" else m.REVIEW
+    args = (("a"*64,tenant,request,contribution,15000,"DINHEIRO",
+             occurred,"CI-REF","CI-EVIDENCE") if operation == "record"
+            else ("a"*64,tenant,receipt,"CONFIRM",request,occurred,"CI-EVIDENCE"))
+    ack = {"receipt_id":receipt} if operation == "record" else {"state":"CONFIRMED"}
+    class Transaction:
+        async def __aenter__(self):
+            events.append("begin")
+        async def __aexit__(self, exc_type, exc, tb):
+            if exc_type:
+                events.append("rollback")
+            elif failure == "commit":
+                events.append("commit_unknown")
+                raise TimeoutError()
+            else:
+                events.append("commit")
+    class Connection:
+        def transaction(self, **kwargs):
+            assert kwargs == dict(isolation="repeatable_read",readonly=False)
+            return Transaction()
+        async def execute(self, statement):
+            assert statement in (
+                "SET LOCAL search_path=pg_catalog, pg_temp",
+                "SET LOCAL lock_timeout='5s'",
+                "SET LOCAL statement_timeout='25s'",
+            )
+            events.append(statement)
+        async def fetchrow(self, sql, *values):
+            if sql == statement:
+                assert values == args
+                events.append("mutation")
+                return ack
+            assert sql == tx._FINANCIAL_RECEIPT
+            assert values == (args[0],tenant,receipt)
+            events.append("readback")
+            if failure == "config":
+                env["FRFINANCE_V23_READ_EXECUTE_PROFILE"] = "R105C342_TRANSITION"
+            return dict(receipt_id=receipt,contribution_id=contribution,cycle_id=cycle,
+                        amount_cents=15001 if failure=="readback" else 15000,
+                        method="DINHEIRO",occurred=occurred,
+                        state=("PENDING" if operation=="record" or failure=="readback"
+                               else "CONFIRMED"),
+                        origin="MANUAL",bank_reconciled=False)
+    conn = Connection()
+    class Acquire:
+        async def __aenter__(self): return conn
+        async def __aexit__(self,*args): return False
+    class Pool:
+        def acquire(self): return Acquire()
+    async def pool():
+        events.append("pool")
+        return Pool()
+    async def release():
+        events.append("gate")
+        if failure == "release_withdrawn" and events.count("gate") == 3:
+            raise HTTPException(503,"closed")
+    async def role(connection, binding):
+        assert connection is conn
+        assert binding[0] == "frc_ai_app"
+        events.append("role")
+        if failure == "role":
+            raise roles.RuntimeRoleBlocked("TEST_ROLE")
+    async def manual(connection):
+        assert connection is conn
+        events.append("manual_catalog")
+        if failure == "manual_catalog":
+            raise m.ManualCatalogDrift("TEST_MANUAL")
+    async def read(connection, **kwargs):
+        assert connection is conn
+        assert kwargs == dict(owner_name="frc_ai_v23_owner", relation_owner="frc_ai_owner",
+                              disposable_ci=False,require_obligations=True,manual_successor=True)
+        events.append("read_catalog")
+        if failure == "read_catalog":
+            raise V23ReadAttestationError("TEST_READ")
+    monkeypatch.setattr(tx,"get_db_pool",pool)
+    monkeypatch.setattr(roles,"verify",role)
+    monkeypatch.setattr(m,"attest_oracle_manual_successor",manual)
+    monkeypatch.setattr(tx,"verify_v23_read_catalog",read)
+    if failure != "gate":
+        monkeypatch.setattr(m,"require_manual_receipt_runtime_release",release)
+    executor = await product_v23.manual_receipt_transaction(None)
+    assert isinstance(executor,tx.OracleManualReceiptTransaction)
+    if failure is None:
+        assert await executor.fetchrow(statement,*args) == ack
+        assert events == [
+            "gate","pool","begin",
+            "SET LOCAL search_path=pg_catalog, pg_temp",
+            "SET LOCAL lock_timeout='5s'",
+            "SET LOCAL statement_timeout='25s'",
+            "role","gate","manual_catalog","read_catalog","mutation","readback","gate","commit"
+        ]
+    else:
+        with pytest.raises(TimeoutError if failure=="commit" else HTTPException):
+            await executor.fetchrow(statement,*args)
+        assert "commit" not in events
+        assert events.count("mutation") <= 1
+        if failure in ("gate","binding"):
+            assert "pool" not in events
+        elif failure != "commit":
+            assert events[-1] == "rollback"
+        if failure in ("role","manual_catalog","read_catalog"):
+            assert "mutation" not in events
+    with pytest.raises(HTTPException):
+        await executor.fetchrow(statement,*args)
+    assert events.count("pool") <= 1

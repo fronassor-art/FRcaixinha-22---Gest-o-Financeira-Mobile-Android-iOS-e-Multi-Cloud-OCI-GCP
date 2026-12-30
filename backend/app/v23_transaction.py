@@ -501,9 +501,9 @@ class V23Transaction:
 
 
 async def _execute_attested_oracle_manual_call(connection, statement, *args):
-    """Prepared same-transaction path, without a caller or operational release.
+    """Prepared same-transaction path, with an independently denied release.
 
-    The future Oracle adapter must obtain separate authorization before calling.
+    The Oracle adapter must obtain separate authorization before calling.
     Catalog and acknowledgement checks share the caller's transaction. This
     helper cannot create a pool, change identity, commit, or retry a request.
     """
@@ -523,3 +523,67 @@ async def _execute_attested_oracle_manual_call(connection, statement, *args):
     _check_financial_ack(statement, args, row)
     await _verify_manual_receipt_readback(connection, statement, args, row)
     return row
+
+
+def _manual_oracle_binding(dsn, env):
+    """Bind only the explicit 24-EXECUTE staging read profile, not a release."""
+    from .runtime_role_boundary import scope, RuntimeRoleBlocked
+    try:
+        if _staging_read_profile(dsn, env) != "R105C342_SUCCESSOR":
+            _executor_denied()
+        return scope(dsn, "frc_ai_app", env)
+    except RuntimeRoleBlocked:
+        _executor_denied()
+
+
+class OracleManualReceiptTransaction:
+    """Dormant staging adapter: one allowed call on the original pool.
+
+    The independent release gate remains unconditionally denied. A future
+    operational release must also address maintenance/DDL coordination and
+    the consultation-only HTTP perimeter. No retry on serialization errors
+    or ambiguous commit. No role switch or custom session-context GUC.
+    """
+    def __init__(self):
+        self._used = False
+
+    async def fetchrow(self, statement, *args):
+        from .v23_manual_boundary import (
+            valid_manual_call, require_manual_receipt_runtime_release,
+        )
+        from .runtime_role_boundary import verify as verify_runtime_role
+        if self._used:
+            _executor_denied()
+        self._used = True
+        if not valid_manual_call(statement, args):
+            _executor_denied()
+        # Even a direct invocation or an HTTP dependency override must pass
+        # the independent gate before acquiring the existing pool.
+        await require_manual_receipt_runtime_release()
+        try:
+            dsn = settings.DATABASE_URL
+            binding = _manual_oracle_binding(dsn, dict(os.environ))
+            pool = await get_db_pool()
+            async with pool.acquire() as conn:
+                async with conn.transaction(isolation="repeatable_read", readonly=False):
+                    if (settings.DATABASE_URL != dsn or
+                            _manual_oracle_binding(dsn, dict(os.environ)) != binding):
+                        _executor_denied()
+                    await conn.execute("SET LOCAL search_path=pg_catalog, pg_temp")
+                    await conn.execute("SET LOCAL lock_timeout='5s'")
+                    await conn.execute("SET LOCAL statement_timeout='25s'")
+                    await verify_runtime_role(conn, binding)
+                    row = await _execute_attested_oracle_manual_call(conn, statement, *args)
+                    # Any process-local drift or release withdrawal before the
+                    # transaction exits rolls back instead of returning an ACK.
+                    if (settings.DATABASE_URL != dsn or
+                            _manual_oracle_binding(dsn, dict(os.environ)) != binding):
+                        _executor_denied()
+                    await require_manual_receipt_runtime_release()
+                return row
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
+            raise  # Router maps SQLSTATE. No automatic retry.
+        except HTTPException:
+            raise
+        except (RuntimeError, ValueError, TypeError, AttributeError):
+            raise HTTPException(503, "Integração manual indisponível.") from None

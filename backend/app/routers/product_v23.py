@@ -2,6 +2,7 @@
 CI overrides only in its isolated test application, never in production.
 """
 import json
+import os
 from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
@@ -11,7 +12,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field
 from ..dependencies import bearer_token
-from ..v23_transaction import V23ReadTransaction, V23Transaction, require_v23_runtime_release
+from ..v23_transaction import (
+    V23ReadTransaction, V23Transaction, OracleManualReceiptTransaction,
+    require_v23_runtime_release,
+)
 from ..v23_manual_boundary import ManualReceiptTransaction, require_manual_receipt_runtime_release
 
 class PrivateProductRoute(APIRoute):
@@ -52,7 +56,11 @@ async def unreleased_transaction(_release=Depends(require_v23_runtime_release)):
 
 
 async def manual_receipt_transaction(_release=Depends(require_manual_receipt_runtime_release)):
-    # Separate release dependency; no general financial gate override enables this route.
+    # The independent gate above remains unconditionally denied. Staging gets
+    # its own adapter (which rechecks the gate before the pool); the original
+    # isolated CI/local executor is not widened to permit Oracle.
+    if os.environ.get("ENVIRONMENT") == "staging":
+        return OracleManualReceiptTransaction()
     return ManualReceiptTransaction(V23Transaction())
 
 
