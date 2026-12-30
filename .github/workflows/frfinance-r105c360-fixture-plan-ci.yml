@@ -61,3 +61,11 @@ jobs:
           ATIVACAO_REAL: 'OFF'
           R105C362_SERVICE_ID: ${{ job.services.postgres.id }}
         run: python -B -m backend.tests.r105c368_nonpayment_provisioning_pg18_ci
+      - name: R105C374 transactional homologation candidate on disposable fixture
+        env:
+          FRCAIXINHA_CI_ISOLATED: '1'
+          PIX_REAL: 'OFF'
+          PAGAMENTOS_REAIS: 'OFF'
+          ATIVACAO_REAL: 'OFF'
+          R105C362_SERVICE_ID: ${{ job.services.postgres.id }}
+        run: python -B -m backend.tests.r105c374_transactional_homologation_pg18_ci
