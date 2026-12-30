@@ -47,7 +47,7 @@ BEGIN
  SELECT * INTO STRICT s FROM public.r105c374_state_ci WHERE tenant=p_tenant;
  SELECT evidence INTO STRICT expected FROM public.r105c374_reference_ci WHERE official=s.official;
  SELECT evidence INTO STRICT v FROM public.r105c374_inventory_ci;
- IF v->'official_fingerprints' IS DISTINCT FROM expected->'official_fingerprints'
+ IF (v->'official_fingerprints' IS DISTINCT FROM expected->'official_fingerprints'
  OR v->'execute' IS DISTINCT FROM expected->'execute'
  OR NOT EXISTS(SELECT 1 FROM public.tenants WHERE id=s.official AND note='CI_OFFICIAL')
  OR NOT EXISTS(SELECT 1 FROM public.tenants WHERE id=s.tenant AND admin_user_id=s.admin
@@ -56,15 +56,15 @@ BEGIN
  OR (SELECT count(*) FROM public.memberships WHERE user_id=s.admin AND tenant_id=s.tenant AND note='CI_R374_ADMIN')<>1
  OR EXISTS(SELECT 1 FROM public.memberships WHERE user_id IN(s.admin,s.member) AND tenant_id<>s.tenant)
  OR (SELECT count(*) FROM public.memberships WHERE tenant_id=s.tenant)
-   <>CASE WHEN s.step<3 THEN 1 ELSE
+   <>(CASE WHEN s.step<3 THEN 1 ELSE
      CASE WHEN EXISTS(SELECT 1 FROM public.memberships WHERE id=s.membership
-        AND tenant_id=s.tenant AND user_id=s.member AND note='CI_R374_MEMBER') THEN 2 ELSE 1 END END
+        AND tenant_id=s.tenant AND user_id=s.member AND note='CI_R374_MEMBER') THEN 2 ELSE 1 END END)
  OR (s.step>=4 AND NOT EXISTS(SELECT 1 FROM public.memberships WHERE id=s.membership
        AND tenant_id=s.tenant AND user_id=s.member AND note='CI_R374_MEMBER'))
  OR (s.step>=4 AND NOT EXISTS(SELECT 1 FROM public.users WHERE id=s.member AND note='CI_R374_MEMBER'))
- OR (SELECT count(*) FROM public.cycles WHERE tenant_id=s.tenant)<>CASE WHEN s.step>=3 THEN 1 ELSE 0 END
+ OR (SELECT count(*) FROM public.cycles WHERE tenant_id=s.tenant)<>(CASE WHEN s.step>=3 THEN 1 ELSE 0 END)
  OR (s.step>=3 AND NOT EXISTS(SELECT 1 FROM public.cycles WHERE id=s.cycle AND tenant_id=s.tenant AND note='CI_R374_MANUAL'))
- OR (SELECT count(*) FROM public.fr_v23_policy WHERE tenant_id=s.tenant)<>CASE WHEN s.step>=3 THEN 1 ELSE 0 END
+ OR (SELECT count(*) FROM public.fr_v23_policy WHERE tenant_id=s.tenant)<>(CASE WHEN s.step>=3 THEN 1 ELSE 0 END)
  OR (s.step>=3 AND NOT EXISTS(SELECT 1 FROM public.fr_v23_policy WHERE tenant_id=s.tenant
    AND request_id=(SELECT request_id FROM public.r105c374_journal_ci WHERE tenant=s.tenant AND ordinal=2)
    AND note=(SELECT (request->'payload')::text FROM public.r105c374_journal_ci WHERE tenant=s.tenant AND ordinal=2)))
@@ -73,12 +73,12 @@ BEGIN
  OR EXISTS(SELECT 1 FROM public.r105c374_journal_ci j JOIN public.r105c374_permit_ci g ON g.permit=j.permit
    WHERE j.tenant=s.tenant AND (g.tenant<>s.tenant OR j.request->>'request_id' IS DISTINCT FROM j.request_id::text
    OR j.request IS DISTINCT FROM g.requests->(j.ordinal-CASE g.stage WHEN 'DRAFT' THEN 0 WHEN 'CYCLE' THEN 1 ELSE 3 END)))
- OR (SELECT count(*) FROM public.contributions WHERE tenant_id=s.tenant)<>CASE WHEN s.step=6 THEN 12 ELSE 0 END
- OR (SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=s.cycle)<>CASE WHEN s.step=6 THEN 1 ELSE 0 END
+ OR (SELECT count(*) FROM public.contributions WHERE tenant_id=s.tenant)<>(CASE WHEN s.step=6 THEN 12 ELSE 0 END)
+ OR (SELECT count(*) FROM public.fr_v23_admission WHERE cycle_id=s.cycle)<>(CASE WHEN s.step=6 THEN 1 ELSE 0 END)
  OR (s.step=6 AND NOT EXISTS(SELECT 1 FROM public.fr_v23_admission
      WHERE cycle_id=s.cycle AND membership_id=s.membership AND note='CI_R374_ADMISSION'))
  OR to_regclass('public.saas_payment_intents') IS NOT NULL
- OR to_regclass('public.saas_license_entitlements') IS NOT NULL
+ OR to_regclass('public.saas_license_entitlements') IS NOT NULL)
  THEN RAISE EXCEPTION 'R105C374_FACTS_DENIED' USING ERRCODE='42501'; END IF;
  IF s.step=6 AND EXISTS (
    SELECT jsonb_build_object('member',s.member,'cycle',s.cycle,'cents',15000,
@@ -124,10 +124,10 @@ BEGIN
  IF NOT FOUND THEN RAISE EXCEPTION 'R105C374_REQUEST_DENIED' USING ERRCODE='42501'; END IF;
  name:=p_request->>'name'; rid:=(p_request->>'request_id')::uuid;
  offset_step:=CASE g.stage WHEN 'DRAFT' THEN 0 WHEN 'CYCLE' THEN 1 ELSE 3 END;
- IF (g.scope->'actions'->pos->>'name') IS DISTINCT FROM name
+ IF ((g.scope->'actions'->pos->>'name') IS DISTINCT FROM name
  OR (g.scope->'actions'->pos->>'request_id') IS DISTINCT FROM rid::text
  OR p_request->>'actor' IS DISTINCT FROM
-   CASE WHEN name='ACCEPT_POLICY' THEN s.member::text ELSE s.admin::text END
+   (CASE WHEN name='ACCEPT_POLICY' THEN s.member::text ELSE s.admin::text END))
  THEN RAISE EXCEPTION 'R105C374_REQUEST_DENIED' USING ERRCODE='42501'; END IF;
  SELECT * INTO prior FROM public.r105c374_journal_ci WHERE request_id=rid;
  IF FOUND THEN

@@ -65,3 +65,16 @@ transacional granular, revogação e idempotência. O desenho ainda não
 autoriza instalação, ACL, mudança do licenciamento real, novos registros
 Oracle, divulgação ou movimentação; issue #5 e PR #2 draft preservados.
 Nenhuma alteração de runtime, banco autoritativo ou flags reais.
+
+## R105C374.1 — correção de análise PL/pgSQL
+
+CI do SHA f136b18f5ddd04c8db5c6bf94d5f8944f20ac59f: 169/171,
+CI geral push/PR aprovada, workflow R105C360 push 52816561917 e PR
+52816576693 falharam ao instalar o DDL de teste (syntax error at end of
+input, primeiro CASE diretamente em expressão IF). Agrupar a expressão
+IF completa e os operandos CASE conserva integralmente as condições,
+inclusive o CASE de ator na função executor. Não retirar nenhum teste
+ou predicado. Sintaxe Python e agrupamento verificados localmente;
+a compilação PL/pgSQL e o exercício de transações exigem a nova CI
+PG18. Nenhuma sincronização do SHA com falha e nenhuma alteração em
+Oracle, SQL de migração, app, licença, ou privilégios operacionais.
