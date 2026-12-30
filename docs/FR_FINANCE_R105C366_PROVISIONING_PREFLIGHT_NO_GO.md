@@ -16,7 +16,7 @@ ausência de alterações concorrentes e não substitui backup/restauração.
 
 Após CI integral e sincronização, validar somente arquivos existentes:
 
-    python -B backend/scripts/frfinance_r105c366_provisioning_preflight.py       --baseline "$HOME/.local/share/fr-finance/dev-backups/R105C365_OFFICIAL_BASELINE"
+    python -B -m backend.scripts.frfinance_r105c366_provisioning_preflight       --baseline "$HOME/.local/share/fr-finance/dev-backups/R105C365_OFFICIAL_BASELINE"
 
 O parâmetro --fresh-inventory exige captura autorizada imediatamente antes
 de eventual provisionamento. Não é conexão nem autorização.
