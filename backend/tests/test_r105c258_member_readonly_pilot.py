@@ -149,3 +149,174 @@ def test_acl_pair_is_pinned_and_read_only_in_scope():
     assert "undo constant boolean := true" in contents[1]
     assert "GRANT SELECT (id,tenant_id,cycle_id,membership_id,competence,due_date,amount_due,amount_paid,payment_status,paid_at) ON public.contributions TO frc_ai_v23_owner" in contents[1]
     assert "GRANT SELECT (membership_id,cycle_id,acceptance_id,joined) ON public.fr_v23_admission TO frc_ai_v23_owner" in contents[1]
+
+
+def _r105c353_permit_data(tenant, **changes):
+    import json
+    from uuid import uuid4
+    obj = {
+        "release": "R105C353", "host": "fr-finance-a1-always-free",
+        "scope": "MANUAL_HOMOLOGATION_ONLY",
+        "permit_id": str(uuid4()), "tenant_id": str(tenant),
+        "actions": ["RECORD", "CONFIRM", "CONTEST", "REVERSE"],
+        "not_before": 1000, "expires_at": 1100,
+    }
+    obj.update(changes)
+    return json.dumps(obj).encode("ascii")
+
+
+def test_r105c353_permit_document_strict_scope_and_lifetime():
+    from uuid import uuid4, UUID
+    from backend.app import v23_manual_release as m
+    tenant = uuid4()
+    data = _r105c353_permit_data(tenant)
+    permit = m.parse_permit(data, now=1050)
+    permit.require_scope(tenant,"RECORD")
+    permit.require_scope(tenant,"REVERSE")
+    for args in ((uuid4(),"RECORD"),(tenant,"PIX"),(tenant,"ADMIT")):
+        with pytest.raises(m.ManualReleaseDenied):
+            permit.require_scope(*args)
+    for changed in (
+        {"scope":"PRODUCTION"}, {"release":"R105C352"}, {"host":"other"},
+        {"actions":[]}, {"actions":["RECORD","RECORD"]}, {"actions":["PAY"]},
+        {"tenant_id":str(UUID(int=0))}, {"tenant_id":"invalid"},
+        {"not_before":True}, {"expires_at":11000}, {"expires_at":1050},
+        {"not_before":1051}, {"extra":1},
+    ):
+        with pytest.raises(m.ManualReleaseDenied):
+            m.parse_permit(_r105c353_permit_data(tenant,**changed),now=1050)
+    duplicate = data[:-1] + b', "scope":"MANUAL_HOMOLOGATION_ONLY"}'
+    with pytest.raises(m.ManualReleaseDenied):
+        m.parse_permit(duplicate,now=1050)
+    with pytest.raises(m.ManualReleaseDenied):
+        m.parse_permit(data,now=1100)
+
+
+def test_r105c353_permit_requires_staging_host_and_disabled_flags(monkeypatch):
+    from backend.app import v23_manual_release as m
+    env = staging_env()
+    env["FRFINANCE_V23_READ_EXECUTE_PROFILE"]="R105C342_SUCCESSOR"
+    monkeypatch.setattr(m.os,"geteuid",lambda:1000)
+    monkeypatch.setattr(m.socket,"gethostname",lambda:"fr-finance-a1-always-free")
+    m._environment(env)
+    for changed in (
+        {"ENVIRONMENT":"production"},
+        {"FRFINANCE_V23_READ_EXECUTE_PROFILE":"R105C342_TRANSITION"},
+        {"PIX_REAL":"ON"}, {"FR_FINANCE_REAL_USER_ACTIVATION":"1"},
+        {"FRCAIXINHA_TEST_AUTH":"1"}, {"FRCAIXINHA_CI_ISOLATED":"1"},
+        {"FRFINANCE_MEMBER_READONLY_PILOT":"0"}, {"GITHUB_ACTIONS":"true"},
+        {"DATABASE_URL":env["DATABASE_URL"].replace("verify-full","disable")},
+    ):
+        with pytest.raises(m.ManualReleaseDenied):
+            m._environment(dict(env,**changed))
+    monkeypatch.setattr(m.os,"geteuid",lambda:0)
+    with pytest.raises(m.ManualReleaseDenied):
+        m._environment(env)
+
+
+def test_r105c353_root_metadata_rejects_writable_and_nonregular_entries():
+    import stat
+    from types import SimpleNamespace
+    from backend.app import v23_manual_release as m
+    def entry(mode=stat.S_IFREG|0o644,uid=0,nlink=1):
+        return SimpleNamespace(st_mode=mode,st_uid=uid,st_nlink=nlink)
+    m._trusted_metadata(entry(),directory=False)
+    m._trusted_metadata(entry(stat.S_IFDIR|0o755),directory=True)
+    for row in (
+        entry(uid=1000),entry(nlink=2),entry(stat.S_IFREG|0o666),
+        entry(stat.S_IFIFO|0o644),entry(stat.S_IFLNK|0o777),
+    ):
+        with pytest.raises(m.ManualReleaseDenied):
+            m._trusted_metadata(row,directory=False)
+    with pytest.raises(m.ManualReleaseDenied):
+        m._trusted_metadata(entry(stat.S_IFDIR|0o775),directory=True)
+
+
+def test_r105c353_real_flock_and_revocation_with_disposable_paths(tmp_path,monkeypatch):
+    import os
+    import fcntl
+    from uuid import uuid4
+    from backend.app import v23_manual_release as m
+    # Exercise real kernel locks and file identity. Replace only the custodian
+    # UID and environment checks for this disposable non-Oracle fixture.
+    tenant = uuid4()
+    env = staging_env()
+    directory = tmp_path / m._DIR
+    directory.mkdir(mode=0o755)
+    lock = directory / m._LOCK
+    lock.touch(mode=0o644)
+    lock.chmod(0o644)
+    permit_path = directory / m._PERMIT
+    permit_path.write_bytes(_r105c353_permit_data(tenant))
+    permit_path.chmod(0o644)
+    monkeypatch.setattr(m,"_PARENT",str(tmp_path))
+    monkeypatch.setattr(m,"_environment",lambda _:None)
+    monkeypatch.setattr(m.time,"time",lambda:1050)
+    original_metadata = m._trusted_metadata
+    def fixture_metadata(st,*,directory):
+        from types import SimpleNamespace
+        original_metadata(SimpleNamespace(st_uid=0,st_mode=st.st_mode,st_nlink=st.st_nlink),
+                          directory=directory)
+    monkeypatch.setattr(m,"_trusted_metadata",fixture_metadata)
+    # pytest temporary parents may grant group read, never write for the
+    # checked directory itself.
+    tmp_path.chmod(0o700)
+    first = m.peek_manual_release(env)
+    with m.hold_manual_release(env,tenant=tenant,action="RECORD",expected=first) as lease:
+        lease.recheck(env,tenant,"RECORD")
+        monkeypatch.setattr(m.time,"time",lambda:1100)
+        with pytest.raises(m.ManualReleaseDenied):
+            lease.recheck(env,tenant,"RECORD")
+        monkeypatch.setattr(m.time,"time",lambda:1050)
+        fd = os.open(lock,os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+    fd = os.open(lock,os.O_RDONLY)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with pytest.raises(m.ManualReleaseDenied):
+            m.peek_manual_release(env)
+        permit_path.unlink()
+    finally:
+        os.close(fd)
+    with pytest.raises(m.ManualReleaseDenied):
+        m.peek_manual_release(env)
+    permit_path.symlink_to(lock)
+    with pytest.raises(m.ManualReleaseDenied):
+        m.peek_manual_release(env)
+    permit_path.unlink()
+    permit_path.write_bytes(_r105c353_permit_data(tenant))
+    permit_path.chmod(0o666)
+    with pytest.raises(m.ManualReleaseDenied):
+        m.peek_manual_release(env)
+    permit_path.chmod(0o644)
+    with pytest.raises(m.ManualReleaseDenied):
+        with m.hold_manual_release(env,tenant=tenant,action="RECORD",expected=first):
+            pass
+
+
+def test_r105c353_only_manual_routes_may_use_scoped_host_permit(monkeypatch):
+    from contextlib import contextmanager
+    from uuid import UUID,uuid4
+    from backend.app import v23_manual_release as m
+    tenant = UUID(T.rsplit("/",1)[-1])
+    permit = m.parse_permit(_r105c353_permit_data(tenant),now=1050)
+    env = staging_env()
+    env["FRFINANCE_V23_READ_EXECUTE_PROFILE"]="R105C342_SUCCESSOR"
+    @contextmanager
+    def hold(candidate,*,tenant,action):
+        permit.require_scope(tenant,action)
+        yield None
+    monkeypatch.setattr(m,"hold_manual_release",hold)
+    assert pilot_request_allowed("POST",T+"/v23/manual-receipts",env)
+    for action in ("CONFIRM","CONTEST","REVERSE"):
+        assert pilot_request_allowed("POST",T+"/v23/manual-receipts/"+str(uuid4())+"/"+action,env)
+    for suffix in ("/v23/cycles","/v23/manual-receipts/extra","/v23/manual-receipts/"+str(uuid4())+"/PAY",
+                   "/financial-automation/contributions/x/pix","/loans/request"):
+        assert not pilot_request_allowed("POST",T+suffix,env)
+    assert not pilot_request_allowed("POST","/api/v1/tenants/"+str(uuid4())+"/v23/manual-receipts",env)
+    assert not pilot_request_allowed("POST","/api/v1/master/tenant-registry",env)
+    assert pilot_request_allowed("GET",T+"/dashboard",env)

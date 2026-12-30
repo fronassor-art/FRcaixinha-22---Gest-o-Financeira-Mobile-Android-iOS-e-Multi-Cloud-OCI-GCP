@@ -56,7 +56,7 @@ async def unreleased_transaction(_release=Depends(require_v23_runtime_release)):
 
 
 async def manual_receipt_transaction(_release=Depends(require_manual_receipt_runtime_release)):
-    # The independent gate above remains unconditionally denied. Staging gets
+    # The independent host permit gate above is separate. Staging gets
     # its own adapter (which rechecks the gate before the pool); the original
     # isolated CI/local executor is not widened to permit Oracle.
     if os.environ.get("ENVIRONMENT") == "staging":

@@ -639,12 +639,15 @@ def test_r105c351_staging_binding_and_direct_acl_are_exact():
 @pytest.mark.parametrize("failure", [
     None, "gate", "binding", "role", "manual_catalog", "read_catalog",
     "readback", "config", "release_withdrawn", "commit",
+    "scope", "permit_changed", "lease_recheck",
 ])
 @pytest.mark.parametrize("operation", ["record", "review"])
 async def test_r105c351_original_pool_manual_transaction_is_dormant_and_atomic(monkeypatch, failure, operation):
     from datetime import date
     from fastapi import HTTPException
+    from contextlib import contextmanager
     from app import v23_transaction as tx, v23_manual_boundary as m, runtime_role_boundary as roles
+    from app import v23_manual_release as release_module
     from app.v23_read_boundary import V23ReadAttestationError
     from app.routers import product_v23
     dsn, env = _r105c351_staging_env()
@@ -707,10 +710,33 @@ async def test_r105c351_original_pool_manual_transaction_is_dormant_and_atomic(m
     async def pool():
         events.append("pool")
         return Pool()
+    permit = object()
     async def release():
         events.append("gate")
         if failure == "release_withdrawn" and events.count("gate") == 3:
             raise HTTPException(503,"closed")
+        if failure == "permit_changed" and events.count("gate") == 3:
+            return object()
+        return permit
+    class Lease:
+        def recheck(self, current_env, current_tenant, action):
+            assert current_tenant == tenant
+            assert action == ("RECORD" if operation=="record" else "CONFIRM")
+            events.append("recheck")
+            if failure == "lease_recheck":
+                raise release_module.ManualReleaseDenied("TEST_LEASE")
+    @contextmanager
+    def hold(current_env, *, tenant, action, expected):
+        assert expected is permit and tenant == args[1]
+        assert action == ("RECORD" if operation=="record" else "CONFIRM")
+        if failure == "scope":
+            raise release_module.ManualReleaseDenied("TEST_SCOPE")
+        events.append("lock")
+        try:
+            yield Lease()
+        finally:
+            events.append("unlock")
+    monkeypatch.setattr(release_module,"hold_manual_release",hold)
     async def role(connection, binding):
         assert connection is conn
         assert binding[0] == "frc_ai_app"
@@ -740,21 +766,23 @@ async def test_r105c351_original_pool_manual_transaction_is_dormant_and_atomic(m
     if failure is None:
         assert await executor.fetchrow(statement,*args) == ack
         assert events == [
-            "gate","pool","begin",
+            "gate","lock","pool","begin",
             "SET LOCAL search_path=pg_catalog, pg_temp",
             "SET LOCAL lock_timeout='5s'",
             "SET LOCAL statement_timeout='25s'",
-            "role","gate","manual_catalog","read_catalog","mutation","readback","gate","commit"
+            "role","gate","manual_catalog","read_catalog","mutation","readback","gate","recheck","commit","unlock"
         ]
     else:
         with pytest.raises(TimeoutError if failure=="commit" else HTTPException):
             await executor.fetchrow(statement,*args)
         assert "commit" not in events
         assert events.count("mutation") <= 1
-        if failure in ("gate","binding"):
+        if failure in ("gate","binding","scope"):
             assert "pool" not in events
         elif failure != "commit":
-            assert events[-1] == "rollback"
+            assert events[-2:] == ["rollback","unlock"]
+        else:
+            assert events[-2:] == ["commit_unknown","unlock"]
         if failure in ("role","manual_catalog","read_catalog"):
             assert "mutation" not in events
     with pytest.raises(HTTPException):

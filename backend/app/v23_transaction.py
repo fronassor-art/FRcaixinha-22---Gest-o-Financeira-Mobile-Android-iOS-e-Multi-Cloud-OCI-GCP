@@ -539,9 +539,8 @@ def _manual_oracle_binding(dsn, env):
 class OracleManualReceiptTransaction:
     """Dormant staging adapter: one allowed call on the original pool.
 
-    The independent release gate remains unconditionally denied. A future
-    operational release must also address maintenance/DDL coordination and
-    the consultation-only HTTP perimeter. No retry on serialization errors
+    The independent root-custodied permit and shared maintenance lock
+    are checked immediately before commit; the lock spans commit. No retry on serialization errors
     or ambiguous commit. No role switch or custom session-context GUC.
     """
     def __init__(self):
@@ -549,8 +548,9 @@ class OracleManualReceiptTransaction:
 
     async def fetchrow(self, statement, *args):
         from .v23_manual_boundary import (
-            valid_manual_call, require_manual_receipt_runtime_release,
+            valid_manual_call, require_manual_receipt_runtime_release, RECORD,
         )
+        from .v23_manual_release import hold_manual_release
         from .runtime_role_boundary import verify as verify_runtime_role
         if self._used:
             _executor_denied()
@@ -559,28 +559,34 @@ class OracleManualReceiptTransaction:
             _executor_denied()
         # Even a direct invocation or an HTTP dependency override must pass
         # the independent gate before acquiring the existing pool.
-        await require_manual_receipt_runtime_release()
+        permit = await require_manual_receipt_runtime_release()
         try:
             dsn = settings.DATABASE_URL
-            binding = _manual_oracle_binding(dsn, dict(os.environ))
-            pool = await get_db_pool()
-            async with pool.acquire() as conn:
-                async with conn.transaction(isolation="repeatable_read", readonly=False):
-                    if (settings.DATABASE_URL != dsn or
-                            _manual_oracle_binding(dsn, dict(os.environ)) != binding):
-                        _executor_denied()
-                    await conn.execute("SET LOCAL search_path=pg_catalog, pg_temp")
-                    await conn.execute("SET LOCAL lock_timeout='5s'")
-                    await conn.execute("SET LOCAL statement_timeout='25s'")
-                    await verify_runtime_role(conn, binding)
-                    row = await _execute_attested_oracle_manual_call(conn, statement, *args)
-                    # Any process-local drift or release withdrawal before the
-                    # transaction exits rolls back instead of returning an ACK.
-                    if (settings.DATABASE_URL != dsn or
-                            _manual_oracle_binding(dsn, dict(os.environ)) != binding):
-                        _executor_denied()
-                    await require_manual_receipt_runtime_release()
-                return row
+            env = dict(os.environ)
+            binding = _manual_oracle_binding(dsn, env)
+            tenant, action = args[1], "RECORD" if statement == RECORD else args[3]
+            with hold_manual_release(env, tenant=tenant, action=action, expected=permit) as lease:
+                pool = await get_db_pool()
+                async with pool.acquire() as conn:
+                    async with conn.transaction(isolation="repeatable_read", readonly=False):
+                        if (settings.DATABASE_URL != dsn or
+                                _manual_oracle_binding(dsn, dict(os.environ)) != binding):
+                            _executor_denied()
+                        await conn.execute("SET LOCAL search_path=pg_catalog, pg_temp")
+                        await conn.execute("SET LOCAL lock_timeout='5s'")
+                        await conn.execute("SET LOCAL statement_timeout='25s'")
+                        await verify_runtime_role(conn, binding)
+                        row = await _execute_attested_oracle_manual_call(conn, statement, *args)
+                        # Recheck the identical scope and permit before commit;
+                        # release the host lock only after transaction exit.
+                        current_env = dict(os.environ)
+                        if (settings.DATABASE_URL != dsn or
+                                _manual_oracle_binding(dsn, current_env) != binding):
+                            _executor_denied()
+                        if await require_manual_receipt_runtime_release() != permit:
+                            _executor_denied()
+                        lease.recheck(current_env, tenant, action)
+                    return row
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
             raise  # Router maps SQLSTATE. No automatic retry.
         except HTTPException:

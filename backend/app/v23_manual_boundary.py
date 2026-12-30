@@ -84,10 +84,14 @@ ORACLE_LOCK_WRITES = frozenset((table, "id", "UPDATE") for table in
 
 
 async def require_manual_receipt_runtime_release():
-    # Deliberately no environment flag, DSN, catalog receipt or general
-    # dependency override can release this gate. CI overrides this exact
-    # dependency only inside its existing disposable application.
-    raise HTTPException(503, "Recebimentos manuais aguardam autorização específica.")
+    # A flag, DSN, catalog receipt or general dependency override cannot
+    # release this gate. Only a separately installed root-custodied permit.
+    import os
+    from .v23_manual_release import ManualReleaseDenied, peek_manual_release
+    try:
+        return peek_manual_release(dict(os.environ))
+    except ManualReleaseDenied:
+        raise HTTPException(503, "Recebimentos manuais aguardam autorização específica.") from None
 
 
 def _uuid(value):

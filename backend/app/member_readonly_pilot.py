@@ -1,7 +1,8 @@
 """R105C258: explicit operator-selected consultation-only HTTP perimeter.
 
-This containment never authorizes SQL, authentication, production or financial
-writes. Existing route/session/catalog checks remain mandatory.
+This containment never authorizes SQL, authentication or production. A narrow
+manual POST exception also requires the independently held host permit and the
+existing route/session/catalog checks.
 """
 import re
 
@@ -33,7 +34,8 @@ _TENANT_GET = tuple(re.compile(p) for p in (
     r"/v23/cycles/" + _UUID + r"/members/" + _UUID + r"/(?:contribution-position|capital-days-scenario|reconciliation-position|exit-request)",
     r"/v23/manual-receipts/" + _UUID,
 ))
-_TENANT = re.compile(r"/api/v1/tenants/" + _UUID + r"(/.*)")
+_TENANT = re.compile(r"/api/v1/tenants/(" + _UUID + r")(/.*)")
+_MANUAL_REVIEW = re.compile(r"/v23/manual-receipts/" + _UUID + r"/(CONFIRM|CONTEST|REVERSE)")
 
 
 def pilot_active(env):
@@ -70,7 +72,14 @@ def pilot_request_allowed(method, path, env):
     match = _TENANT.fullmatch(path)
     if match is None:
         return False
-    tail = match.group(1)
+    tenant, tail = match.groups()
     if method == "POST":
-        return tail == "/loans/simulate"
+        if tail == "/loans/simulate":
+            return True
+        review = _MANUAL_REVIEW.fullmatch(tail)
+        action = "RECORD" if tail == "/v23/manual-receipts" else (review.group(1) if review else None)
+        if action is None:
+            return False
+        from .v23_manual_release import manual_http_allowed
+        return manual_http_allowed(env, tenant, action)
     return method == "GET" and any(p.fullmatch(tail) for p in _TENANT_GET)
