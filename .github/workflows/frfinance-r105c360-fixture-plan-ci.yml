@@ -22,6 +22,9 @@ jobs:
       - name: R105C366 private baseline and provisioning preflight
         run: python -B -m unittest discover -s backend/tests -p test_r105c366_provisioning_preflight.py -v
 
+      - name: R105C372 noncommercial authorization scope candidate
+        run: python -B -m unittest discover -s backend/tests -p test_r105c372_homologation_authority.py -v
+
   inventory-pg18:
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -117,6 +117,64 @@ def deny(conn, query, parameters=()):
     raise AssertionError("R105C370_EXPECTED_DENIAL")
 
 
+def exercise_authority_candidate(conn, *, permit, request, reviewer, protected,
+                                 tenant, actor, invitation, acceptance, before, counts):
+    """Bind review decision to the canonical CI draft; no activation performed."""
+    from pathlib import Path
+    import runpy
+    a = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" /
+                           "frfinance_r105c372_homologation_authority.py"))
+    import time
+    now = int(time.time())
+    ids = {k: str(v) for k,v in dict(permit=permit, official=protected, tenant=tenant,
+           admin=actor, reviewer=reviewer, invitation=invitation, acceptance=acceptance).items()}
+    scope = dict(ids, release=a["RELEASE"], stage="DRAFT", member=None, cycle=None,
+        membership=None, contract_b=None, contract_b_sha256=None, calendar=None, policy_hash=None,
+        baseline_sha256=a["digest"](before), draft_sha256=a["digest"](ids),
+        not_before=now-1, expires_at=now+60, policy=a["POLICY"].copy(),
+        actions=[dict(name="ACTIVATE_DRAFT", request_id=str(request),
+                      payload_sha256=a["digest"]({}))])
+    facts = {k: scope[k] for k in ("official","tenant","admin","reviewer","member","cycle",
+        "invitation","acceptance","membership","contract_b","contract_b_sha256","calendar",
+        "policy_hash","baseline_sha256","draft_sha256")}
+    state, synthetic, members, foreign = conn.execute("""
+        SELECT t.status, u.email LIKE '%@example.invalid',
+            (SELECT count(*) FROM public.memberships WHERE tenant_id=t.id),
+            (SELECT count(*) FROM public.memberships WHERE user_id=u.id AND tenant_id<>t.id)
+        FROM public.tenants t JOIN public.users u ON u.id=t.admin_user_id
+        WHERE t.id=%s AND u.id=%s
+        """, (tenant,actor)).fetchone()
+    canonical = conn.execute("""SELECT EXISTS (
+        SELECT 1 FROM pg_temp.r105c370_scope s JOIN pg_temp.r105c370_grant g USING(permit)
+        WHERE s.permit=%s AND s.request_id=%s AND g.request_id=s.request_id
+        AND s.tenant=%s AND g.tenant=s.tenant AND s.actor=%s AND g.actor=s.actor
+        AND s.protected_tenant=%s AND s.reviewer=%s AND s.invitation=%s AND s.acceptance=%s
+        AND NOT s.revoked AND s.expires_at>clock_timestamp())""",
+        (permit,request,tenant,actor,protected,reviewer,invitation,acceptance)).fetchone()[0]
+    # Flags and approved digest are synthetic CI inputs, not host authorization.
+    facts.update(flags=a["FLAGS"].copy(), revoked=False, canonical_identity_proof=canonical,
+        commercial_rows=sum(counts[:4]), official_unchanged=fingerprint(conn,protected)==before,
+        synthetic_identities=synthetic, external_links=foreign, member_count=members,
+        existing_obligations=counts[5], tenant_state=state, admin_contract_b=False,
+        member_contract_b=False, member_verified=False, cycle_count=counts[4], cycle_mode=None,
+        invite_verified=False, consent_verified=False, completed=[])
+    req = dict(tenant=str(tenant), actor=str(actor), name="ACTIVATE_DRAFT",
+               request_id=str(request), payload={})
+    digest = a["digest"](scope)
+    assert a["review"](scope,approved_digest=digest,facts=facts,request=req,now=now)[
+        "runtime_authorized"] is False
+    for bad in (dict(req,tenant=str(protected)),dict(req,name="PAY"),dict(req,actor=str(reviewer))):
+        try:
+            a["review"](scope,approved_digest=digest,facts=facts,request=bad,now=now)
+        except a["Denied"]:
+            pass
+        else:
+            raise AssertionError("R105C372_EXPECTED_DENIAL")
+    # The canonical license and activation trigger remain closed. This is
+    # checked again by the caller immediately after the review decision.
+    print("R105C372_CANONICAL_SCOPE_REVIEW_ONLY=PASS")
+
+
 def exercise(conn, *, reviewer, protected, tenant, actor, invitation, acceptance):
     expected=dict(GITHUB_ACTIONS="true",FRCAIXINHA_CI_ISOLATED="1",
                   PGHOST="127.0.0.1",PGPORT="5432",PGUSER="postgres",
@@ -152,6 +210,9 @@ def exercise(conn, *, reviewer, protected, tenant, actor, invitation, acceptance
         assert not conn.execute("""SELECT has_function_privilege('frcaixinha_pg18_app',
                 'pg_temp.r105c370_issue(uuid,uuid,uuid,uuid)','EXECUTE')""").fetchone()[0]
         print("R105C370_CANONICAL_DRAFT_PROOF_AND_REPLAY=PASS")
+        exercise_authority_candidate(conn, permit=permit, request=request, reviewer=reviewer,
+            protected=protected, tenant=tenant, actor=actor, invitation=invitation,
+            acceptance=acceptance, before=before, counts=counts)
         # Experimental review does not activate commercial license, draft,
         # contract B, cycle or member; the actual canonical predicates deny.
         deny(conn,"SELECT * FROM public.fr_v23_license(%s,%s)",(tenant,actor))
