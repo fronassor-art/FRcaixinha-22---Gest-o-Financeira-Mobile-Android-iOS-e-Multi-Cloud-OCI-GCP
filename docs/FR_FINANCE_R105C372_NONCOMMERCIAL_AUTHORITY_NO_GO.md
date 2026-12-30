@@ -69,3 +69,14 @@ rollback e manutenção do bloqueio de despesas/reservas/pagamentos.
 Não aplicar na Oracle sem revisão e autorização específica.
 
 Sem SQL de migração, implantação, APK release ou conexão Oracle.
+
+## R105C372.1 — correção de parametrização da integração CI
+
+CI do SHA 879f59a6ae332e17838cddfa496ede466a18a749: 169/171, jobs
+principais push 52810764298 e PR 52810785404 falharam com ProgrammingError
+do psycopg ao interpretar o caractere % literal na consulta parametrizada
+de domínio sintético. O APK debug dependente ficou skipped. Não alterar
+a condição de identidade: o padrão LIKE passa como parâmetro vinculado,
+com a mesma semântica. Regressão offline adicional inspeciona os dois
+comandos parametrizados do hook canônico. CI PG18 real ainda necessária;
+sem sync do SHA com falha. Nenhuma mudança em licença, ACL ou SQL de migração.

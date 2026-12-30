@@ -1,4 +1,7 @@
 """R105C372 offline authorization candidate tests; no DB or runtime."""
+import ast
+from pathlib import Path
+import re
 from copy import deepcopy
 import unittest
 from uuid import uuid4
@@ -165,3 +168,24 @@ class TestAuthority(unittest.TestCase):
         bad=deepcopy(s); bad["actions"][0]["request_id"]=s["permit"]
         with self.assertRaises(a.Denied):
             check(bad,f,r)
+
+    def test_canonical_bound_sql_parameters(self):
+        # psycopg parses percent markers in parameterized queries even
+        # inside SQL string literals; keep the email suffix a bound value.
+        path=Path(__file__).with_name("r105c370_canonical_nonpayment_ci.py")
+        tree=ast.parse(path.read_text(encoding="utf-8"))
+        fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef)
+                and n.name=="exercise_authority_candidate")
+        queries=[n for n in ast.walk(fn) if isinstance(n,ast.Call)
+                 and isinstance(n.func,ast.Attribute) and n.func.attr=="execute"]
+        self.assertEqual(len(queries),2)
+        for call in queries:
+            self.assertEqual(len(call.args),2)
+            sql,params=call.args
+            self.assertIsInstance(sql,ast.Constant)
+            self.assertIsInstance(params,ast.Tuple)
+            self.assertIsNone(re.search(r"%(?![sbt%])",sql.value))
+            self.assertEqual(sql.value.count("%s"),len(params.elts))
+        query=next(call for call in queries if "u.email LIKE" in call.args[0].value)
+        self.assertIn("u.email LIKE %s",query.args[0].value)
+        self.assertEqual(query.args[1].elts[0].value,"%@example.invalid")

@@ -138,12 +138,12 @@ def exercise_authority_candidate(conn, *, permit, request, reviewer, protected,
         "invitation","acceptance","membership","contract_b","contract_b_sha256","calendar",
         "policy_hash","baseline_sha256","draft_sha256")}
     state, synthetic, members, foreign = conn.execute("""
-        SELECT t.status, u.email LIKE '%@example.invalid',
+        SELECT t.status, u.email LIKE %s,
             (SELECT count(*) FROM public.memberships WHERE tenant_id=t.id),
             (SELECT count(*) FROM public.memberships WHERE user_id=u.id AND tenant_id<>t.id)
         FROM public.tenants t JOIN public.users u ON u.id=t.admin_user_id
         WHERE t.id=%s AND u.id=%s
-        """, (tenant,actor)).fetchone()
+        """, ("%@example.invalid",tenant,actor)).fetchone()
     canonical = conn.execute("""SELECT EXISTS (
         SELECT 1 FROM pg_temp.r105c370_scope s JOIN pg_temp.r105c370_grant g USING(permit)
         WHERE s.permit=%s AND s.request_id=%s AND g.request_id=s.request_id
