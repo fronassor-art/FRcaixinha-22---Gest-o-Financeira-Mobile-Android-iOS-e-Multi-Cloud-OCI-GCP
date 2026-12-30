@@ -343,6 +343,29 @@ _READ_EXECUTOR_IDENTITY_CI = _READ_EXECUTOR_IDENTITY.replace(
 )
 
 
+# R105C345: deployment-selected READ compatibility, not write authorization.
+# Default preserves every historical profile; the two opt-in values are
+# restricted to the existing staging consultation perimeter and exact DSN.
+_READ_PROFILE_KEY = "FRFINANCE_V23_READ_EXECUTE_PROFILE"
+
+
+def _staging_read_profile(dsn, env):
+    value = env.get(_READ_PROFILE_KEY)
+    if value is None:
+        return "LEGACY"
+    if value not in ("R105C342_TRANSITION", "R105C342_SUCCESSOR"):
+        _executor_denied()
+    from .member_readonly_pilot import pilot_configured
+    if (env.get("ENVIRONMENT") != "staging"
+            or env.get("FRCAIXINHA_TERMUX_LOCAL_API") == "1"
+            or env.get("GITHUB_ACTIONS") == "true"
+            or env.get("FRCAIXINHA_CI_ISOLATED") == "1"
+            or not pilot_configured(env)):
+        _executor_denied()
+    _read_executor_binding(dsn, env)
+    return value
+
+
 class V23ReadTransaction:
     """Single existing SQL read projection in a pinned read-only PG18 transaction."""
 
@@ -359,11 +382,12 @@ class V23ReadTransaction:
         try:
             dsn = settings.DATABASE_URL
             try:
-                binding = _read_executor_binding(dsn, dict(os.environ))
+                env = dict(os.environ)
+                binding = _read_executor_binding(dsn, env)
+                profile = _staging_read_profile(dsn, env)
             except Exception as exc:
                 _ci_read_diagnostic("binding", exc)
                 raise
-            env = dict(os.environ)
             ci_catalog = (env.get("GITHUB_ACTIONS") == "true"
                           and env.get("FRCAIXINHA_CI_ISOLATED") == "1")
             pool = await get_db_pool()
@@ -373,7 +397,9 @@ class V23ReadTransaction:
                     identity_args = (parsed.username, parsed.path[1:], parsed.port)
                     identity_sql = _READ_EXECUTOR_IDENTITY_CI if ci_catalog else _READ_EXECUTOR_IDENTITY
                     try:
-                        identity_ok = (_read_executor_binding(settings.DATABASE_URL, env) == binding
+                        current_env = dict(os.environ)
+                        identity_ok = (_read_executor_binding(settings.DATABASE_URL, current_env) == binding
+                                       and _staging_read_profile(settings.DATABASE_URL, current_env) == profile
                                        and await conn.fetchval(identity_sql, *identity_args) is True)
                     except Exception as exc:
                         _ci_read_diagnostic("identity", exc)
@@ -381,17 +407,24 @@ class V23ReadTransaction:
                     if not identity_ok:
                         _ci_read_diagnostic("identity_false")
                         _executor_denied()
-                    env = dict(os.environ)
-                    ci_catalog = (env.get("GITHUB_ACTIONS") == "true"
-                                  and env.get("FRCAIXINHA_CI_ISOLATED") == "1")
                     try:
+                        profile_kwargs = {}
+                        if profile == "R105C342_TRANSITION":
+                            profile_kwargs["manual_transition"] = True
+                        elif profile == "R105C342_SUCCESSOR":
+                            profile_kwargs["manual_successor"] = True
                         await verify_v23_read_catalog(
                             conn,
                             owner_name=("frcaixinha_pg18_v23_owner_ci" if ci_catalog else "frc_ai_v23_owner"),
                             relation_owner=("postgres" if ci_catalog else "frc_ai_owner"),
                             disposable_ci=ci_catalog,
-                            require_obligations=(statement == R105C215_READ_SQL),
+                            require_obligations=(statement == R105C215_READ_SQL or profile != "LEGACY"),
+                            **profile_kwargs,
                         )
+                        current_env = dict(os.environ)
+                        if (_read_executor_binding(settings.DATABASE_URL, current_env) != binding
+                                or _staging_read_profile(settings.DATABASE_URL, current_env) != profile):
+                            _executor_denied()
                     except Exception as exc:
                         _ci_read_diagnostic("attestation", exc)
                         raise

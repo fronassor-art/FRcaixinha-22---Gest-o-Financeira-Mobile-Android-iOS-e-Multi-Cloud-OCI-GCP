@@ -468,7 +468,7 @@ def normalize_signature(value: object) -> str:
     if value.startswith("public."):
         value = value[7:]
     return value
-def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name="frc_ai_v23_owner", disposable_ci=False, manual_successor=False) -> None:
+def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name="frc_ai_v23_owner", disposable_ci=False, manual_successor=False, manual_transition=False) -> None:
     """Validate all V2.3 bodies and the explicitly selected execution profile."""
     try:
         observed = {}
@@ -481,12 +481,22 @@ def verify_v23_catalog_rows(rows: Iterable[Mapping[str, object]], *, owner_name=
                 raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
             observed[signature] = row
 
-        if type(manual_successor) is not bool:
+        if (type(manual_successor) is not bool or type(manual_transition) is not bool
+                or (manual_successor and manual_transition)
+                or ((manual_successor or manual_transition) and
+                    (disposable_ci or owner_name != "frc_ai_v23_owner"))):
             raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
-        if manual_successor:
+        if manual_successor or manual_transition:
             from .v23_manual_boundary import ORACLE_PREDECESSOR_EXECUTE, ORACLE_MANUAL_EXECUTE
             actual_execute = {sig for sig,row in observed.items() if row["app_execute"] is True}
-            if actual_execute != ORACLE_PREDECESSOR_EXECUTE | ORACLE_MANUAL_EXECUTE:
+            exact_successor = ORACLE_PREDECESSOR_EXECUTE | ORACLE_MANUAL_EXECUTE
+            # Only the explicitly selected transition accepts either *complete*
+            # reviewed set. No fallback after failed metadata/body verification.
+            if manual_transition and actual_execute == ORACLE_PREDECESSOR_EXECUTE:
+                manual_successor = False
+            elif actual_execute == exact_successor:
+                manual_successor = True
+            else:
                 raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
         if type(disposable_ci) is not bool or (disposable_ci and owner_name != _CI_OWNER_NAME):
             raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
@@ -659,7 +669,7 @@ WHERE n.nspname='public' AND p.proname='digest'
 ORDER BY signature
 """
 
-async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", relation_owner="frc_ai_owner", disposable_ci=False, require_obligations=False, manual_successor=False) -> None:
+async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", relation_owner="frc_ai_owner", disposable_ci=False, require_obligations=False, manual_successor=False, manual_transition=False) -> None:
     """Read catalog metadata inside the caller's read-only transaction."""
     expected_profile = (owner_name, relation_owner)
     allowed_profile = (("frcaixinha_pg18_v23_owner_ci", "postgres") if disposable_ci else ("frc_ai_v23_owner", "frc_ai_owner"))
@@ -683,7 +693,7 @@ async def verify_v23_read_catalog(connection, *, owner_name="frc_ai_v23_owner", 
         "WHERE n.nspname='public' AND p.proname LIKE 'fr_v23_%'", owner_name
     )
     verify_v23_catalog_rows(rows, owner_name=owner_name, disposable_ci=disposable_ci,
-                            manual_successor=manual_successor)
+                            manual_successor=manual_successor, manual_transition=manual_transition)
     successor_installed = any(normalize_signature(row["signature"]) in EXPECTED_R105C138_DEFINITIONS for row in rows)
     expected_relations = R105C138_READ_RELATIONS if successor_installed else EXPECTED_V23_READ_RELATIONS
     if any(normalize_signature(row["signature"]) in (DASHBOARD_SIGNATURE, *R105C174_READ_EXECUTE) for row in rows):

@@ -254,3 +254,100 @@ def test_r105c231_preview_projection_shapes_are_readonly_and_tenant_bound():
     assert not transaction._valid_call_shape(MEMBER_STATEMENT,(token,tenant,2101,None),read_only=True)
     assert not transaction._valid_call_shape(MEMBER_STATEMENT,(token,tenant,2026,None),read_only=False)
     assert not transaction._valid_call_shape(INTEGRITY_STATEMENT,(token,UUID(int=0),2026),read_only=True)
+
+
+def _staging_env():
+    dsn = _dsn() + "?sslmode=verify-full"
+    return dsn, dict(_env(dsn), ENVIRONMENT="staging",
+                     FRFINANCE_MEMBER_READONLY_PILOT="1",
+                     FRFINANCE_MEMBER_READ_CONTRACTS="1",
+                     PRODUCTION="BLOCKED", FR_FINANCE_REAL_PAYMENTS="OFF",
+                     FR_FINANCE_PIX_REAL="0", FR_FINANCE_REAL_USER_ACTIVATION="0")
+
+
+@pytest.mark.parametrize("profile", ["R105C342_TRANSITION", "R105C342_SUCCESSOR"])
+def test_r105c345_read_profile_is_explicit_staging_pilot_only(profile):
+    dsn, env = _staging_env()
+    assert transaction._staging_read_profile(dsn, env) == "LEGACY"
+    key = transaction._READ_PROFILE_KEY
+    env[key] = profile
+    assert transaction._staging_read_profile(dsn, env) == profile
+    for changed in (
+        {key: ""}, {key: "1"}, {"ENVIRONMENT": "production"},
+        {"ENVIRONMENT": "homologation"}, {"GITHUB_ACTIONS": "true"},
+        {"FRCAIXINHA_CI_ISOLATED": "1"}, {"FRCAIXINHA_TERMUX_LOCAL_API": "1"},
+        {"FRCAIXINHA_TEST_AUTH": "1"}, {"FRFINANCE_MEMBER_READONLY_PILOT": "0"},
+        {"FRFINANCE_MEMBER_READ_CONTRACTS": "0"}, {"PRODUCTION": "GO"},
+        {"PIX_REAL": "ON"}, {"PAGAMENTOS_REAIS": "ON"}, {"ATIVACAO_REAL": "ON"},
+        {"FR_FINANCE_REAL_PAYMENTS": "ON"}, {"FR_FINANCE_PIX_REAL": "1"},
+        {"FR_FINANCE_REAL_USER_ACTIVATION": "1"}, {"DATABASE_URL": _dsn()},
+    ):
+        with pytest.raises(HTTPException) as error:
+            transaction._staging_read_profile(dsn, dict(env, **changed))
+        assert error.value.status_code == 503
+    from backend.app.member_readonly_pilot import pilot_request_allowed
+    path = "/api/v1/tenants/" + str(uuid4()) + "/v23/manual-receipts"
+    assert not pilot_request_allowed("POST", path, env)
+    assert not pilot_request_allowed("POST", path + "/" + str(uuid4()) + "/confirm", env)
+
+
+@pytest.mark.parametrize("profile,kwargs", [
+    ("R105C342_TRANSITION", {"manual_transition": True}),
+    ("R105C342_SUCCESSOR", {"manual_successor": True}),
+])
+@pytest.mark.parametrize("failure", [None, "catalog", "config", "identity"])
+def test_r105c345_profile_is_bound_to_read_transaction(monkeypatch, profile, kwargs, failure):
+    from backend.app.v23_read_boundary import V23ReadAttestationError
+    dsn, env = _staging_env()
+    env[transaction._READ_PROFILE_KEY] = profile
+    monkeypatch.setattr(transaction.settings, "DATABASE_URL", dsn)
+    monkeypatch.setattr(transaction.os, "environ", env)
+    from backend.app.database import _pool_binding
+    assert _pool_binding(dsn, env) != _pool_binding(dsn, dict(env, **{
+        transaction._READ_PROFILE_KEY: "R105C342_OTHER"
+    }))
+    calls = []
+    class Context:
+        async def __aenter__(self): return conn
+        async def __aexit__(self, *args): return False
+    class Connection:
+        def transaction(self, **options):
+            assert options == dict(isolation="serializable", readonly=True, deferrable=True)
+            calls.append("transaction")
+            return Context()
+        async def fetchval(self, statement, *args):
+            assert statement == transaction._READ_EXECUTOR_IDENTITY
+            assert args == ("frc_ai_app", "frcaixinha_aistudio_dev", 5433)
+            calls.append("identity")
+            return failure != "identity"
+        async def fetchrow(self, statement, *args):
+            calls.append("read")
+            return {"ok": True}
+    conn = Connection()
+    class Pool:
+        def acquire(self): return Context()
+    async def pool():
+        calls.append("pool")
+        return Pool()
+    async def catalog(connection, **options):
+        assert connection is conn
+        assert options == dict(owner_name="frc_ai_v23_owner", relation_owner="frc_ai_owner",
+                               disposable_ci=False, require_obligations=True, **kwargs)
+        calls.append("catalog")
+        if failure == "catalog":
+            raise V23ReadAttestationError("V23_READ_CATALOG_INVALID")
+        if failure == "config":
+            env[transaction._READ_PROFILE_KEY] = "R105C342_OTHER"
+    monkeypatch.setattr(transaction, "get_db_pool", pool)
+    monkeypatch.setattr(transaction, "verify_v23_read_catalog", catalog)
+    statement = next(s for s in transaction.V23_READ_STATEMENTS if "fr_v23_workspace" in s)
+    call = transaction.V23ReadTransaction().fetchrow(statement, "a"*64, uuid4(), uuid4(), 0)
+    if failure is None:
+        assert asyncio.run(call) == {"ok": True}
+        assert calls == ["pool", "transaction", "identity", "catalog", "read"]
+    else:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(call)
+        assert error.value.status_code == 503
+        assert calls == (["pool", "transaction", "identity"] if failure == "identity"
+                         else ["pool", "transaction", "identity", "catalog"])

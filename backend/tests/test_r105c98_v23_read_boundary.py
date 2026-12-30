@@ -454,15 +454,29 @@ def test_r105c342_read_profile_requires_explicit_exact_manual_successor(monkeypa
     with pytest.raises(boundary.V23ReadAttestationError):
         boundary.verify_v23_catalog_rows(successor)
     boundary.verify_v23_catalog_rows(successor,manual_successor=True)
+    boundary.verify_v23_catalog_rows(rows,manual_transition=True)
+    boundary.verify_v23_catalog_rows(successor,manual_transition=True)
+    for kwargs in (
+        {"manual_transition": "true"},
+        {"manual_transition": True, "manual_successor": True},
+        {"manual_transition": True, "disposable_ci": True},
+        {"manual_transition": True, "owner_name": "other"},
+    ):
+        with pytest.raises(boundary.V23ReadAttestationError):
+            boundary.verify_v23_catalog_rows(successor, **kwargs)
     for sig in manual.ORACLE_MANUAL_EXECUTE | {next(iter(manual.ORACLE_PREDECESSOR_EXECUTE))}:
         denied = [dict(row,app_execute=False) if boundary.normalize_signature(row["signature"])==sig else row
                   for row in successor]
         with pytest.raises(boundary.V23ReadAttestationError):
             boundary.verify_v23_catalog_rows(denied,manual_successor=True)
+        with pytest.raises(boundary.V23ReadAttestationError):
+            boundary.verify_v23_catalog_rows(denied,manual_transition=True)
     for field,value in (("definition","changed"),("public_execute",True),("owner_name","other")):
         denied = [dict(row,**{field:value}) if boundary.normalize_signature(row["signature"]) in manual.ORACLE_MANUAL_EXECUTE else row
                   for row in successor]
         with pytest.raises(boundary.V23ReadAttestationError):
             boundary.verify_v23_catalog_rows(denied,manual_successor=True)
+        with pytest.raises(boundary.V23ReadAttestationError):
+            boundary.verify_v23_catalog_rows(denied,manual_transition=True)
     with pytest.raises(boundary.V23ReadAttestationError):
         boundary.verify_v23_catalog_rows(successor,manual_successor="true")

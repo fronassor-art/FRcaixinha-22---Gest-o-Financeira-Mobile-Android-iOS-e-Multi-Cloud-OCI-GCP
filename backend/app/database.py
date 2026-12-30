@@ -115,6 +115,7 @@ def _pool_binding(dsn: str, env) -> str:
         "ENVIRONMENT", "FRCAIXINHA_TERMUX_LOCAL_API",
         "AUTH_DATABASE_URL", "AUTH_VERIFIER_DATABASE_URL",
         "DATABASE_URL", "PIX_REAL", "PAGAMENTOS_REAIS", "ATIVACAO_REAL",
+        "FRFINANCE_V23_READ_EXECUTE_PROFILE",
     ))]
     return hashlib.sha256(json.dumps(fields, ensure_ascii=True).encode()).hexdigest()
 
