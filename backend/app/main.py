@@ -25,6 +25,7 @@ from . import financial_three_source_preflight as _three_source
 import os
 from .routers import sandbox_evidence_ci as _sandbox_evidence_ci
 from .routers import mercado_pago_oauth as _mercado_pago_oauth
+from . import r105c386_mp_identity as _r105c386_mp_identity
 from .routers import auth, tenants, invitations, master, contributions, loans, ledger, consents, closings, audit, member_cycle_previews, financial_integrity_previews, member_lifecycle_sandbox, member_lifecycle_reviews, member_obligations, pix_automation, notifications, cycle_contribution_price
 
 from .routers import special_credit as _special_credit
@@ -55,6 +56,9 @@ async def security_headers_middleware(request: Request, call_next):
             status_code=403,
             content={"detail":"Origem não autorizada para sessão com cookie."},
         )
+    elif (request.method == "POST" and request.url.path == _r105c386_mp_identity.ROUTE):
+        # Exact non-financial operator diagnostic; its own gate denies by default.
+        response = await call_next(request)
     elif not pilot_request_allowed(request.method, request.url.path, os.environ):
         response = JSONResponse(
             status_code=503,
@@ -70,7 +74,8 @@ async def security_headers_middleware(request: Request, call_next):
     # Tokens de sessão, convites e dados SaaS nunca devem ser guardados por
     # proxies, navegadores compartilhados ou previews externos.
     response.headers["Referrer-Policy"] = "no-referrer"
-    if request.url.path.startswith(("/api/v1/", "/api/health")):
+    if (request.url.path == _r105c386_mp_identity.ROUTE
+            or request.url.path.startswith(("/api/v1/", "/api/health"))):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
     return response
@@ -133,6 +138,7 @@ def m40080_loaded_source_fingerprint():
     return _m40080_fingerprint()
 
 app.include_router(_mercado_pago_oauth.router, prefix=settings.API_V1_STR)
+app.include_router(_r105c386_mp_identity.router)
 
 # M38970: reuse the EXISTING main FastAPI for signed Mercado Pago Orders.
 # No second ASGI service, no second PostgreSQL, and no live processing here.

@@ -23,6 +23,7 @@ from .m40840_financial_sql_release_no_go import (
 )
 
 CREDENTIAL_ID = "frfinance-mp-official-tenant-v1"
+IDENTITY_PERMIT_ID = "frfinance-mp-identity-permit-v1"
 CREDENTIAL_DIR = "/run/credentials/fr-finance-staging-api.service"
 IDENTITY_URL = "https://api.mercadolibre.com/users/me"
 _MAX_CREDENTIAL = 8192
@@ -56,14 +57,16 @@ def _mode_ok(info, uid, *, directory):
             and (directory or (info.st_nlink == 1 and not info.st_mode & 0o200)))
 
 
-def _read_credential(directory, uid):
+def _read_credential(directory, uid, *, name=CREDENTIAL_ID):
     """Use descriptor-relative open, do not follow symlinks or accept broad ACL mode."""
+    if name not in (CREDENTIAL_ID, IDENTITY_PERMIT_ID):
+        raise _blocked()
     dfd = fd = None
     try:
         dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         if not _mode_ok(os.fstat(dfd), uid, directory=True):
             raise _blocked()
-        fd = os.open(CREDENTIAL_ID, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
                      | os.O_NONBLOCK, dir_fd=dfd)
         before = os.fstat(fd)
         if not _mode_ok(before, uid, directory=False) or not 0 < before.st_size <= _MAX_CREDENTIAL:
