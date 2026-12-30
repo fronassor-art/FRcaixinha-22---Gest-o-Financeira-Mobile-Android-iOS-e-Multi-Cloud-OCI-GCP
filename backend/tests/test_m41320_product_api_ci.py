@@ -736,7 +736,12 @@ async def test_r105c351_original_pool_manual_transaction_is_dormant_and_atomic(m
             yield Lease()
         finally:
             events.append("unlock")
-    monkeypatch.setattr(release_module,"hold_manual_release",hold)
+    if failure == "gate":
+        # Exercise the actual gate and actual host-lock implementation, not
+        # the scoped transaction double. Make the non-Oracle host explicit.
+        monkeypatch.setattr(release_module.socket,"gethostname",lambda:"ci-not-oracle")
+    else:
+        monkeypatch.setattr(release_module,"hold_manual_release",hold)
     async def role(connection, binding):
         assert connection is conn
         assert binding[0] == "frc_ai_app"
