@@ -93,6 +93,9 @@ def exercise(reviewer,reviewer_tenant,reviewer_token,doc,price,contract_b,a_hash
             assert sum(x is not None for x in attempts)==1
             actor,tenant,acc=next(x for x in attempts if x is not None)
             assert conn.execute("SELECT status FROM public.tenants WHERE id=%s",(tenant,)).fetchone()[0]=="RASCUNHO_INATIVO"
+            from r105c370_canonical_nonpayment_ci import exercise as exercise_nonpayment
+            exercise_nonpayment(conn, reviewer=reviewer, protected=reviewer_tenant,
+                                tenant=tenant, actor=actor, invitation=inv, acceptance=acc)
             assert conn.execute("SELECT count(*) FROM public.contract_acceptances WHERE user_id=%s AND document_kind='TENANT_MEMBERSHIP'",(actor,)).fetchone()[0]==0
             reject(conn.execute,"UPDATE public.tenants SET status='ATIVO' WHERE id=%s",(tenant,))
             reauthenticate(client,email,args["password"],tenant,status=403)
