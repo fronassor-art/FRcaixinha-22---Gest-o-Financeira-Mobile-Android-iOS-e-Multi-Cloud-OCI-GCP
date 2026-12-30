@@ -111,29 +111,48 @@ def _material(raw,permit):
     except Exception:
         raise _block() from None
 
+# R105C390-A: existing Caddy is a DynamicUser systemd service.
+# Trust the root-managed /run path and exact kernel peer cgroup, never a
+# hardcoded dynamic UID, arbitrary peer, or elevated service privilege.
+CADDY_CGROUP="0::/system.slice/caddy.service"
+
 def _socket_precheck():
     parent=SOCKET_DIR.parent.lstat()
     directory=SOCKET_DIR.lstat()
     endpoint=SOCKET_PATH.lstat()
+    owner=directory.st_uid
     if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=0 or parent.st_mode&0o022
-            or not stat.S_ISDIR(directory.st_mode) or directory.st_uid!=0
-            or directory.st_gid!=os.getegid() or stat.S_IMODE(directory.st_mode)!=0o2750
-            or not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid!=0
+            or not stat.S_ISDIR(directory.st_mode) or owner in (0,os.geteuid())
+            or directory.st_gid!=os.getegid() or stat.S_IMODE(directory.st_mode)!=0o750
+            or not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid!=owner
             or endpoint.st_gid!=os.getegid() or stat.S_IMODE(endpoint.st_mode)!=0o660):
         raise _block()
+    for path in (SOCKET_DIR,SOCKET_PATH):
+        if {"system.posix_acl_access","system.posix_acl_default"} & set(
+                os.listxattr(path,follow_symlinks=False)):
+            raise _block()
+    return (owner,directory.st_dev,directory.st_ino,endpoint.st_dev,endpoint.st_ino)
+
+def _peer_is_caddy(pid,uid,endpoint):
+    if pid<=1 or uid!=endpoint[0] or uid in (0,os.geteuid()):
+        return False
+    try:
+        return Path(f"/proc/{pid}/cgroup").read_text().splitlines()==[CADDY_CGROUP]
+    except (OSError,UnicodeError):
+        return False
 
 class _PrivateConnection(http.client.HTTPConnection):
     def __init__(self):
         super().__init__(UPSTREAM_HOST,timeout=5)
     def connect(self):
-        _socket_precheck()
+        endpoint=_socket_precheck()
         sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         try:
             sock.settimeout(5)
             sock.connect(str(SOCKET_PATH))
             pid,uid,_=struct.unpack("3i",sock.getsockopt(
                 socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize("3i")))
-            if pid<=1 or uid!=0:
+            if not _peer_is_caddy(pid,uid,endpoint) or _socket_precheck()!=endpoint:
                 raise _block()
             self.sock=sock
         except BaseException:

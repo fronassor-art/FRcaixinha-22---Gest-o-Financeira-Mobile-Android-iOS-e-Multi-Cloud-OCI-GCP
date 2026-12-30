@@ -153,11 +153,74 @@ class IdentityTests(unittest.TestCase):
             with self.assertRaises(probe.ProbeBlocked): probe._PrivateConnection().connect()
             sock.assert_not_called()
 
-    def test_nonroot_peer_closed(self):
-        with patch.object(probe,"_socket_precheck"),patch.object(probe.socket,"socket") as sock, \
+    def test_dynamic_peer_requires_matching_cgroup_and_uid(self):
+        endpoint=(62200,1,2,1,3)
+        with patch.object(probe.os,"geteuid",return_value=997), \
+             patch.object(probe.Path,"read_text",return_value=probe.CADDY_CGROUP+"\n"):
+            self.assertTrue(probe._peer_is_caddy(123,62200,endpoint))
+            for pid,uid in ((123,0),(123,997),(123,62201),(1,62200)):
+                self.assertFalse(probe._peer_is_caddy(pid,uid,endpoint))
+        for value in ("0::/system.slice/other.service\n","0::/\n",
+                      probe.CADDY_CGROUP+"/child\n"):
+            with patch.object(probe.Path,"read_text",return_value=value):
+                self.assertFalse(probe._peer_is_caddy(123,62200,endpoint))
+        with patch.object(probe.Path,"read_text",side_effect=PermissionError):
+            self.assertFalse(probe._peer_is_caddy(123,62200,endpoint))
+
+    def test_socket_metadata_and_acl(self):
+        import stat
+        from types import SimpleNamespace
+        def meta(mode,uid,gid,ino):
+            return SimpleNamespace(st_mode=mode,st_uid=uid,st_gid=gid,
+                                   st_dev=1,st_ino=ino)
+        parent=meta(stat.S_IFDIR|0o755,0,0,1)
+        directory=meta(stat.S_IFDIR|0o750,62200,987,2)
+        endpoint=meta(stat.S_IFSOCK|0o660,62200,987,3)
+        with patch.object(probe.os,"geteuid",return_value=997), \
+             patch.object(probe.os,"getegid",return_value=987), \
+             patch.object(probe.os,"listxattr",return_value=[]):
+            with patch.object(probe.Path,"lstat",side_effect=[parent,directory,endpoint]):
+                self.assertEqual(probe._socket_precheck(),(62200,1,2,1,3))
+            for bad_dir,bad_socket in (
+                (meta(stat.S_IFDIR|0o750,0,987,2),endpoint),
+                (meta(stat.S_IFDIR|0o750,997,987,2),endpoint),
+                (meta(stat.S_IFDIR|0o770,62200,987,2),endpoint),
+                (directory,meta(stat.S_IFSOCK|0o660,62201,987,3)),
+                (directory,meta(stat.S_IFSOCK|0o666,62200,987,3)),
+                (directory,meta(stat.S_IFSOCK|0o660,62200,62200,3)),
+                (directory,meta(stat.S_IFLNK|0o777,62200,987,3))):
+                with patch.object(probe.Path,"lstat",side_effect=[parent,bad_dir,bad_socket]):
+                    with self.assertRaises(probe.ProbeBlocked):
+                        probe._socket_precheck()
+            with patch.object(probe.Path,"lstat",side_effect=[parent,directory,endpoint]), \
+                 patch.object(probe.os,"listxattr",return_value=["system.posix_acl_access"]):
+                with self.assertRaises(probe.ProbeBlocked):
+                    probe._socket_precheck()
+
+    def test_untrusted_peer_closed(self):
+        endpoint=(62200,1,2,1,3)
+        with patch.object(probe,"_socket_precheck",return_value=endpoint), \
+             patch.object(probe.socket,"socket") as sock, \
              patch.object(probe.struct,"unpack",return_value=(123,999,999)):
             with self.assertRaises(probe.ProbeBlocked): probe._PrivateConnection().connect()
             sock.return_value.close.assert_called_once()
+
+    def test_connection_rechecks_endpoint_after_peer(self):
+        endpoint=(62200,1,2,1,3)
+        for second,ok in ((endpoint,True),((62200,1,2,1,4),False)):
+            with patch.object(probe,"_socket_precheck",side_effect=[endpoint,second]), \
+                 patch.object(probe.socket,"socket") as sock, \
+                 patch.object(probe.struct,"unpack",return_value=(123,62200,62200)), \
+                 patch.object(probe,"_peer_is_caddy",return_value=True):
+                connection=probe._PrivateConnection()
+                if ok:
+                    connection.connect()
+                    self.assertIs(connection.sock,sock.return_value)
+                    connection.close()
+                else:
+                    with self.assertRaises(probe.ProbeBlocked):
+                        connection.connect()
+                    sock.return_value.close.assert_called_once()
 
 class CandidateTests(unittest.TestCase):
     def base(self):

@@ -29,8 +29,15 @@ via D-Bus tipado; a representação textual anterior causou falso bloqueio.
   oficial R105C365 validada e fingerprint R105C381/385, nunca de payload
   do cliente. Não criar binding M3100, OAuth consent ou ProviderCredentials.
   O resultado é apenas identity_verified e financial_authorization=false.
-- Socket Unix fixo, diretório root:grupo primário exclusivo do FastAPI
-  02750, socket root:mesmo grupo 0660 e peer UID 0 (SO_PEERCRED).
+- R105C390-A comprovou Caddy DynamicUser=yes (UID observado 62200, não
+  fixar esse número), FastAPI UID 997/GID 987. Socket Unix fixo em
+  diretório criado pelo systemd para Caddy. Após start, operador root
+  verifica UID/PID/cgroup e atribui apenas o grupo exclusivo do FastAPI
+  ao diretório 0750 e socket 0660, mantendo owner Caddy. O cliente exige
+  mesmo owner dinâmico, grupo e modos exatos, ausência de ACL adicional,
+  SO_PEERCRED não-root distinto do FastAPI e cgroup v2 exato
+  0::/system.slice/caddy.service, com revalidação dos inodes após connect.
+  Recriação/restart sem nova atestação operacional falha fechada.
   Sem fallback TCP/DNS/proxy no FastAPI. O Caddy existente é o único
   candidato para a chamada HTTPS externa; não abrir nova porta IP.
 - Caddy recebe exclusivamente GET /users/me com Host interno fixo,
@@ -42,8 +49,8 @@ via D-Bus tipado; a representação textual anterior causou falso bloqueio.
   candidato, manifestos em backup root-only independente do runtime.
   Exige hashes R105C379-B.3; única alteração semântica é um servidor
   privado, gate substitui exclusivamente o hash. Não instala, não inicia.
-  A sintaxe/execução no binário real ainda não foi atestada: no host,
-  efetuar caddy validate e testes negativos antes de qualquer credencial
+  R105C389 comprovou caddy validate do candidato existente; execução
+  do listener e testes negativos ainda exigem atestação antes de qualquer credencial
   comercial transitar pelo Caddy.
 
 ## Sequência posterior (autorizações separadas)
@@ -51,8 +58,8 @@ via D-Bus tipado; a representação textual anterior causou falso bloqueio.
 1. Verificar HEAD/CI integral, source sync M40600/M40941; manifesto de
    fontes da Oracle (o runtime não é o HEAD source-only), arquivos
    aprovados e correspondência dos hashes. Validar UID/GID/PID do
-   FastAPI e Caddy: Caddy precisa ser root neste candidato; nenhuma
-   conta/processo não autorizado pode usar o grupo primário do FastAPI.
+   FastAPI e Caddy: preservar DynamicUser=yes, sem elevar privilégios;
+   nenhuma conta/processo não autorizado pode usar o grupo primário do FastAPI.
    Se não for o caso, parar, não ampliar grupo, IAM nem firewall.
 2. Confirmar configuração existente, flags e gate, arquivo cifrado
    preparado, D-Bus LoadCredential/LoadCredentialEncrypted sem colisão,
@@ -61,8 +68,10 @@ via D-Bus tipado; a representação textual anterior causou falso bloqueio.
    hashes e metadata de origem de cada arquivo, drop-in e diretório.
    Não imprimir ciphertext descriptografado, token, permit ou IDs.
 3. Somente com autorização de implantação: preservar backup dos
-   originais/candidatos, preparar diretório privado root:grupo exclusivo
-   02750, conferir ausência do socket. Instalar apenas arquivos Python
+   originais/candidatos, conferir ausência do diretório e socket. Preparar
+   drop-in da unit Caddy existente com RuntimeDirectory=frfinance-mp-identity
+   e RuntimeDirectoryMode=0750, mantendo DynamicUser=yes e ProtectSystem=strict.
+   Não adicionar grupo suplementar, serviço ou porta. Instalar apenas arquivos Python
    aprovados e candidato Caddy/gate, e drop-in da unit existente. O
    candidato de drop-in deve incluir LoadCredentialEncrypted para
    frfinance-mp-official-tenant-v1:/etc/frfinance-credentials/frfinance-mp-official-tenant-v1.cred,
@@ -77,7 +86,11 @@ via D-Bus tipado; a representação textual anterior causou falso bloqueio.
    expires_at; máximo 600s. Não reutilizar após reinício.
 4. Ordem de inicialização: parar/iniciar apenas serviços autorizados;
    PG PID preservado. FastAPI local HTTP200 antes do Caddy, Caddy gate
-   preservado, Caddy start após readiness local. Confirmar external health,
+   preservado, Caddy start após readiness local. Com Caddy ativo, verificar UID dinâmico,
+   cgroup e listener, então root atribui grupo do FastAPI aos dois paths
+   exatos com owner preservado e modos 0750/0660; não seguir symlinks.
+   Conferir novamente PID, inode, ACL e acesso pelo mount namespace do FastAPI.
+   Confirmar external health,
    APK hash e rotas públicas existentes. Confirmar listener Unix pelo PID
    do Caddy, ACLs de arquivos/ancestrais, socket owner/group/mode e
    visibilidade sob o mount namespace do FastAPI. Provar que não existe
@@ -104,3 +117,9 @@ segregação autoritativa completa. CM-23, CTM-09, CTM-23 e MP_CONNECT:
 código/segurança candidatos, requisitos e sete etapas permanecem abertas.
 Matriz 330/2310 e gates M40840/M40930 inalterados. Sem SQL, entitlement,
 APK release novo, OCI/IAM, Caddy/FastAPI restart ou pagamento real.
+
+R105C390-A: nenhum arquivo de backup FastAPI foi criado na tentativa
+anterior, que parou na hipótese incorreta de peer root. Este ajuste é
+source-only; não repete geração do Caddy nem custódia R105C385. A
+visibilidade de /proc/PID/cgroup, RuntimeDirectory e permissões reais
+após start não foi ensaiada na VM; se falhar, rollback, sem fallback.
