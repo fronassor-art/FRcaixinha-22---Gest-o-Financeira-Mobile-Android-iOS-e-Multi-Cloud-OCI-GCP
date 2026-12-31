@@ -17,6 +17,9 @@ def test_sql_chain_scripts_isolated_and_ordered():
         "M034_WRONG_DATABASE_ROLLBACK=PASS",
         "033_staging_orders_fixture_ci_only.sql",
         "034_staging_orders_worker_probe_ci_only.sql",
+        "test_m5800_orders_reservation_adapter_pg_ci.py",
+        "CI_M5800_WORKER_URL",
+        "CI_M5800_ADMIN_URL",
         "035_staging_webhook_probe_ci_only.sql",
     ):
         assert guard in s,guard
