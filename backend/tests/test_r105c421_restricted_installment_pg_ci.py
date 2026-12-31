@@ -4,6 +4,7 @@ Synthetic CI fixtures only; not a migration or production implementation.
 The first payment has zero fee, no mora/fine, and two fixed installments.
 """
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -23,6 +24,7 @@ from app.pix_automation_contract import (
 from app.r105c410_locked_posting import LockedAccount, LockedReceivable, prepare_locked_posting
 from app.r105c415_commit_ack import verify_synthetic_commit_ack
 from app.r105c421_installment_receipt import confirm_ci_installment
+from app.r105c423_residual_reservation import build_ci_residual_command, verify_ci_residual_reservation
 
 TENANT=UUID("ffffffff-0000-4000-8000-000000000011")
 WORKER="frcaixinha_mp_financial_worker"
@@ -202,6 +204,88 @@ BEGIN
 END $fn$;
 REVOKE ALL ON FUNCTION public.r105c421_ci_read(uuid,varchar,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.r105c421_ci_read(uuid,varchar,text) TO frcaixinha_mp_financial_worker;
+
+-- R105C423: separate CI-only residual reservation, no change to M038.
+-- No amount or attempt accepted from the caller. Only the predecessor ticket
+-- can authorize deriving the second economic command in this narrow fixture.
+CREATE FUNCTION public.r105c423_ci_reserve(p_tenant uuid,p_prior varchar,p_token text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $fn$
+DECLARE
+ t public.r105c421_ci_ticket%ROWTYPE;
+ i public.loan_installments%ROWTYPE;
+ o public.mp_pix_collection_operations_staging%ROWTYPE;
+ n public.mp_pix_collection_operations_staging%ROWTYPE;
+ fingerprint text; next_op text; next_ref text; next_key text; remaining bigint; outcome text;
+BEGIN
+ IF current_database()<>'frcaixinha_staging' OR session_user<>'frcaixinha_mp_financial_worker'
+  OR p_tenant IS DISTINCT FROM 'ffffffff-0000-4000-8000-000000000011'::uuid
+  OR p_token IS NULL OR length(p_token)<>64 OR p_token ~ '[^0-9a-f]' THEN
+  RAISE EXCEPTION 'R105C423 scope denied';
+ END IF;
+ SELECT * INTO t FROM public.r105c421_ci_ticket WHERE op=p_prior;
+ IF NOT FOUND OR t.tenant IS DISTINCT FROM p_tenant OR t.token_hash IS DISTINCT FROM sha256(convert_to(p_token,'UTF8')) THEN
+  RAISE EXCEPTION 'R105C423 predecessor ticket denied';
+ END IF;
+ -- Same obligation-level serialization key as M038.
+ PERFORM pg_advisory_xact_lock(pg_catalog.hashtextextended(
+   'FRC-M038|'||t.tenant||'|LOAN_INSTALLMENT|'||t.installment,0));
+ SELECT * INTO t FROM public.r105c421_ci_ticket WHERE op=p_prior FOR UPDATE;
+ IF NOT FOUND OR t.tenant IS DISTINCT FROM p_tenant OR t.token_hash IS DISTINCT FROM sha256(convert_to(p_token,'UTF8'))
+  OR NOT t.consumed OR t.gross<>10000 THEN RAISE EXCEPTION 'R105C423 prior not partial'; END IF;
+ SELECT * INTO o FROM public.mp_pix_collection_operations_staging WHERE operation_id=t.op FOR UPDATE;
+ IF NOT FOUND OR o.status<>'LIQUIDADO_CONCILIADO' OR o.attempt<>1
+  OR o.tenant_id<>t.tenant OR o.obligation_id<>t.installment THEN RAISE EXCEPTION 'R105C423 prior not reconciled'; END IF;
+ PERFORM 1 FROM public.loans WHERE id=t.loan AND tenant_id=t.tenant AND cycle_id=t.cycle
+   AND borrower_membership_id=t.member AND status='DESEMBOLSADO' FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'R105C423 loan denied'; END IF;
+ SELECT * INTO i FROM public.loan_installments WHERE id=t.installment AND tenant_id=t.tenant AND loan_id=t.loan FOR UPDATE;
+ IF NOT FOUND OR i.status<>'PARCIAL' OR i.paid_interest<>20 OR i.paid_principal<>80
+   OR i.paid_mora<>0 OR i.paid_fine<>0 OR i.total_due<>150
+   OR i.due_date<>(t.settled_at AT TIME ZONE 'UTC')::date
+   OR public.r105c421_ci_snapshot(t.op) IS NULL
+   OR EXISTS(SELECT 1 FROM public.loan_installments old WHERE old.tenant_id=t.tenant AND old.loan_id=t.loan
+        AND (old.due_date,old.installment_number)<(i.due_date,i.installment_number) AND old.status<>'QUITADA')
+   OR EXISTS(SELECT 1 FROM public.mp_orders_reconciliation_holds_staging WHERE tenant_id=t.tenant AND operation_id=t.op)
+   OR NOT EXISTS(SELECT 1 FROM public.memberships m WHERE m.id=t.member AND m.tenant_id=t.tenant AND m.status='ATIVA')
+   OR NOT EXISTS(SELECT 1 FROM public.cycles c WHERE c.id=t.cycle AND c.tenant_id=t.tenant AND c.status='ABERTO')
+   OR NOT EXISTS(SELECT 1 FROM public.mp_seller_connections_staging s WHERE s.tenant_id=t.tenant AND s.seller_id=t.collector AND s.revoked_at IS NULL)
+   THEN RAISE EXCEPTION 'R105C423 residual evidence denied'; END IF;
+ remaining:=((i.principal_due-i.paid_principal)+(i.interest_due-i.paid_interest))*100;
+ IF remaining<>5000 OR (i.total_due-i.paid_principal-i.paid_interest)*100<>remaining
+   OR (SELECT count(*) FROM public.loan_payments WHERE tenant_id=t.tenant AND installment_id=t.installment)<>1
+   THEN RAISE EXCEPTION 'R105C423 residual mismatch'; END IF;
+ fingerprint:=encode(sha256(convert_to('FRC_PIX_V1|'||t.tenant||'|'||t.cycle||'|'||t.member||'|'||t.installment||
+    '|LOAN_INSTALLMENT|'||remaining||'|'||t.terms||'|2','UTF8')),'hex');
+ next_op:='P_'||left(fingerprint,32); next_ref:='FRC_'||left(fingerprint,40); next_key:='pix_'||left(fingerprint,40);
+ IF EXISTS(SELECT 1 FROM public.mp_pix_collection_operations_staging other
+    WHERE other.tenant_id=t.tenant AND other.obligation_kind='LOAN_INSTALLMENT' AND other.obligation_id=t.installment
+      AND other.operation_id NOT IN(t.op,next_op)) THEN RAISE EXCEPTION 'R105C423 competing attempt denied'; END IF;
+ SELECT * INTO n FROM public.mp_pix_collection_operations_staging WHERE operation_id=next_op FOR UPDATE;
+ IF FOUND THEN
+  IF (n.tenant_id,n.cycle_id,n.membership_id,n.obligation_id,n.loan_id,n.amount_cents,n.attempt,
+    n.external_reference,n.idempotency_key,n.expected_collector_id,n.terms_version,n.environment,n.obligation_kind)
+    IS DISTINCT FROM (t.tenant,t.cycle,t.member,t.installment,t.loan,remaining,2::smallint,
+    next_ref,next_key,t.collector,t.terms,'HOMOLOGACAO'::varchar,'LOAN_INSTALLMENT'::varchar)
+    OR n.status NOT IN('PENDENTE','AGUARDANDO_PROVEDOR')
+    OR EXISTS(SELECT 1 FROM public.mp_orders_reconciliation_holds_staging WHERE tenant_id=t.tenant AND operation_id=next_op)
+    OR EXISTS(SELECT 1 FROM public.mp_pix_receipts_staging WHERE operation_id=next_op)
+    OR EXISTS(SELECT 1 FROM public.mp_pix_settlement_evidence_staging WHERE operation_id=next_op)
+    THEN RAISE EXCEPTION 'R105C423 residual replay denied'; END IF;
+  outcome:='EXISTS';
+ ELSE
+  INSERT INTO public.mp_pix_collection_operations_staging(operation_id,tenant_id,cycle_id,membership_id,
+    obligation_id,obligation_kind,loan_id,amount_cents,attempt,external_reference,idempotency_key,
+    expected_collector_id,terms_version,environment,status)
+   VALUES(next_op,t.tenant,t.cycle,t.member,t.installment,'LOAN_INSTALLMENT',t.loan,remaining,2,
+    next_ref,next_key,t.collector,t.terms,'HOMOLOGACAO','PENDENTE');
+  outcome:='NEW';
+ END IF;
+ RETURN jsonb_build_object('result',outcome,'operation_id',next_op,'external_reference',next_ref,
+    'idempotency_key',next_key,'amount_cents',remaining,'attempt',2);
+END $fn$;
+REVOKE ALL ON FUNCTION public.r105c423_ci_reserve(uuid,varchar,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.r105c423_ci_reserve(uuid,varchar,text) TO frcaixinha_mp_financial_worker;
+
 """
 
 
@@ -223,13 +307,15 @@ async def test_restricted_installment_commit():
     pool=await asyncpg.create_pool(_dsn("CI_M5800_WORKER_URL",WORKER),min_size=1,max_size=5)
     call="SELECT public.r105c421_ci_post($1,$2,$3)"
     read_call="SELECT public.r105c421_ci_read($1,$2,$3)"
+    residual_call="SELECT public.r105c423_ci_reserve($1,$2,$3)"
     try:
         assert await admin.fetchval("SELECT current_database()='frcaixinha_staging' AND session_user='postgres' "
                                     "AND current_setting('server_version_num')::int/10000=18")
         async with admin.transaction():
             await admin.execute(DDL)
         for func in ("r105c421_ci_post(uuid,character varying,text)",
-                     "r105c421_ci_read(uuid,character varying,text)"):
+                     "r105c421_ci_read(uuid,character varying,text)",
+                     "r105c423_ci_reserve(uuid,character varying,text)"):
             assert not await admin.fetchval("SELECT has_function_privilege('frcaixinha_mp_webhook_ingest',$1,'EXECUTE')",
                                             "public."+func)
         async with pool.acquire() as c:
@@ -347,7 +433,68 @@ async def test_restricted_installment_commit():
                 return dict(raw,paid_principal=gross-1999)
             with pytest.raises(FinancialOperationBlocked):
                 await confirm_ci_installment(candidate,loan,bad_allocation)
+            # A fully paid predecessor cannot authorize another collection.
+            fresh=replace(ob,already_paid_cents=gross)
+            if gross==15000:
+                with pytest.raises(FinancialOperationBlocked):
+                    build_ci_residual_command(cmd,durable,fresh)
+                async with pool.acquire() as c:
+                    with pytest.raises(asyncpg.RaiseError,match="prior not partial"):
+                        await c.fetchval(residual_call,TENANT,cmd.operation_id,token)
+            else:
+                residual=build_ci_residual_command(cmd,durable,fresh)
+                assert residual.amount_cents==5000 and residual.attempt==2
+                assert residual.operation_id!=cmd.operation_id and residual.idempotency_key!=cmd.idempotency_key
+                with pytest.raises(FinancialOperationBlocked):
+                    build_ci_residual_command(cmd,durable,replace(fresh,already_paid_cents=9999))
+                with pytest.raises(FinancialOperationBlocked):
+                    build_ci_residual_command(cmd,durable,replace(fresh,member_id=uuid4()))
+                # Old M038 still denies second reservation; no migration or override.
+                with pytest.raises(asyncpg.RaiseError,match="active or uncertain Pix attempt"):
+                    await journal.reserve_idempotent(residual)
+                async with pool.acquire() as c:
+                    with pytest.raises(asyncpg.RaiseError,match="predecessor ticket denied"):
+                        await c.fetchval(residual_call,TENANT,cmd.operation_id,"0"*64)
+                    with pytest.raises(asyncpg.RaiseError,match="scope denied"):
+                        await c.fetchval(residual_call,uuid4(),cmd.operation_id,token)
+                    with pytest.raises(RuntimeError,match="residual rollback"):
+                        async with c.transaction():
+                            raw=json.loads(await c.fetchval(residual_call,TENANT,cmd.operation_id,token))
+                            assert verify_ci_residual_reservation(residual,raw)=="NEW"
+                            raise RuntimeError("residual rollback")
+                assert not await admin.fetchval("SELECT EXISTS(SELECT 1 FROM public.mp_pix_collection_operations_staging WHERE operation_id=$1)",residual.operation_id)
+                async def reserve_residual():
+                    async with pool.acquire() as c:
+                        async with c.transaction():
+                            raw=json.loads(await c.fetchval(residual_call,TENANT,cmd.operation_id,token))
+                            result=verify_ci_residual_reservation(residual,raw)
+                        return result
+                assert sorted(await asyncio.gather(reserve_residual(),reserve_residual()))==["EXISTS","NEW"]
+                # Checkout reuse is existing M038; QR is a synthetic fixture.
+                next_checkout=OrdersPixCheckout(residual.operation_id,"ORD01HRYFWNYRE1MR1E60MW3X0T9A",
+                    "PAY01HRYFXQ53Q3JPEC48MYWMR9A",5000,"action_required","waiting_transfer",
+                    "SYNTHETIC-CI-RESIDUAL",None,None)
+                await journal.write_checkout(residual,next_checkout)
+                assert await journal.lookup_checkout(residual.operation_id)==next_checkout
+                assert await reserve_residual()=="EXISTS"
+                assert await admin.fetchval("SELECT count(*) FROM public.mp_pix_collection_operations_staging "
+                    "WHERE tenant_id=$1 AND obligation_id=$2",TENANT,installment)==2
+                assert await admin.fetchval("SELECT amount_cents FROM public.mp_pix_collection_operations_staging "
+                    "WHERE operation_id=$1",residual.operation_id)==5000
+                assert not await admin.fetchval("SELECT EXISTS(SELECT 1 FROM public.mp_pix_receipts_staging WHERE operation_id=$1)",residual.operation_id)
+                assert await admin.fetchval("SELECT paid_principal FROM public.loan_installments WHERE id=$1",installment)==80
+                assert await confirm_ci_installment(candidate,loan,read_committed)==durable
+                # Adversarial ACK cannot inflate authenticated reservation amount.
+                async with pool.acquire() as c:
+                    raw=json.loads(await c.fetchval(residual_call,TENANT,cmd.operation_id,token))
+                with pytest.raises(FinancialOperationBlocked):
+                    verify_ci_residual_reservation(residual,dict(raw,amount_cents=5001))
+                residual_prior=(cmd.operation_id,token)
             cases.append((cmd.operation_id,token,candidate,loan,durable))
+        await admin.execute("REVOKE EXECUTE ON FUNCTION public.r105c423_ci_reserve(uuid,varchar,text) FROM frcaixinha_mp_financial_worker")
+        async with pool.acquire() as c:
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                await c.fetchval(residual_call,TENANT,*residual_prior)
         await admin.execute("REVOKE EXECUTE ON FUNCTION public.r105c421_ci_post(uuid,varchar,text) FROM frcaixinha_mp_financial_worker")
         for operation,token,candidate,loan,durable in cases:
             async with pool.acquire() as c:
