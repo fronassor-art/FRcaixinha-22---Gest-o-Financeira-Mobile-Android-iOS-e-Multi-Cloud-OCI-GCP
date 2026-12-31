@@ -19,6 +19,8 @@ def test_sql_chain_scripts_isolated_and_ordered():
         "034_staging_orders_worker_probe_ci_only.sql",
         "test_m5800_orders_reservation_adapter_pg_ci.py",
         "test_m4410_signed_orders_inbox_pg_ci.py",
+        "test_r105c407_receivables_pg_ci.py",
+        "R105C407_DURABLE_RECEIVABLES_PREVIEW_PG18=PASS",
         "CI_M4410_WEBHOOK_WORKER_URL",
         "CI_M4410_ADMIN_URL",
         "CI_M5800_WORKER_URL",

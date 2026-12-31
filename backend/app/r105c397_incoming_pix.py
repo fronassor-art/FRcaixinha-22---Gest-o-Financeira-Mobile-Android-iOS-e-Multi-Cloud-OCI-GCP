@@ -22,7 +22,8 @@ from .mp_orders_webhook import SignedOrderEvent, verify_order_notification
 from .mp_orders_workflow import (
     OrdersCollectionAutomation, OrdersPaymentJournal, validate_reserved_checkout,
 )
-from .mp_pix_execution import ProviderCredentials
+from .mp_pix_execution import ProviderCredentials, ProviderRequestBlocked, ProviderOutcomeUnknown
+from .mp_orders_holds import HoldReason, StagingReconciliationHolds
 from .mp_provider_account_contract import (
     AccountPurpose, MercadoPagoAccountBinding, review_provider_account_access,
 )
@@ -105,7 +106,8 @@ class IncomingPixCandidate:
                  journal: OrdersPaymentJournal, inbox: VerifiedEventInbox,
                  statements: TrustedSettlementReader,
                  binding: MercadoPagoAccountBinding,
-                 registry: tuple[MercadoPagoAccountBinding, ...]):
+                 registry: tuple[MercadoPagoAccountBinding, ...],
+                 holds: StagingReconciliationHolds | None = None):
         _require_ci()
         if type(transport) is not httpx.MockTransport:
             raise FinancialOperationBlocked("Transporte real bloqueado")
@@ -115,6 +117,17 @@ class IncomingPixCandidate:
         self._statements = statements
         self._binding = binding
         self._registry = registry
+        if holds is not None and (type(holds) is not StagingReconciliationHolds
+                                  or holds.journal is not journal):
+            raise FinancialOperationBlocked("Retenção sem vínculo com o journal")
+        self._holds = holds
+
+    async def _hold(self, command, event, reason):
+        # The existing append-only hold stores the notification fingerprint;
+        # it is not settlement proof and cannot authorize clearing a hold.
+        if self._holds is not None:
+            await self._holds.hold(command=command, reason=reason,
+                                   evidence_sha256=event.payload_sha256)
 
     def _credentials(self, command):
         if (type(command) is not PixPaymentCommand
@@ -183,8 +196,16 @@ class IncomingPixCandidate:
             raise FinancialOperationBlocked("Inbox indisponível")
         # HMAC is not an assertion of payment status. An out-of-order or
         # replayed event still uses the current authoritative PSP GET.
-        report = await self.get(command=command, order_id=checkout.order_id)
+        try:
+            report = await self.get(command=command, order_id=checkout.order_id)
+        except ProviderOutcomeUnknown:
+            await self._hold(command, event, HoldReason.TIMEOUT_UNKNOWN)
+            raise
+        except ProviderRequestBlocked:
+            await self._hold(command, event, HoldReason.PROVIDER_MISMATCH)
+            raise
         if report.payment_id != checkout.payment_id:
+            await self._hold(command, event, HoldReason.PROVIDER_MISMATCH)
             raise FinancialOperationBlocked("Pagamento diverge da reserva")
         if not report.ready_for_independent_settlement_lookup:
             return None
@@ -194,6 +215,7 @@ class IncomingPixCandidate:
             order_id=checkout.order_id, payment_id=checkout.payment_id,
         )
         if statement is None:
+            await self._hold(command, event, HoldReason.BANK_MISSING)
             return None
         allocation = None
         if obligation.kind is ObligationKind.LOAN_INSTALLMENT:
@@ -206,7 +228,11 @@ class IncomingPixCandidate:
         elif loan_due is not None:
             raise FinancialOperationBlocked("Contribuição não admite juros de empréstimo")
         # Existing balanced plan: no atomic commit, no receipt, no capital.
-        return build_orders_ledger_plan(
-            command=command, verified_order=report, statement=statement,
-            loan_allocation=allocation,
-        )
+        try:
+            return build_orders_ledger_plan(
+                command=command, verified_order=report, statement=statement,
+                loan_allocation=allocation,
+            )
+        except FinancialOperationBlocked:
+            await self._hold(command, event, HoldReason.STATUS_CONFLICT)
+            raise
