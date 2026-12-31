@@ -35,3 +35,33 @@ for(const change of [{cycle_id:'cycle-2'},{obligation_id:'contribution-2'},{pix_
   {open_cents:15000},{paid_cents:-1},{bank_reconciled:true}])
   assert.throws(()=>requireContributionPixQuote({...quote,...change},'contribution-1','cycle-1'));
 console.log('R105C397_CONTRIBUTION_QUOTE_SCOPE=PASS');
+
+import {parseCiMemberReceipts, type CiReceiptScope} from '../services/ciMemberReceiptHistory';
+const u=(n:number)=>'ffffffff-0000-4000-8000-'+String(n).padStart(12,'0');
+const memberScope:CiReceiptScope={tenant_id:u(11),cycle_id:u(12),member_id:u(13),obligation_id:u(14),kind:'LOAN_INSTALLMENT',loan_id:u(15)};
+const first={receipt_id:u(16),ledger_id:u(17),operation_id:'P_'+'c'.repeat(32),
+  gross_cents:10000,fee_cents:0,net_cents:10000,capital_cents:0,principal_cents:8000,interest_cents:2000,
+  mora_cents:0,fine_cents:0,paid_after_cents:10000,remaining_after_cents:5000};
+const last={...first,receipt_id:u(18),ledger_id:u(19),operation_id:'P_'+'d'.repeat(32),
+  gross_cents:5000,net_cents:5000,principal_cents:5000,interest_cents:0,paid_after_cents:15000,remaining_after_cents:0};
+const full={...memberScope,source:'SYNTHETIC_CI_ONLY',production_authorized:false,expected_cents:15000,
+  paid_cents:15000,remaining_cents:0,status:'QUITADA',receipts:[first,last]};
+assert.deepEqual(parseCiMemberReceipts(full,memberScope).receipts,[first,last]);
+assert.equal(parseCiMemberReceipts({...full,paid_cents:10000,remaining_cents:5000,status:'PARCIAL',receipts:[first]},memberScope).status,'PARCIAL');
+assert.equal(parseCiMemberReceipts({...full,paid_cents:0,remaining_cents:15000,status:'PENDENTE',receipts:[]},memberScope).paid_cents,0);
+for(const item of [
+  {...full,member_id:u(99)},{...full,production_authorized:true},{...full,source:'POSTGRESQL_RLS'},
+  {...full,receipts:[first,{...last,receipt_id:first.receipt_id}]},
+  {...full,receipts:[last,first]},{...full,receipts:[first,{...last,interest_cents:1}]},
+  {...full,receipts:[first,{...last,net_cents:4999}]},{...full,paid_cents:15001},
+  {...full,receipts:[first,{...last,secret:'not allowed'}]},
+]) assert.throws(()=>parseCiMemberReceipts(item,memberScope));
+assert.throws(()=>parseFinancialReceipt(first,first.operation_id));
+assert.throws(()=>parseProviderPixCheckout(full));
+const contributionScope:CiReceiptScope={...memberScope,kind:'CONTRIBUTION',loan_id:null};
+const capital={...first,gross_cents:15000,fee_cents:300,net_cents:14700,capital_cents:15000,
+  principal_cents:0,interest_cents:0,paid_after_cents:15000,remaining_after_cents:0};
+const contribution={...full,...contributionScope,receipts:[capital]};
+assert.equal(parseCiMemberReceipts(contribution,contributionScope).receipts[0].capital_cents,15000);
+assert.throws(()=>parseCiMemberReceipts({...contribution,receipts:[{...capital,capital_cents:14700}]},contributionScope));
+console.log('R105C427_ANDROID_MEMBER_RECEIPT_HISTORY=PASS');

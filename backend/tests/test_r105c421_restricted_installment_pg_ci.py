@@ -26,6 +26,8 @@ from app.r105c415_commit_ack import verify_synthetic_commit_ack
 from app.r105c421_installment_receipt import confirm_ci_installment
 from app.r105c423_residual_reservation import build_ci_residual_command, verify_ci_residual_reservation
 from app.r105c425_installment_chain import confirm_ci_installment_chain
+from app.r105c397_incoming_pix import MemberReceivableScope
+from app.r105c427_member_receipts import project_ci_member_receipts
 
 TENANT=UUID("ffffffff-0000-4000-8000-000000000011")
 WORKER="frcaixinha_mp_financial_worker"
@@ -478,6 +480,14 @@ async def test_restricted_installment_commit():
             assert (durable.loan_payment_id,durable.paid_interest,durable.paid_principal,durable.remaining_cents)==(
                 loanpay,2000,gross-2000,15000-gross)
             assert durable.installment_status==("PARCIAL" if gross==10000 else "QUITADA")
+            scope=MemberReceivableScope(TENANT,cycle,member,installment,ObligationKind.LOAN_INSTALLMENT,
+                loan,"TENANT_MEMBER",True,True,True)
+            async def member_snapshot():
+                return (await read_committed(),)
+            panel=await project_ci_member_receipts(scope,((cmd,candidate),),member_snapshot)
+            assert panel["paid_cents"]==gross and panel["remaining_cents"]==15000-gross
+            assert panel["receipts"][0]["principal_cents"]==gross-2000 and panel["receipts"][0]["interest_cents"]==2000
+            assert panel["receipts"][0]["capital_cents"]==0
             assert await admin.fetchval("SELECT status FROM public.loan_installments WHERE id=$1",second)=="PENDENTE"
             assert await admin.fetchval("SELECT status FROM public.loans WHERE id=$1",loan)=="DESEMBOLSADO"
             assert await admin.fetchval("SELECT count(*) FROM public.loan_payments WHERE installment_id=$1",installment)==1
@@ -577,6 +587,9 @@ async def test_restricted_installment_commit():
                             last=await c.fetchval(read_call,TENANT,residual.operation_id,next_token)
                             return (json.loads(first),None if last is None else json.loads(last))
                 assert await confirm_ci_installment_chain(candidate,next_candidate,loan,read_pair) is None
+                member_ops=((cmd,candidate),(residual,next_candidate))
+                pending_residual=await project_ci_member_receipts(scope,member_ops,read_pair)
+                assert pending_residual==panel
                 async with pool.acquire() as c:
                     with pytest.raises(asyncpg.RaiseError,match="ticket denied"):
                         await c.fetchval(call,TENANT,residual.operation_id,token)
@@ -604,6 +617,23 @@ async def test_restricted_installment_commit():
                 assert (final.paid_interest,final.paid_principal,final.remaining_cents,final.installment_status)==(0,5000,0,"QUITADA")
                 chain=await confirm_ci_installment_chain(candidate,next_candidate,loan,read_pair)
                 assert chain==(durable,final)
+                closed=await project_ci_member_receipts(scope,member_ops,read_pair)
+                assert (closed["paid_cents"],closed["remaining_cents"],closed["status"])==(15000,0,"QUITADA")
+                assert closed["receipts"][0]==panel["receipts"][0]
+                assert closed["receipts"][1]==dict(receipt_id=str(next_receipt),operation_id=residual.operation_id,
+                    ledger_id=str(next_ledger),gross_cents=5000,fee_cents=0,net_cents=5000,capital_cents=0,
+                    principal_cents=5000,interest_cents=0,mora_cents=0,fine_cents=0,
+                    paid_after_cents=15000,remaining_after_cents=0)
+                for wrong in (replace(scope,tenant_id=uuid4()),replace(scope,loan_id=uuid4()),replace(scope,membership_active=False)):
+                    with pytest.raises(FinancialOperationBlocked):
+                        await project_ci_member_receipts(wrong,member_ops,read_pair)
+                with pytest.raises(FinancialOperationBlocked):
+                    await project_ci_member_receipts(scope,tuple(reversed(member_ops)),read_pair)
+                async def missing_first():
+                    _,last=await read_pair()
+                    return None,last
+                with pytest.raises(FinancialOperationBlocked):
+                    await project_ci_member_receipts(scope,member_ops,missing_first)
                 assert await confirm_ci_installment(candidate,loan,read_committed)==durable
                 async def forged_pair():
                     first,last=await read_pair()

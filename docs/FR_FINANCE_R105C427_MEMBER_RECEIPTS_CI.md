@@ -1,0 +1,7 @@
+# R105C427 — projeção de comprovantes do membro (CI somente)
+
+Base 713e12e8d5c5084565f2fcfb9118c5028b9063bd; CP26-0007/0009/0069/0077, Caderno/Contrato V2.3 §§6.2, 7.2, 8.6; sem novo aceite na matriz.
+- Adaptador não montado: escopo sintético do membro, tenant/ciclo/obrigação/empréstimo e comandos correlacionados aos planos; readback independente por R105C417/R105C421/R105C425. O port é infraestrutura confiável de CI, não entrada HTTP. Dois recibos na mesma transação repeatable-read. Pendência não reconhece pagamento.
+- Contribuição R$150 (inclusive tarifa sintética R$3 separada), parcela inicial R$100 e residual R$50; capital de contribuição não se confunde com amortização ou receita de empréstimo. Saldo histórico de cada recibo e saldo corrente são distintos. O receptor TypeScript estrito recusa mudanças de escopo, duplicidade, soma inconsistente e campos excedentes; o envelope sintético não é QR nem comprovante operacional.
+- Testes integrados nos ensaios PG18 descartáveis anteriormente aprovados; teste Android/TS no workflow R105C397. Não representa saldo total da caixinha, ciclo fechado, reversões, renegociação, outros cenários de tarifa/mora/multa nem recebimentos efetivos.
+- Sem API pública montada, painel operacional alterado, autenticação real, novas migrações, DB autoritativo, PSP, release, restart ou autorização financeira. Para ativação é necessário implementar/atestar o port de leitura com identidade real e liberar o runtime/SQL específicos, sem contornar M40840.

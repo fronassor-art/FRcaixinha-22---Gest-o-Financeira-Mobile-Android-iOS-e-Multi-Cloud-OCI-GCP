@@ -23,6 +23,9 @@ from app.pix_automation_contract import FinancialOperationBlocked, ObligationKin
 from app.r105c410_locked_posting import LockedAccount, LockedReceivable, SyntheticPspFeeBinding, prepare_locked_posting
 from app.r105c415_commit_ack import verify_synthetic_commit_ack
 from app.r105c417_durable_receipt import confirm_durable_ci_receipt
+from app.r105c397_incoming_pix import MemberReceivableScope
+from app.r105c427_member_receipts import project_ci_member_receipts
+from dataclasses import replace
 
 TENANT = UUID("ffffffff-0000-4000-8000-000000000011")
 AT = datetime(2027, 9, 10, tzinfo=timezone.utc)
@@ -308,6 +311,15 @@ async def test_restricted_commit_lost_ack_and_replay(fee):
                     assert await reader.fetchval("SHOW transaction_read_only")=="on"
                     raw = await reader.fetchval(read_call,TENANT,cmd.operation_id,token)
                     return None if raw is None else json.loads(raw)
+        scope=MemberReceivableScope(TENANT,cycle,member,obligation,ObligationKind.CONTRIBUTION,
+            None,"TENANT_MEMBER",True,True,True)
+        async def member_snapshot():
+            return (await read_committed(),)
+        pending=await project_ci_member_receipts(scope,((cmd,candidate),),member_snapshot)
+        assert pending["status"]=="PENDENTE" and pending["receipts"]==[] and pending["paid_cents"]==0
+        for wrong in (replace(scope,member_id=uuid4()),replace(scope,cycle_id=uuid4()),replace(scope,role="TENANT_ADMIN")):
+            with pytest.raises(FinancialOperationBlocked):
+                await project_ci_member_receipts(wrong,((cmd,candidate),),member_snapshot)
         assert await confirm_durable_ci_receipt(plan,read_committed) is None
         if fee:
             # The privileged fixture issuer changes only the synthetic policy;
@@ -379,6 +391,12 @@ async def test_restricted_commit_lost_ack_and_replay(fee):
         assert durable.receipt_id==receipt and durable.ledger_id==ledger
         assert durable.synthetic_ci_only and not durable.production_authorized
         assert (durable.gross_cents,durable.fee_cents,durable.net_cents)==(15000,fee,15000-fee)
+        panel=await project_ci_member_receipts(scope,((cmd,candidate),),member_snapshot)
+        assert panel["status"]=="QUITADA" and panel["remaining_cents"]==0
+        assert panel["source"]=="SYNTHETIC_CI_ONLY" and panel["production_authorized"] is False
+        assert panel["receipts"]==[dict(receipt_id=str(receipt),operation_id=cmd.operation_id,ledger_id=str(ledger),
+            gross_cents=15000,fee_cents=fee,net_cents=15000-fee,capital_cents=15000,
+            principal_cents=0,interest_cents=0,mora_cents=0,fine_cents=0,paid_after_cents=15000,remaining_after_cents=0)]
         async def inconsistent_fee():
             raw=await read_committed()
             return dict(raw,fee_cents=fee+1,net_cents=15000-fee-1)
