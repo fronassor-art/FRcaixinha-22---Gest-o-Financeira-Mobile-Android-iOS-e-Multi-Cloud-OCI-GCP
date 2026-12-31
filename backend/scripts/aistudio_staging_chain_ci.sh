@@ -958,6 +958,21 @@ GITHUB_ACTIONS=true FRCAIXINHA_CI_ISOLATED=1 \
 echo "M37463_SAAS_IDENTITY_REAL=NOT_ATTESTED"
 echo "M37463_PAYMENT_PIX_LICENSE_ACTIVATION=OFF"
 
+# Final test: commits synthetic rows in disposable CI, after all earlier probes.
+case "$(psql -XAt -v ON_ERROR_STOP=1 -c 'SHOW server_version_num')" in
+  18[0-9][0-9][0-9][0-9])
+GITHUB_ACTIONS=true FRCAIXINHA_CI_ISOLATED=1 PRODUCTION=BLOCKED \
+ENVIRONMENT=ci PIX_REAL=OFF PAGAMENTOS_REAIS=OFF ATIVACAO_REAL=OFF \
+CI_M5800_ADMIN_URL='postgresql://postgres:ci-test-only@127.0.0.1:5432/frcaixinha_staging' \
+CI_M5800_WORKER_URL='postgresql://frcaixinha_mp_financial_worker:ci-test-only@127.0.0.1:5432/frcaixinha_staging' \
+PYTHONPATH=backend python -m pytest -q --asyncio-mode=auto \
+  backend/tests/test_r105c415_restricted_commit_pg_ci.py
+echo "R105C415_RESTRICTED_COMMIT_REPLAY_PG18=PASS"
+    ;;
+  16[0-9][0-9][0-9][0-9]) echo "R105C415_DEFERRED_TO_PG18" ;;
+  *) exit 1 ;;
+esac
+
 echo "STAGING_034_039_DISPOSABLE_POSTGRES=PASS"
 echo "LOCAL_MIGRATIONS=NOT_TOUCHED"
 echo "OCI_APPLY=NOT_EXECUTED"
