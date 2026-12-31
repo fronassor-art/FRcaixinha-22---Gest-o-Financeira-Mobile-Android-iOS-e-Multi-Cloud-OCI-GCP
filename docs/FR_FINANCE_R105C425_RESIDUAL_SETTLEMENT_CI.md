@@ -1,0 +1,7 @@
+# R105C425 — quitação residual e comprovantes históricos (CI somente)
+
+Base 526ac886561d287c3b50ddfc032e1b40299db0bc; CP26-0007/0009/0069/0077, Caderno/Contrato V2.3 §§6.2, 7.2, 8.6. Sem alteração de IDs/aceites da matriz.
+- Reutiliza o executor restrito de R105C421 no PG18 descartável e a segunda reserva de R105C423. Ticket residual tem vínculo único com antecessor, mesmo tenant/ciclo/membro/parcela/contrato/collector e tentativa canônica 2. Mesmo advisory lock de M038; sem alteração em migrações.
+- Parcela sintética R$150: primeiro recibo R$100 (R$20 juros, R$80 principal); segundo R$50 exclusivamente principal. Dois recibos, duas evidências, dois lançamentos balanceados e duas imputações; saldo atual R$0, próximo vencimento permanece pendente, empréstimo desembolsado. O primeiro recibo conserva saldo histórico após sua própria imputação, não representa saldo atual.
+- Readback de ambos na mesma transação repeatable read somente leitura; ACK provisório não confirma commit. Rollback, concorrência POSTED/REPLAY, escopo/token errado, tentativa após quitação e adulteração do readback são ensaiados. Revogação preserva recuperação documental independente até retirada do grant de leitura.
+- Restrito à fixture sem tarifa, mora/multa, na data de vencimento, dois pagamentos. Não autoriza terceira tentativa, desembolso, PSP real, Android Release, SQL autoritativo, migração, restart ou produção. M40840 NO-GO preservado.

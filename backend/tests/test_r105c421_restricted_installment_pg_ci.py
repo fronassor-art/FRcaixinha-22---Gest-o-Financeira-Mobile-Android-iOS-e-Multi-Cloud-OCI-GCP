@@ -25,6 +25,7 @@ from app.r105c410_locked_posting import LockedAccount, LockedReceivable, prepare
 from app.r105c415_commit_ack import verify_synthetic_commit_ack
 from app.r105c421_installment_receipt import confirm_ci_installment
 from app.r105c423_residual_reservation import build_ci_residual_command, verify_ci_residual_reservation
+from app.r105c425_installment_chain import confirm_ci_installment_chain
 
 TENANT=UUID("ffffffff-0000-4000-8000-000000000011")
 WORKER="frcaixinha_mp_financial_worker"
@@ -36,7 +37,9 @@ CREATE TABLE public.r105c421_ci_ticket(
  member uuid NOT NULL, loan uuid NOT NULL, installment uuid NOT NULL,
  collector varchar(40) NOT NULL, external_ref varchar(64) NOT NULL,
  order_id varchar(80) NOT NULL, payment_id varchar(40) NOT NULL,
- terms varchar(100) NOT NULL, gross bigint NOT NULL CHECK(gross IN (10000,15000)),
+ terms varchar(100) NOT NULL, gross bigint NOT NULL,
+ prior_op varchar(64) UNIQUE REFERENCES public.r105c421_ci_ticket(op),
+ CHECK ((prior_op IS NULL AND gross IN (10000,15000)) OR (prior_op IS NOT NULL AND gross=5000)),
  token_hash bytea NOT NULL, statement_ref varchar(128) NOT NULL,
  statement_hash char(64) NOT NULL, journal_ref varchar(100) NOT NULL,
  settled_at timestamptz NOT NULL, receipt_id uuid NOT NULL, ledger_id uuid NOT NULL,
@@ -51,12 +54,35 @@ RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog,public,pg_temp 
 DECLARE
  t public.r105c421_ci_ticket%ROWTYPE;
  cash uuid; principal uuid; revenue uuid;
- expected_status text; expected_type text;
+ expected_status text; expected_type text; interest bigint; paid_total bigint;
+ current_status text; current_at timestamptz; payment_count bigint;
 BEGIN
  SELECT * INTO STRICT t FROM public.r105c421_ci_ticket WHERE op=p_op;
  IF NOT t.consumed THEN RETURN NULL; END IF;
- expected_status:=CASE WHEN t.gross=15000 THEN 'QUITADA' ELSE 'PARCIAL' END;
- expected_type:=CASE WHEN t.gross=15000 THEN 'REGULAR' ELSE 'PARCIAL' END;
+ -- Historical allocation remains tied to this payment, not the mutable balance.
+ interest:=CASE WHEN t.prior_op IS NULL THEN 2000 ELSE 0 END;
+ expected_status:=CASE WHEN t.gross=10000 THEN 'PARCIAL' ELSE 'QUITADA' END;
+ expected_type:=CASE WHEN t.gross=10000 THEN 'PARCIAL' ELSE 'REGULAR' END;
+ SELECT sum(gross),max(settled_at),count(*) INTO paid_total,current_at,payment_count
+ FROM public.r105c421_ci_ticket WHERE tenant=t.tenant AND installment=t.installment AND consumed;
+ current_status:=CASE WHEN paid_total=15000 THEN 'QUITADA' ELSE 'PARCIAL' END;
+ IF paid_total NOT IN (10000,15000) OR payment_count NOT IN (1,2)
+ OR (payment_count=2 AND (paid_total<>15000 OR NOT EXISTS(
+     SELECT 1 FROM public.r105c421_ci_ticket a JOIN public.r105c421_ci_ticket b ON b.prior_op=a.op
+     WHERE a.tenant=t.tenant AND a.installment=t.installment AND a.consumed AND b.consumed
+       AND a.gross=10000 AND b.gross=5000
+       AND (a.tenant,a.cycle,a.member,a.loan,a.installment,a.collector,a.terms)
+       =(b.tenant,b.cycle,b.member,b.loan,b.installment,b.collector,b.terms)
+       AND b.settled_at>=a.settled_at)))
+ OR (SELECT count(*) FROM public.loan_payments WHERE tenant_id=t.tenant AND installment_id=t.installment)<>payment_count
+ OR EXISTS(SELECT 1 FROM public.r105c421_ci_ticket q
+    WHERE q.tenant=t.tenant AND q.installment=t.installment AND q.consumed
+      AND NOT EXISTS(SELECT 1 FROM public.loan_payments z WHERE z.id=q.loan_payment_id AND z.tenant_id=q.tenant
+         AND z.loan_id=q.loan AND z.installment_id=q.installment AND z.amount_paid=q.gross::numeric/100
+         AND z.allocated_interest=CASE WHEN q.prior_op IS NULL THEN 20 ELSE 0 END
+         AND z.allocated_principal=(q.gross-CASE WHEN q.prior_op IS NULL THEN 2000 ELSE 0 END)::numeric/100
+         AND z.allocated_mora=0 AND z.allocated_fine=0))
+ THEN RAISE EXCEPTION 'R105C425 cumulative mismatch'; END IF;
  SELECT id INTO STRICT cash FROM public.ledger_accounts WHERE tenant_id=t.tenant AND account_code='1.1.1' AND account_type='ASSET';
  SELECT id INTO STRICT principal FROM public.ledger_accounts WHERE tenant_id=t.tenant AND account_code='1.2.1' AND account_type='ASSET';
  SELECT id INTO STRICT revenue FROM public.ledger_accounts WHERE tenant_id=t.tenant AND account_code='4.1.1' AND account_type='REVENUE';
@@ -72,8 +98,8 @@ BEGIN
     AND r.operation_id=t.op AND r.obligation_id=t.installment
     AND r.provider_order_id=t.order_id AND r.provider_payment_id=t.payment_id
     AND r.statement_reference=t.statement_ref AND r.paid_at=t.settled_at
-    AND r.amount_cents=t.gross AND r.interest_cents=2000 AND r.mora_cents=0
-    AND r.fine_cents=0 AND r.principal_cents=t.gross-2000 AND r.ledger_transaction_id=t.ledger_id
+    AND r.amount_cents=t.gross AND r.interest_cents=interest AND r.mora_cents=0
+    AND r.fine_cents=0 AND r.principal_cents=t.gross-interest AND r.ledger_transaction_id=t.ledger_id
     AND e.id=t.evidence_id AND e.tenant_id=t.tenant AND e.collector_id=t.collector
     AND e.provider_payment_id=t.payment_id AND e.external_reference=t.external_ref
     AND e.gross_cents=t.gross AND e.net_cents=t.gross AND e.fee_cents=0
@@ -87,29 +113,29 @@ BEGIN
     AND o.status='LIQUIDADO_CONCILIADO'
     AND j.tenant_id=t.tenant AND j.reference_id=t.journal_ref AND j.transaction_date=t.settled_at
     AND i.tenant_id=t.tenant AND i.loan_id=t.loan AND i.principal_due=130 AND i.interest_due=20 AND i.total_due=150
-    AND i.paid_interest=20 AND i.paid_principal=(t.gross-2000)::numeric/100
-    AND i.paid_mora=0 AND i.paid_fine=0 AND i.status=expected_status AND i.paid_at=t.settled_at
+    AND i.paid_interest=20 AND i.paid_principal=(paid_total-2000)::numeric/100
+    AND i.paid_mora=0 AND i.paid_fine=0 AND i.status=current_status AND i.paid_at=current_at
     AND l.tenant_id=t.tenant AND l.cycle_id=t.cycle AND l.borrower_membership_id=t.member
     AND l.status='DESEMBOLSADO'
     AND p.tenant_id=t.tenant AND p.loan_id=t.loan AND p.installment_id=t.installment
-    AND p.amount_paid=t.gross::numeric/100 AND p.allocated_interest=20
-    AND p.allocated_principal=(t.gross-2000)::numeric/100 AND p.allocated_mora=0 AND p.allocated_fine=0
+    AND p.amount_paid=t.gross::numeric/100 AND p.allocated_interest=interest::numeric/100
+    AND p.allocated_principal=(t.gross-interest)::numeric/100 AND p.allocated_mora=0 AND p.allocated_fine=0
     AND p.payment_type=expected_type AND p.payment_date=t.settled_at
- ) OR (SELECT count(*) FROM public.ledger_entries WHERE transaction_id=t.ledger_id)<>3
+ ) OR (SELECT count(*) FROM public.ledger_entries WHERE transaction_id=t.ledger_id)<>(CASE WHEN interest=0 THEN 2 ELSE 3 END)
  OR NOT EXISTS(SELECT 1 FROM public.ledger_entries WHERE transaction_id=t.ledger_id AND tenant_id=t.tenant
      AND account_id=cash AND entry_type='DR' AND amount_cents=t.gross)
  OR NOT EXISTS(SELECT 1 FROM public.ledger_entries WHERE transaction_id=t.ledger_id AND tenant_id=t.tenant
-     AND account_id=principal AND entry_type='CR' AND amount_cents=t.gross-2000)
- OR NOT EXISTS(SELECT 1 FROM public.ledger_entries WHERE transaction_id=t.ledger_id AND tenant_id=t.tenant
-     AND account_id=revenue AND entry_type='CR' AND amount_cents=2000)
+     AND account_id=principal AND entry_type='CR' AND amount_cents=t.gross-interest)
+ OR (interest>0 AND NOT EXISTS(SELECT 1 FROM public.ledger_entries WHERE transaction_id=t.ledger_id AND tenant_id=t.tenant
+     AND account_id=revenue AND entry_type='CR' AND amount_cents=interest))
  THEN RAISE EXCEPTION 'R105C421 readback mismatch'; END IF;
  RETURN jsonb_build_object('ack',jsonb_build_object(
   'result','REPLAY','tenant_id',t.tenant,'operation_id',t.op,'obligation_id',t.installment,
   'order_id',t.order_id,'payment_id',t.payment_id,'statement_reference',t.statement_ref,
   'statement_hash',t.statement_hash,'journal_reference',t.journal_ref,
   'gross_cents',t.gross,'fee_cents',0,'net_cents',t.gross,'receipt_id',t.receipt_id,'ledger_id',t.ledger_id),
-  'loan_id',t.loan,'loan_payment_id',t.loan_payment_id,'paid_interest',2000,'paid_mora',0,'paid_fine',0,
-  'paid_principal',t.gross-2000,'remaining_cents',15000-t.gross,'installment_status',expected_status);
+  'loan_id',t.loan,'loan_payment_id',t.loan_payment_id,'paid_interest',interest,'paid_mora',0,'paid_fine',0,
+  'paid_principal',t.gross-interest,'remaining_cents',CASE WHEN t.prior_op IS NULL THEN 15000-t.gross ELSE 0 END,'installment_status',expected_status);
 END $fn$;
 REVOKE ALL ON FUNCTION public.r105c421_ci_snapshot(varchar) FROM PUBLIC,frcaixinha_mp_financial_worker;
 
@@ -120,12 +146,17 @@ DECLARE
  o public.mp_pix_collection_operations_staging%ROWTYPE;
  l public.loans%ROWTYPE; i public.loan_installments%ROWTYPE;
  cash uuid; principal uuid; revenue uuid; result jsonb;
+ prior public.r105c421_ci_ticket%ROWTYPE; interest bigint; previous bigint; fingerprint text;
 BEGIN
  IF current_database()<>'frcaixinha_staging' OR session_user<>'frcaixinha_mp_financial_worker'
   OR p_tenant IS DISTINCT FROM 'ffffffff-0000-4000-8000-000000000011'::uuid
   OR p_token IS NULL OR length(p_token)<>64 OR p_token ~ '[^0-9a-f]' THEN
   RAISE EXCEPTION 'R105C421 scope denied';
  END IF;
+ SELECT * INTO t FROM public.r105c421_ci_ticket WHERE op=p_op;
+ IF NOT FOUND OR t.tenant IS DISTINCT FROM p_tenant OR t.token_hash IS DISTINCT FROM sha256(convert_to(p_token,'UTF8')) THEN
+  RAISE EXCEPTION 'R105C421 ticket denied'; END IF;
+ PERFORM pg_advisory_xact_lock(pg_catalog.hashtextextended('FRC-M038|'||t.tenant||'|LOAN_INSTALLMENT|'||t.installment,0));
  SELECT * INTO t FROM public.r105c421_ci_ticket WHERE op=p_op FOR UPDATE;
  IF NOT FOUND OR t.tenant IS DISTINCT FROM p_tenant OR t.token_hash IS DISTINCT FROM sha256(convert_to(p_token,'UTF8')) THEN
   RAISE EXCEPTION 'R105C421 ticket denied';
@@ -146,41 +177,67 @@ BEGIN
    IS DISTINCT FROM (t.tenant,t.loan,130::numeric,20::numeric,150::numeric)
   OR i.due_date<>(t.settled_at AT TIME ZONE 'UTC')::date
   THEN RAISE EXCEPTION 'R105C421 installment denied'; END IF;
+ interest:=CASE WHEN t.prior_op IS NULL THEN 2000 ELSE 0 END;
+ previous:=CASE WHEN t.prior_op IS NULL THEN 0 ELSE 10000 END;
+ IF t.prior_op IS NOT NULL THEN
+  SELECT * INTO prior FROM public.r105c421_ci_ticket WHERE op=t.prior_op FOR UPDATE;
+  IF NOT FOUND OR NOT prior.consumed OR prior.gross<>10000 OR prior.prior_op IS NOT NULL
+    OR (prior.tenant,prior.cycle,prior.member,prior.loan,prior.installment,prior.collector,prior.terms)
+       IS DISTINCT FROM (t.tenant,t.cycle,t.member,t.loan,t.installment,t.collector,t.terms)
+    OR t.settled_at<prior.settled_at OR public.r105c421_ci_snapshot(prior.op) IS NULL
+    OR EXISTS(SELECT 1 FROM public.mp_orders_reconciliation_holds_staging WHERE tenant_id=t.tenant AND operation_id=prior.op)
+    THEN RAISE EXCEPTION 'R105C425 predecessor denied'; END IF;
+  fingerprint:=encode(sha256(convert_to('FRC_PIX_V1|'||t.tenant||'|'||t.cycle||'|'||t.member||'|'||t.installment||
+   '|LOAN_INSTALLMENT|5000|'||t.terms||'|2','UTF8')),'hex');
+  IF o.attempt<>2 OR t.op<>'P_'||left(fingerprint,32) OR o.external_reference<>'FRC_'||left(fingerprint,40)
+     OR o.idempotency_key<>'pix_'||left(fingerprint,40)
+     OR EXISTS(SELECT 1 FROM public.mp_pix_collection_operations_staging other WHERE other.tenant_id=t.tenant
+        AND other.obligation_id=t.installment AND other.obligation_kind='LOAN_INSTALLMENT'
+        AND other.operation_id NOT IN(t.op,prior.op))
+     THEN RAISE EXCEPTION 'R105C425 residual command denied'; END IF;
+ ELSIF o.attempt<>1 THEN RAISE EXCEPTION 'R105C425 initial attempt denied'; END IF;
  IF t.consumed THEN RETURN public.r105c421_ci_snapshot(t.op); END IF;
  -- Loan lock serializes scope; no older outstanding obligation is bypassed.
  IF EXISTS(SELECT 1 FROM public.loan_installments old WHERE old.tenant_id=t.tenant AND old.loan_id=t.loan
    AND (old.due_date,old.installment_number)<(i.due_date,i.installment_number) AND old.status<>'QUITADA')
   THEN RAISE EXCEPTION 'R105C421 older installment pending'; END IF;
- IF o.status<>'AGUARDANDO_PROVEDOR' OR i.status<>'PENDENTE'
-  OR i.paid_interest<>0 OR i.paid_principal<>0 OR i.paid_mora<>0 OR i.paid_fine<>0
+ IF o.status<>'AGUARDANDO_PROVEDOR'
+  OR i.status<>(CASE WHEN previous=0 THEN 'PENDENTE' ELSE 'PARCIAL' END)
+  OR i.paid_interest<>(CASE WHEN previous=0 THEN 0 ELSE 20 END)
+  OR i.paid_principal<>(CASE WHEN previous=0 THEN 0 ELSE 80 END) OR i.paid_mora<>0 OR i.paid_fine<>0
   OR EXISTS(SELECT 1 FROM public.mp_orders_reconciliation_holds_staging WHERE tenant_id=t.tenant AND operation_id=t.op)
   OR EXISTS(SELECT 1 FROM public.mp_pix_receipts_staging WHERE operation_id=t.op)
   OR EXISTS(SELECT 1 FROM public.mp_pix_settlement_evidence_staging WHERE operation_id=t.op)
-  OR EXISTS(SELECT 1 FROM public.loan_payments WHERE tenant_id=t.tenant AND installment_id=t.installment)
+  OR (SELECT count(*) FROM public.loan_payments WHERE tenant_id=t.tenant AND installment_id=t.installment)<>(CASE WHEN previous=0 THEN 0 ELSE 1 END)
   THEN RAISE EXCEPTION 'R105C421 held, stale or duplicate'; END IF;
  SELECT id INTO STRICT cash FROM public.ledger_accounts WHERE tenant_id=t.tenant AND account_code='1.1.1' AND account_type='ASSET' FOR UPDATE;
  SELECT id INTO STRICT principal FROM public.ledger_accounts WHERE tenant_id=t.tenant AND account_code='1.2.1' AND account_type='ASSET' FOR UPDATE;
  SELECT id INTO STRICT revenue FROM public.ledger_accounts WHERE tenant_id=t.tenant AND account_code='4.1.1' AND account_type='REVENUE' FOR UPDATE;
  INSERT INTO public.ledger_transactions(id,tenant_id,transaction_date,description,reference_id)
   VALUES(t.ledger_id,t.tenant,t.settled_at,'R105C421 synthetic CI only',t.journal_ref);
- INSERT INTO public.ledger_entries(tenant_id,transaction_id,account_id,entry_type,amount_cents)
-  VALUES(t.tenant,t.ledger_id,cash,'DR',t.gross),(t.tenant,t.ledger_id,principal,'CR',t.gross-2000),
-   (t.tenant,t.ledger_id,revenue,'CR',2000);
+ IF interest>0 THEN
+  INSERT INTO public.ledger_entries(tenant_id,transaction_id,account_id,entry_type,amount_cents)
+   VALUES(t.tenant,t.ledger_id,cash,'DR',t.gross),(t.tenant,t.ledger_id,principal,'CR',t.gross-interest),
+    (t.tenant,t.ledger_id,revenue,'CR',interest);
+ ELSE
+  INSERT INTO public.ledger_entries(tenant_id,transaction_id,account_id,entry_type,amount_cents)
+   VALUES(t.tenant,t.ledger_id,cash,'DR',t.gross),(t.tenant,t.ledger_id,principal,'CR',t.gross);
+ END IF;
  INSERT INTO public.mp_pix_settlement_evidence_staging(id,operation_id,tenant_id,provider_payment_id,collector_id,external_reference,
   gross_cents,fee_cents,net_cents,statement_reference,statement_external_evidence_hash,provider_read_verified,independent_settlement_verified,confirmed_at)
   VALUES(t.evidence_id,t.op,t.tenant,t.payment_id,t.collector,t.external_ref,t.gross,0,t.gross,t.statement_ref,t.statement_hash,true,true,t.settled_at);
  INSERT INTO public.mp_pix_receipts_staging(id,tenant_id,membership_id,operation_id,provider_payment_id,provider_order_id,statement_reference,
   obligation_id,amount_cents,interest_cents,mora_cents,fine_cents,principal_cents,ledger_transaction_id,paid_at)
-  VALUES(t.receipt_id,t.tenant,t.member,t.op,t.payment_id,t.order_id,t.statement_ref,t.installment,t.gross,2000,0,0,t.gross-2000,t.ledger_id,t.settled_at);
+  VALUES(t.receipt_id,t.tenant,t.member,t.op,t.payment_id,t.order_id,t.statement_ref,t.installment,t.gross,interest,0,0,t.gross-interest,t.ledger_id,t.settled_at);
  INSERT INTO public.loan_payments(id,tenant_id,loan_id,installment_id,amount_paid,allocated_interest,allocated_principal,payment_type,payment_date)
-  VALUES(t.loan_payment_id,t.tenant,t.loan,t.installment,t.gross::numeric/100,20,(t.gross-2000)::numeric/100,
-   CASE WHEN t.gross=15000 THEN 'REGULAR' ELSE 'PARCIAL' END,t.settled_at);
- UPDATE public.loan_installments SET paid_interest=20,paid_principal=(t.gross-2000)::numeric/100,
-  status=CASE WHEN t.gross=15000 THEN 'QUITADA' ELSE 'PARCIAL' END,paid_at=t.settled_at WHERE id=t.installment AND tenant_id=t.tenant;
+  VALUES(t.loan_payment_id,t.tenant,t.loan,t.installment,t.gross::numeric/100,interest::numeric/100,(t.gross-interest)::numeric/100,
+   CASE WHEN previous+t.gross=15000 THEN 'REGULAR' ELSE 'PARCIAL' END,t.settled_at);
+ UPDATE public.loan_installments SET paid_interest=20,paid_principal=(previous+t.gross-2000)::numeric/100,
+  status=CASE WHEN previous+t.gross=15000 THEN 'QUITADA' ELSE 'PARCIAL' END,paid_at=t.settled_at WHERE id=t.installment AND tenant_id=t.tenant;
  UPDATE public.mp_pix_collection_operations_staging SET status='LIQUIDADO_CONCILIADO' WHERE operation_id=t.op AND tenant_id=t.tenant;
  UPDATE public.r105c421_ci_ticket SET consumed=true WHERE op=t.op;
  SELECT public.r105c421_ci_snapshot(t.op) INTO result;
- IF result IS NULL THEN RAISE EXCEPTION 'R105C421 missing readback'; END IF;
+ IF result IS NULL OR (t.prior_op IS NOT NULL AND public.r105c421_ci_snapshot(t.prior_op) IS NULL) THEN RAISE EXCEPTION 'R105C421 missing readback'; END IF;
  RETURN jsonb_set(result,'{ack,result}','"POSTED"'::jsonb);
 END $fn$;
 REVOKE ALL ON FUNCTION public.r105c421_ci_post(uuid,varchar,text) FROM PUBLIC;
@@ -489,6 +546,82 @@ async def test_restricted_installment_commit():
                     raw=json.loads(await c.fetchval(residual_call,TENANT,cmd.operation_id,token))
                 with pytest.raises(FinancialOperationBlocked):
                     verify_ci_residual_reservation(residual,dict(raw,amount_cents=5001))
+                # R105C425: independently attributed residual settlement, not a new loan.
+                residual_due=LoanDueComponents(installment,TENANT,loan,0,0,0,5000)
+                next_report=OrdersReadReport(next_checkout.order_id,next_checkout.payment_id,
+                    "processed","accredited","processed","accredited",True,True)
+                next_st=AuthenticatedSettlementRow(TENANT,"2002",next_checkout.order_id,next_checkout.payment_id,
+                    residual.external_reference,"R105C425-LOAN-9A","e"*64,"BRL",5000,0,5000,
+                    "SETTLED",AT,AT,True,True,True)
+                next_candidate=prepare_locked_posting(command=residual,locked=LockedReceivable(
+                    residual,next_checkout,"AGUARDANDO_PROVEDOR",(),False,False,accounts,loan_due=residual_due),
+                    report=next_report,statement=next_st)
+                next_receipt,next_ledger,next_evidence,next_pay=uuid4(),uuid4(),uuid4(),uuid4()
+                next_token=uuid4().hex+uuid4().hex
+                await admin.execute("INSERT INTO public.r105c421_ci_ticket(op,tenant,cycle,member,loan,installment,collector,"
+                    "external_ref,order_id,payment_id,terms,gross,token_hash,statement_ref,statement_hash,journal_ref,settled_at,"
+                    "receipt_id,ledger_id,evidence_id,loan_payment_id,prior_op) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,"
+                    "$14,$15,$16,$17,$18,$19,$20,$21,$22)",residual.operation_id,TENANT,cycle,member,loan,installment,"2002",
+                    residual.external_reference,next_checkout.order_id,next_checkout.payment_id,ob.terms_version,5000,
+                    sha256(next_token.encode()).digest(),next_st.statement_reference,next_st.statement_source_hash,
+                    next_candidate.journal.journal_reference,AT,next_receipt,next_ledger,next_evidence,next_pay,cmd.operation_id)
+                async def read_next():
+                    async with pool.acquire() as c:
+                        async with c.transaction(readonly=True):
+                            raw=await c.fetchval(read_call,TENANT,residual.operation_id,next_token)
+                            return None if raw is None else json.loads(raw)
+                async def read_pair():
+                    async with pool.acquire() as c:
+                        async with c.transaction(readonly=True,isolation="repeatable_read"):
+                            first=await c.fetchval(read_call,TENANT,cmd.operation_id,token)
+                            last=await c.fetchval(read_call,TENANT,residual.operation_id,next_token)
+                            return (json.loads(first),None if last is None else json.loads(last))
+                assert await confirm_ci_installment_chain(candidate,next_candidate,loan,read_pair) is None
+                async with pool.acquire() as c:
+                    with pytest.raises(asyncpg.RaiseError,match="ticket denied"):
+                        await c.fetchval(call,TENANT,residual.operation_id,token)
+                    with pytest.raises(asyncpg.RaiseError,match="scope denied"):
+                        await c.fetchval(call,uuid4(),residual.operation_id,next_token)
+                    with pytest.raises(RuntimeError,match="residual posting rollback"):
+                        async with c.transaction():
+                            raw=json.loads(await c.fetchval(call,TENANT,residual.operation_id,next_token))
+                            assert verify_synthetic_commit_ack(next_candidate.journal,raw["ack"]).result=="POSTED"
+                            assert await confirm_ci_installment_chain(candidate,next_candidate,loan,read_pair) is None
+                            raise RuntimeError("residual posting rollback")
+                assert not await admin.fetchval("SELECT consumed FROM public.r105c421_ci_ticket WHERE op=$1",residual.operation_id)
+                assert not await admin.fetchval("SELECT EXISTS(SELECT 1 FROM public.loan_payments WHERE id=$1)",next_pay)
+                assert not await admin.fetchval("SELECT EXISTS(SELECT 1 FROM public.ledger_transactions WHERE id=$1)",next_ledger)
+                assert await confirm_ci_installment(candidate,loan,read_committed)==durable
+                async def execute_next():
+                    async with pool.acquire() as c:
+                        async with c.transaction():
+                            raw=json.loads(await c.fetchval(call,TENANT,residual.operation_id,next_token))
+                            return verify_synthetic_commit_ack(next_candidate.journal,raw["ack"])
+                next_results=await asyncio.gather(execute_next(),execute_next())
+                assert sorted(x.result for x in next_results)==["POSTED","REPLAY"]
+                final=await confirm_ci_installment(next_candidate,loan,read_next,provisional=next_results[0])
+                assert (final.receipt.receipt_id,final.receipt.ledger_id,final.loan_payment_id)==(next_receipt,next_ledger,next_pay)
+                assert (final.paid_interest,final.paid_principal,final.remaining_cents,final.installment_status)==(0,5000,0,"QUITADA")
+                chain=await confirm_ci_installment_chain(candidate,next_candidate,loan,read_pair)
+                assert chain==(durable,final)
+                assert await confirm_ci_installment(candidate,loan,read_committed)==durable
+                async def forged_pair():
+                    first,last=await read_pair()
+                    return first,dict(last,paid_interest=1)
+                with pytest.raises(FinancialOperationBlocked):
+                    await confirm_ci_installment_chain(candidate,next_candidate,loan,forged_pair)
+                assert await admin.fetchval("SELECT count(*) FROM public.loan_payments WHERE installment_id=$1",installment)==2
+                aggregate=await admin.fetchrow("SELECT paid_interest,paid_principal,status FROM public.loan_installments WHERE id=$1",installment)
+                assert tuple(aggregate)==(20,130,"QUITADA")
+                assert await admin.fetchval("SELECT status FROM public.loan_installments WHERE id=$1",second)=="PENDENTE"
+                assert await admin.fetchval("SELECT status FROM public.loans WHERE id=$1",loan)=="DESEMBOLSADO"
+                rows=await admin.fetch("SELECT account_id,entry_type,amount_cents FROM public.ledger_entries WHERE transaction_id=$1",next_ledger)
+                assert sorted((str(r["account_id"]),r["entry_type"],r["amount_cents"]) for r in rows)==sorted(
+                    (str(i),side,n) for i,side,n in next_candidate.lines)
+                async with pool.acquire() as c:
+                    with pytest.raises(asyncpg.RaiseError,match="residual evidence denied"):
+                        await c.fetchval(residual_call,TENANT,cmd.operation_id,token)
+                cases.append((residual.operation_id,next_token,next_candidate,loan,final))
                 residual_prior=(cmd.operation_id,token)
             cases.append((cmd.operation_id,token,candidate,loan,durable))
         await admin.execute("REVOKE EXECUTE ON FUNCTION public.r105c423_ci_reserve(uuid,varchar,text) FROM frcaixinha_mp_financial_worker")
