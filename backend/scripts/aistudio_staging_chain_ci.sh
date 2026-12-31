@@ -443,6 +443,12 @@ CI_M5800_ADMIN_URL='postgresql://postgres:ci-test-only@127.0.0.1:5432/frcaixinha
 PYTHONPATH=backend python -m pytest -q --asyncio-mode=auto \
   backend/tests/test_m5800_orders_reservation_adapter_pg_ci.py
 echo "M5800_PYTHON_ADAPTER_TO_POSTGRESQL_18=PASS"
+GITHUB_ACTIONS=true FRCAIXINHA_CI_ISOLATED=1 PRODUCTION=BLOCKED \
+CI_M4410_WEBHOOK_WORKER_URL='postgresql://frcaixinha_mp_webhook_ingest:ci-test-only@127.0.0.1:5432/frcaixinha_staging' \
+CI_M4410_ADMIN_URL='postgresql://postgres:ci-test-only@127.0.0.1:5432/frcaixinha_staging' \
+PYTHONPATH=backend python -m pytest -q --asyncio-mode=auto \
+  backend/tests/test_m4410_signed_orders_inbox_pg_ci.py
+echo "M4410_SIGNED_ORDERS_INBOX_PG18=PASS"
     ;;
   16[0-9][0-9][0-9][0-9])
     echo "M5800_PYTHON_ADAPTER=DEFERRED_TO_REQUIRED_PG18_JOB"
