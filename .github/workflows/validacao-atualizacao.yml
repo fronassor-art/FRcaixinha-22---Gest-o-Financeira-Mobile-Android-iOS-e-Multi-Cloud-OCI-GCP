@@ -873,7 +873,7 @@ jobs:
       ATIVACAO_REAL: 'OFF'
     services:
       postgres:
-        image: postgres:18
+        image: postgres:16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: ci-test-only
@@ -930,7 +930,7 @@ jobs:
           # CI original: backend/migrations/028_member_lifecycle_sandbox_requests.sql
           # CI original: backend/migrations/029_member_lifecycle_review_events.sql
           # CI original: backend/migrations/030_member_lifecycle_case_rounds.sql
-          # Run exact local forks against disposable PostgreSQL 18.
+          # Run exact local forks against disposable PostgreSQL 16.
           PGOPTIONS='-c frcaixinha.lifecycle_local_ci=1' \
             psql -X -v ON_ERROR_STOP=1 --single-transaction \
             -f backend/local_migrations/028_member_lifecycle_sandbox_requests.sql \
@@ -951,7 +951,7 @@ jobs:
           # CI-only, fora do diretorio de migracoes do Termux.
           PGOPTIONS='-c frcaixinha.ci_sandbox=1' psql -X -v ON_ERROR_STOP=1 -f backend/ci_migrations/031_mp_sandbox_evidence_ci_only.sql
           PGOPTIONS='-c frcaixinha.ci_sandbox=1' psql -X -v ON_ERROR_STOP=1 -f backend/ci_migrations/032_mp_connect_inbox_ci_only.sql
-      - name: M39600 — caixas Master/Admin/Membro RLS SQL real em PostgreSQL 18 descartavel
+      - name: M39600 — caixas Master/Admin/Membro RLS SQL real em PostgreSQL 16 descartavel
         env:
           GITHUB_ACTIONS: 'true'
           PGHOST: 127.0.0.1
@@ -1071,21 +1071,21 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq age
-          # Run PG18 client binaries from the very same official container
+          # Run PG16 client binaries from the very same official container
           # image as the disposable CI database, avoiding host apt packages
-          # and mismatched dump/restore client versions.
-          docker image inspect postgres:18 >/dev/null
-          mkdir -p "$RUNNER_TEMP/frfinance-pg18-bin"
+          # and PG18 -> PG16 transaction_timeout restore incompatibility.
+          docker image inspect postgres:16 >/dev/null
+          mkdir -p "$RUNNER_TEMP/frfinance-pg16-bin"
           for pgtool in pg_dump pg_restore; do
-            cat > "$RUNNER_TEMP/frfinance-pg18-bin/$pgtool" <<'PG18_WRAP'
+            cat > "$RUNNER_TEMP/frfinance-pg16-bin/$pgtool" <<'PG16_WRAP'
           #!/usr/bin/env bash
           set -euo pipefail
-          # This wrapper is only for a disposable Github Actions PostgreSQL 18 service.
+          # This wrapper is only for a disposable Github Actions PostgreSQL 16 service.
           if [[ "${GITHUB_ACTIONS:-}" != "true" || "${PGHOST:-}" != "127.0.0.1" ||
                 "${PGPORT:-}" != "5432" || "${PGUSER:-}" != "postgres" ||
                 ( "${PGDATABASE:-}" != "frcaixinha_ci" &&
                   "${PGDATABASE:-}" != "frcaixinha_restore_ci" ) ]]; then
-            echo "M39087_PG18_CLIENT_WRAPPER=BLOCKED_NONDISPOSABLE_CONTEXT" >&2
+            echo "M39087_PG16_CLIENT_WRAPPER=BLOCKED_NONDISPOSABLE_CONTEXT" >&2
             exit 2
           fi
           command_name="$(basename "$0")"
@@ -1094,14 +1094,14 @@ jobs:
           fi
           exec docker run --rm -i --network host \
             -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGDATABASE \
-            postgres:18 "$command_name" "$@"
-          PG18_WRAP
-            chmod 700 "$RUNNER_TEMP/frfinance-pg18-bin/$pgtool"
+            postgres:16 "$command_name" "$@"
+          PG16_WRAP
+            chmod 700 "$RUNNER_TEMP/frfinance-pg16-bin/$pgtool"
           done
-          export PATH="$RUNNER_TEMP/frfinance-pg18-bin:$PATH"
-          test "$(pg_dump --version | awk '{print $NF}' | cut -d. -f1)" = "18"
-          test "$(pg_restore --version | awk '{print $NF}' | cut -d. -f1)" = "18"
-          test "$(psql -tAc 'SHOW server_version_num' | tr -d '[:space:]' | cut -c1-2)" = "18"
+          export PATH="$RUNNER_TEMP/frfinance-pg16-bin:$PATH"
+          test "$(pg_dump --version | awk '{print $NF}' | cut -d. -f1)" = "16"
+          test "$(pg_restore --version | awk '{print $NF}' | cut -d. -f1)" = "16"
+          test "$(psql -tAc 'SHOW server_version_num' | tr -d '[:space:]' | cut -c1-2)" = "16"
           age-keygen -o "$RUNNER_TEMP/frcaixinha-ci-identity.txt"
           recipient="$(age-keygen -y "$RUNNER_TEMP/frcaixinha-ci-identity.txt")"
           psql -v ON_ERROR_STOP=1 -c "INSERT INTO users(email,full_name,cpf,phone) VALUES('backup-ci@example.invalid','Backup sintético','00000000000000','00000000000')"

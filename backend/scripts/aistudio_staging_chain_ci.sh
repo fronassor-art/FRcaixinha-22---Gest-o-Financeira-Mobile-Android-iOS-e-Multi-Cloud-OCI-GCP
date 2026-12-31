@@ -435,12 +435,20 @@ echo "=== STAGING CI: ROLE AND RLS NEGATIVE CHECKS ==="
 PGUSER=frcaixinha_mp_financial_worker \
   psql -X -v ON_ERROR_STOP=1 \
   -f backend/ci_migrations/034_staging_orders_worker_probe_ci_only.sql
+case "$(psql -XAt -v ON_ERROR_STOP=1 -c 'SHOW server_version_num')" in
+  18[0-9][0-9][0-9][0-9])
 GITHUB_ACTIONS=true FRCAIXINHA_CI_ISOLATED=1 PRODUCTION=BLOCKED \
 CI_M5800_WORKER_URL='postgresql://frcaixinha_mp_financial_worker:ci-test-only@127.0.0.1:5432/frcaixinha_staging' \
 CI_M5800_ADMIN_URL='postgresql://postgres:ci-test-only@127.0.0.1:5432/frcaixinha_staging' \
 PYTHONPATH=backend python -m pytest -q --asyncio-mode=auto \
   backend/tests/test_m5800_orders_reservation_adapter_pg_ci.py
 echo "M5800_PYTHON_ADAPTER_TO_POSTGRESQL_18=PASS"
+    ;;
+  16[0-9][0-9][0-9][0-9])
+    echo "M5800_PYTHON_ADAPTER=DEFERRED_TO_REQUIRED_PG18_JOB"
+    ;;
+  *) echo "M5800_UNEXPECTED_POSTGRES_VERSION" >&2; exit 1 ;;
+esac
 PGUSER=frcaixinha_mp_webhook_ingest \
   psql -X -v ON_ERROR_STOP=1 \
   -f backend/ci_migrations/035_staging_webhook_probe_ci_only.sql
