@@ -349,7 +349,38 @@ class IncomingPixTest(unittest.IsolatedAsyncioTestCase):
         payload=None
         async def read_snapshot():
             return (payload,)
-        bound=BoundCiReceivable(user,sid,self.scope,self.obligation,self.candidate)
+        from zoneinfo import ZoneInfo
+        from backend.app.v23_member_obligations_read import decode_projection, project_registered_receivable
+        from backend.app.dependencies import AuthenticatedSession
+        position_changes={}
+        async def read_position():
+            ob=bound.obligation
+            data=dict(source="POSTGRESQL_RLS",tenant_id=str(T),user_id=str(user),
+                role="TENANT_MEMBER",cycle_id=str(C),membership_id=str(M),year=2027,
+                cycle_start="2027-01-01",cycle_end="2027-12-31",
+                contributions=[],loans=[],installments=[])
+            if ob.kind is ObligationKind.CONTRIBUTION:
+                data["contributions"]=[dict(id=str(O),tenant_id=str(T),cycle_id=str(C),
+                    membership_id=str(M),competence="2027-01",due_date="2027-01-10",
+                    amount_due="150.00",amount_paid="0.00",payment_status="PENDENTE")]
+            else:
+                data["loans"]=[dict(id=str(L),tenant_id=str(T),cycle_id=str(C),
+                    borrower_membership_id=str(M),status="DESEMBOLSADO",
+                    disbursed_at="2027-01-01T00:00:00+00:00")]
+                data["installments"]=[dict(id=str(O),tenant_id=str(T),loan_id=str(L),
+                    installment_number=1,due_date="2027-01-10",principal_due="100.00",
+                    interest_due="50.00",total_due="150.00",paid_principal="0.00",
+                    paid_interest="0.00",paid_mora="0.00",paid_fine="0.00",status="PENDENTE")]
+            projection=decode_projection(json.dumps(data),tenant=T,user=user,
+                role="TENANT_MEMBER",year=2027,selected_cycle=C)
+            session=AuthenticatedSession(str(user),"TENANT_MEMBER",str(T),
+                "synthetic@example.invalid","Synthetic",False)
+            result=project_registered_receivable(projection,tenant=T,year=2027,
+                as_of=datetime.now(ZoneInfo("America/Belem")).date(),session=session,
+                kind=ob.kind.value,obligation_id=O,loan_id=ob.loan_id)
+            return {**result,**position_changes}
+        bound=BoundCiReceivable(user,sid,self.scope,self.obligation,self.candidate,
+                                read_registered_position=read_position)
         async def resolver(**keys):
             resolver_calls.append(keys)
             return bound  # Deliberately careless resolver; HTTP independently checks scope.
@@ -395,6 +426,17 @@ class IncomingPixTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resolver_calls[-1]["user_id"],user)
                 self.assertEqual(resolver_calls[-1]["session_id"],sid)
                 self.assertEqual((await client.get(url+"/history"+suffix,headers=headers)).status_code,404)
+                original=bound
+                bound=replace(bound,read_registered_position=None)
+                self.assertEqual((await client.post(url+"/checkout"+suffix,headers=headers)).status_code,503)
+                bound=original
+                for key,value in (("base_open_cents",14999),("membership_id",str(OTHER)),
+                                  ("as_of","2020-01-01"),("pix_payable",True),
+                                  ("base_paid_recorded_cents",False)):
+                    position_changes[key]=value
+                    self.assertEqual((await client.post(url+"/checkout"+suffix,headers=headers)).status_code,503)
+                    position_changes.clear()
+                self.assertEqual(self.posts,0)
                 first=await client.post(url+"/checkout"+suffix,headers=headers)
                 again=await client.post(url+"/checkout"+suffix,headers=headers)
                 self.assertEqual(first.status_code,200)
@@ -441,7 +483,8 @@ class IncomingPixTest(unittest.IsolatedAsyncioTestCase):
                 self.journal=Journal()
                 self.candidate=self.make()
                 self.paid=False
-                bound=BoundCiReceivable(user,sid,self.scope,self.obligation,self.candidate)
+                bound=BoundCiReceivable(user,sid,self.scope,self.obligation,self.candidate,
+                                        read_registered_position=read_position)
                 loan_url=url.replace("CONTRIBUTION","LOAN_INSTALLMENT")
                 loan_suffix=suffix+"&loan_id="+str(L)
                 self.assertEqual((await client.get(loan_url+"/quote"+suffix,headers=headers)).status_code,422)
@@ -449,6 +492,9 @@ class IncomingPixTest(unittest.IsolatedAsyncioTestCase):
                 loan_quote=await client.get(loan_url+"/quote"+loan_suffix,headers=headers)
                 self.assertEqual(loan_quote.status_code,200)
                 self.assertEqual(loan_quote.json()["obligation_kind"],"LOAN_INSTALLMENT")
+                position_changes["older_installment_open"]=True
+                self.assertEqual((await client.post(loan_url+"/checkout"+loan_suffix,headers=headers)).status_code,503)
+                position_changes.clear()
                 self.assertEqual((await client.post(loan_url+"/checkout"+loan_suffix,headers=headers)).status_code,200)
                 self.assertEqual(self.posts,2)
         print("R105C429_AUTHENTICATED_CI_HTTP=PASS")

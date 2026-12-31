@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -32,6 +33,49 @@ class BoundCiReceivable:
     provider: IncomingPixCandidate
     operations: tuple[tuple[PixPaymentCommand, PostingCandidate], ...] = ()
     read_snapshot: Callable[[], Awaitable[tuple[dict | None, ...]]] | None = None
+    read_registered_position: Callable[[], Awaitable[dict]] | None = None
+
+
+async def require_current_registered_position(bound: BoundCiReceivable):
+    """CI-only bridge. Never interpret an RLS position as settlement evidence."""
+    _require_ci()
+    if bound.read_registered_position is None:
+        raise FinancialOperationBlocked("Posicao registrada ausente")
+    position = await bound.read_registered_position()
+    ob = bound.obligation
+    expected = {
+        "source": "POSTGRESQL_RLS_REGISTERED_NOT_BANK_RECONCILED",
+        "tenant_id": str(ob.tenant_id), "cycle_id": str(ob.cycle_id),
+        "membership_id": str(ob.member_id), "obligation_id": str(ob.obligation_id),
+        "obligation_kind": ob.kind.value,
+        "loan_id": str(ob.loan_id) if ob.loan_id is not None else None,
+        "due_date": ob.due_date.isoformat(),
+        "as_of": datetime.now(ZoneInfo("America/Belem")).date().isoformat(),
+        "base_due_cents": ob.expected_cents,
+        "base_paid_recorded_cents": ob.already_paid_cents,
+        "base_open_cents": ob.open_cents,
+        "bank_reconciled": False, "pix_payable": False,
+        "production_authorized": False, "payment_evidence_verified": False,
+    }
+    if type(position) is not dict or any(
+        key not in position or type(position[key]) is not type(value)
+        or position[key] != value for key, value in expected.items()
+    ):
+        raise FinancialOperationBlocked("Posicao registrada divergente")
+    if position.get("unverified") != [
+        "CURRENT_CYCLE_STATE", "CURRENT_CONTRACT_POLICY",
+        "PSP_SETTLEMENT_AND_FINANCIAL_RELEASE",
+    ]:
+        raise FinancialOperationBlocked("Limites da posicao nao comprovados")
+    if ob.kind is ObligationKind.LOAN_INSTALLMENT:
+        principal, interest = position.get("principal_open_cents"), position.get("interest_open_cents")
+        if (position.get("older_installment_open") is not False
+                or type(principal) is not int or type(interest) is not int
+                or min(principal, interest) < 0 or principal + interest != ob.open_cents):
+            raise FinancialOperationBlocked("Parcela registrada divergente")
+    # Membership/cycle/contract scope comes from the separate CI resolver.
+    # No evidence here grants an operational release or creates a real QR.
+    return position
 
 
 def _guard():
@@ -155,6 +199,7 @@ def create_ci_receivables_router(
             raise HTTPException(409, "Nova cobrança inicial não autorizada.")
         if bound.operations:
             await history(bound)  # Reject stale zero balance vs committed receipts.
+        await require_current_registered_position(bound)
         item = await bound.provider.prepare_checkout(scope=bound.scope,obligation=bound.obligation,
                                                       payer_email="member@example.invalid")
         return dict(source="SYNTHETIC_CI_ONLY",production_authorized=False,
