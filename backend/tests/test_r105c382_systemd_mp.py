@@ -3,6 +3,10 @@ import asyncio
 from dataclasses import replace
 import json
 import os
+import struct
+import stat
+import errno
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
@@ -114,6 +118,72 @@ class Custody(unittest.TestCase):
             p.symlink_to(link)
             with self.assertRaises(candidate.CredentialBoundaryBlocked):
                 candidate._read_credential(tmp,os.geteuid())
+
+    def test_systemd_exact_named_uid_acl(self):
+        uid=997
+        undef=0xffffffff
+        for directory,rights,mode in ((True,5,0o550),(False,4,0o440)):
+            info=SimpleNamespace(st_mode=(stat.S_IFDIR if directory else stat.S_IFREG)|mode,
+                                 st_uid=0,st_gid=0,st_nlink=2 if directory else 1)
+            entries=[(1,rights,undef),(2,rights,uid),(4,0,undef),
+                     (16,rights,undef),(32,0,undef)]
+            expected=struct.pack("<I",2)+b"".join(struct.pack("<HHI",*e) for e in entries)
+            def xattr(fd,name):
+                if name=="system.posix_acl_access":
+                    return expected
+                raise OSError(errno.ENODATA,"absent")
+            with patch.object(os,"geteuid",return_value=uid), \
+                 patch.object(os,"fstatvfs",return_value=SimpleNamespace(f_flag=os.ST_RDONLY)), \
+                 patch.object(os,"getxattr",side_effect=xattr):
+                self.assertTrue(candidate._access_ok(9,info,uid,directory=directory,systemd_path=True))
+                self.assertFalse(candidate._access_ok(9,info,uid,directory=directory,systemd_path=False))
+
+    def test_systemd_acl_denies_broader_or_malformed_permissions(self):
+        uid=997
+        undef=0xffffffff
+        info=SimpleNamespace(st_mode=stat.S_IFREG|0o440,st_uid=0,st_gid=0,st_nlink=1)
+        exact=[(1,4,undef),(2,4,uid),(4,0,undef),(16,4,undef),(32,0,undef)]
+        variants=[
+            exact[:1]+[(2,4,998)]+exact[2:],
+            exact[:2]+[(4,4,undef)]+exact[3:],
+            exact[:2]+[(8,4,123)]+exact[2:],
+            exact[:2]+[(2,4,998)]+exact[2:],
+            exact[:-1]+[(32,4,undef)],
+            exact[:1]+[(2,6,uid)]+exact[2:],
+            exact[:3]+[(16,6,undef)]+exact[4:],
+            exact[:-1],
+        ]
+        with patch.object(os,"geteuid",return_value=uid), \
+             patch.object(os,"fstatvfs",return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            for entries in variants:
+                acl=struct.pack("<I",2)+b"".join(struct.pack("<HHI",*e) for e in entries)
+                with patch.object(os,"getxattr",return_value=acl):
+                    self.assertFalse(candidate._systemd_acl_ok(9,info,uid,directory=False))
+            raw=struct.pack("<I",2)+b"".join(struct.pack("<HHI",*e) for e in exact)
+            for bad in (raw+b"x",struct.pack("<I",3)+raw[4:],b""):
+                with patch.object(os,"getxattr",return_value=bad):
+                    self.assertFalse(candidate._systemd_acl_ok(9,info,uid,directory=False))
+            with patch.object(os,"getxattr",side_effect=OSError(errno.ENODATA,"absent")):
+                self.assertFalse(candidate._systemd_acl_ok(9,info,uid,directory=False))
+            with patch.object(os,"getxattr",return_value=raw), \
+                 patch.object(os,"fstatvfs",return_value=SimpleNamespace(f_flag=0)):
+                self.assertFalse(candidate._systemd_acl_ok(9,info,uid,directory=False))
+            with patch.object(os,"getxattr",return_value=raw):
+                for change in (dict(st_uid=uid),dict(st_gid=123),dict(st_nlink=2),
+                               dict(st_mode=stat.S_IFREG|0o444)):
+                    bad=SimpleNamespace(**(vars(info)|change))
+                    self.assertFalse(candidate._systemd_acl_ok(9,bad,uid,directory=False))
+
+    def test_systemd_directory_rejects_default_acl(self):
+        uid=997
+        undef=0xffffffff
+        info=SimpleNamespace(st_mode=stat.S_IFDIR|0o550,st_uid=0,st_gid=0,st_nlink=2)
+        raw=struct.pack("<I",2)+b"".join(struct.pack("<HHI",*e) for e in
+            [(1,5,undef),(2,5,uid),(4,0,undef),(16,5,undef),(32,0,undef)])
+        with patch.object(os,"geteuid",return_value=uid), \
+             patch.object(os,"fstatvfs",return_value=SimpleNamespace(f_flag=os.ST_RDONLY)), \
+             patch.object(os,"getxattr",return_value=raw):
+            self.assertFalse(candidate._systemd_acl_ok(9,info,uid,directory=True))
 
     def test_missing_empty_oversized_and_fifo(self):
         with tempfile.TemporaryDirectory() as tmp:

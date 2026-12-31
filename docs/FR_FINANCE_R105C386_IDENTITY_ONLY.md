@@ -123,3 +123,20 @@ anterior, que parou na hipótese incorreta de peer root. Este ajuste é
 source-only; não repete geração do Caddy nem custódia R105C385. A
 visibilidade de /proc/PID/cgroup, RuntimeDirectory e permissões reais
 após start não foi ensaiada na VM; se falhar, rollback, sem fallback.
+
+## R105C394 — ACL unit-scoped comprovada em R105C393-D
+
+R105C393-D observou diretório root:root 0550, arquivos root:root 0440,
+montagem somente leitura e ACL POSIX v2 com owner r-x/r--, única entrada
+nomeada para UID efetivo FastAPI (997 observado), group_obj=0, máscara
+r-x/r-- e other=0. Nenhum conteúdo da credencial foi lido; consulta não
+executada; rollback PASS, PG PID e APK preservados. O leitor mantém a
+política owner-only anterior e aceita a forma ACL exclusivamente no
+path fixo da unit, com UID efetivo não-root, owner/group root, ACL binária
+exata, sem ACL default, montagem read-only, tipo/link e tamanho válidos.
+Os bits de grupo representam a máscara ACL, não permissão do grupo.
+Não alterar chmod, chown ou ACL dos arquivos de credencial do systemd.
+Revalidar metadados e ACL antes/depois de leitura por descritor. O
+candidato Caddy e seus dois drop-ins preparados não mudam; o roteiro
+operacional deve validar o perfil ACL real e negar leitura por outros
+UIDs antes do único GET de identidade. Nenhuma autorização financeira.

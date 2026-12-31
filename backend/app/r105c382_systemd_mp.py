@@ -10,6 +10,8 @@ import json
 import os
 import re
 import stat
+import struct
+import errno
 from uuid import UUID
 
 import httpx
@@ -57,24 +59,77 @@ def _mode_ok(info, uid, *, directory):
             and (directory or (info.st_nlink == 1 and not info.st_mode & 0o200)))
 
 
+def _systemd_acl_ok(fd, info, uid, *, directory):
+    """Accept only the exact root-owned, read-only ACL observed in R105C393-D.
+
+    Linux's group mode bits are the ACL mask, not the group object's
+    permissions. The sole named user is the running service UID.
+    """
+    rights = 5 if directory else 4
+    mode = 0o550 if directory else 0o440
+    valid_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    if (uid <= 0 or uid != os.geteuid() or not valid_type
+            or (info.st_uid, info.st_gid) != (0, 0)
+            or stat.S_IMODE(info.st_mode) != mode
+            or (not directory and info.st_nlink != 1)):
+        return False
+    undefined = 0xffffffff
+    expected = struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", tag, perm, ident) for tag, perm, ident in (
+            (1, rights, undefined), (2, rights, uid), (4, 0, undefined),
+            (16, rights, undefined), (32, 0, undefined),
+        )
+    )
+    try:
+        if not os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+            return False
+        if os.getxattr(fd, "system.posix_acl_access") != expected:
+            return False
+        if directory:
+            try:
+                os.getxattr(fd, "system.posix_acl_default")
+            except OSError as error:
+                if error.errno != errno.ENODATA:
+                    return False
+            else:
+                return False
+        return True
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
+def _access_ok(fd, info, uid, *, directory, systemd_path):
+    # Preserve the original owner-only policy. The ACL form is allowed
+    # only for the fixed service credential directory, never arbitrary files.
+    return (_mode_ok(info, uid, directory=directory)
+            or (systemd_path and _systemd_acl_ok(fd, info, uid, directory=directory)))
+
+
 def _read_credential(directory, uid, *, name=CREDENTIAL_ID):
-    """Use descriptor-relative open, do not follow symlinks or accept broad ACL mode."""
+    """Descriptor-relative access; only owner-only or exact systemd UID ACL."""
     if name not in (CREDENTIAL_ID, IDENTITY_PERMIT_ID):
         raise _blocked()
     dfd = fd = None
+    systemd_path = os.fspath(directory) == CREDENTIAL_DIR
     try:
         dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        if not _mode_ok(os.fstat(dfd), uid, directory=True):
+        dir_before = os.fstat(dfd)
+        if not _access_ok(dfd, dir_before, uid, directory=True, systemd_path=systemd_path):
             raise _blocked()
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
                      | os.O_NONBLOCK, dir_fd=dfd)
         before = os.fstat(fd)
-        if not _mode_ok(before, uid, directory=False) or not 0 < before.st_size <= _MAX_CREDENTIAL:
+        if (not _access_ok(fd, before, uid, directory=False, systemd_path=systemd_path)
+                or not 0 < before.st_size <= _MAX_CREDENTIAL):
             raise _blocked()
         with os.fdopen(fd, "rb", closefd=False) as stream:
             content = stream.read(_MAX_CREDENTIAL + 1)
         after = os.fstat(fd)
-        if (len(content) != before.st_size
+        dir_after = os.fstat(dfd)
+        if (not _access_ok(fd, after, uid, directory=False, systemd_path=systemd_path)
+                or not _access_ok(dfd, dir_after, uid, directory=True, systemd_path=systemd_path)
+                or dir_before.st_ctime_ns != dir_after.st_ctime_ns
+                or len(content) != before.st_size
                 or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
                 != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
             raise _blocked()
