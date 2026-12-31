@@ -308,5 +308,151 @@ class IncomingPixTest(unittest.IsolatedAsyncioTestCase):
                     "PRODUCAO",True,True),payer_email="member@example.invalid")
 
 
+    async def test_authenticated_ci_http_member_receivables(self):
+        from datetime import timedelta
+        from contextlib import asynccontextmanager
+        from pathlib import Path
+        from fastapi import FastAPI
+        from backend.app import dependencies as deps
+        from backend.app.security import hash_token
+        from backend.app.r105c429_http_receivables import BoundCiReceivable, create_ci_receivables_router
+        from backend.app.r105c410_locked_posting import LockedAccount, LockedReceivable, prepare_locked_posting
+
+        user,sid,foreign=UUID(int=7),UUID(int=8),UUID(int=9)
+        auth_calls=[]
+        resolver_calls=[]
+        now=lambda: datetime.now(timezone.utc)
+        auth_row=dict(user_id=user,verified_session_id=sid,active_role="TENANT_MEMBER",active_tenant_id=T,
+            expires_at=now()+timedelta(minutes=10),revoked_at=None,email="synthetic@example.invalid",
+            full_name="Synthetic",is_master=False,status="ACTIVE")
+        class Connection:
+            @asynccontextmanager
+            async def transaction(self):
+                yield
+            async def fetchrow(self,sql,digest):
+                auth_calls.append("hash")
+                assert "s.token_hash=$1" in sql
+                if digest!=hash_token("synthetic-ci-token"):
+                    return None
+                return dict(auth_row)
+            async def fetch(self,sql,token):
+                assert token=="synthetic-ci-token" and "auth_active_memberships" in sql
+                return [dict(tenant_id=auth_row["active_tenant_id"],role=auth_row["active_role"])]
+            async def fetchval(self,sql,token):
+                assert token=="synthetic-ci-token" and "auth_refresh_session" in sql
+                return now()+timedelta(minutes=10)
+            async def close(self):
+                auth_calls.append("close")
+        async def connect():
+            return Connection()
+
+        payload=None
+        async def read_snapshot():
+            return (payload,)
+        bound=BoundCiReceivable(user,sid,self.scope,self.obligation,self.candidate)
+        async def resolver(**keys):
+            resolver_calls.append(keys)
+            return bound  # Deliberately careless resolver; HTTP independently checks scope.
+        assert 'r105c429_http_receivables' not in (Path(__file__).resolve().parents[1]/'app'/'main.py').read_text()
+        app=FastAPI()
+        app.include_router(create_ci_receivables_router(resolver))
+        url=f"/__ci/tenants/{T}/receivables/CONTRIBUTION/{O}"
+        suffix=f"?cycle_id={C}"
+        headers={"Authorization":"Bearer synthetic-ci-token"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://ci.invalid") as client:
+            with patch.object(deps,"connect_auth_runtime",connect):
+                with patch.dict(os.environ,{"ENVIRONMENT":"staging"}):
+                    self.assertEqual((await client.get(url+"/quote"+suffix,headers=headers)).status_code,503)
+                self.assertEqual(auth_calls,[])
+                self.assertEqual((await client.get(url+"/quote"+suffix)).status_code,401)
+                self.assertEqual((await client.get(url+"/quote"+suffix,headers={"Cookie":"frc_session=synthetic-ci-token"})).status_code,401)
+                self.assertEqual((await client.get(url+"/quote"+suffix,headers={"Authorization":"Bearer wrong"})).status_code,401)
+                self.assertEqual((await client.get(url+"/quote"+suffix,headers=[
+                    ("Authorization","Bearer synthetic-ci-token"),("Authorization","Bearer wrong")])).status_code,401)
+                auth_row["revoked_at"]=now()
+                self.assertEqual((await client.get(url+"/quote"+suffix,headers=headers)).status_code,401)
+                auth_row["revoked_at"]=None
+                auth_row["active_role"]="TENANT_ADMIN"
+                self.assertEqual((await client.get(url+"/quote"+suffix,headers=headers)).status_code,403)
+                auth_row["active_role"]="TENANT_MEMBER"
+                self.assertEqual((await client.get(url.replace(str(T),str(OTHER),1)+"/quote"+suffix,headers=headers)).status_code,403)
+                auth_row["verified_session_id"]=None
+                self.assertEqual((await client.get(url+"/quote"+suffix,headers=headers)).status_code,401)
+                auth_row["verified_session_id"]=sid
+                self.assertEqual(resolver_calls,[])
+                auth_row["user_id"]=foreign
+                self.assertEqual((await client.get(url+"/quote"+suffix,headers=headers)).status_code,404)
+                auth_row["user_id"]=user
+                self.assertEqual((await client.get(url+"/quote?cycle_id="+str(OTHER),headers=headers)).status_code,404)
+                self.assertEqual((await client.get(url+"/quote"+suffix+"&member_id="+str(M),headers=headers)).status_code,422)
+                self.assertEqual((await client.post(url+"/checkout"+suffix,headers=headers,json={"amount_cents":1})).status_code,422)
+                self.assertEqual(self.posts,0)
+                q=await client.get(url+"/quote"+suffix,headers=headers)
+                self.assertEqual(q.status_code,200)
+                self.assertEqual(q.headers["cache-control"],"no-store")
+                self.assertEqual(q.json()["open_cents"],15000)
+                self.assertIs(q.json()["pix_payable"],False)
+                self.assertEqual(resolver_calls[-1]["user_id"],user)
+                self.assertEqual(resolver_calls[-1]["session_id"],sid)
+                self.assertEqual((await client.get(url+"/history"+suffix,headers=headers)).status_code,404)
+                first=await client.post(url+"/checkout"+suffix,headers=headers)
+                again=await client.post(url+"/checkout"+suffix,headers=headers)
+                self.assertEqual(first.status_code,200)
+                self.assertEqual(first.json(),again.json())
+                self.assertEqual(self.posts,1)
+                self.assertEqual(first.json()["synthetic_qr_text"],"SYNTHETIC-CI-NONPAYABLE")
+                self.assertNotIn("qr_code",first.json())
+                self.assertIs(first.json()["production_authorized"],False)
+
+                # Same real plan algorithm as the PG18 commit harness, with a mock read port.
+                self.paid=True
+                cmd=self.command()
+                checkout=await self.journal.lookup_checkout(cmd.operation_id)
+                report=await self.candidate.get(command=cmd,order_id=checkout.order_id)
+                st=replace(self.statement(),fee_cents=0,net_cents=15000)
+                accounts=(LockedAccount(UUID(int=10),T,"1.1.1","ASSET"),
+                          LockedAccount(UUID(int=11),T,"2.1.1","EQUITY"))
+                plan=prepare_locked_posting(command=cmd,locked=LockedReceivable(cmd,checkout,
+                    "AGUARDANDO_PROVEDOR",(),False,False,accounts),report=report,statement=st)
+                bound=replace(bound,operations=((cmd,plan),),read_snapshot=read_snapshot)
+                pending=await client.get(url+"/history"+suffix,headers=headers)
+                self.assertEqual(pending.status_code,200)
+                self.assertEqual(pending.json()["receipts"],[])
+                j=plan.journal
+                payload=dict(result="REPLAY",tenant_id=str(T),operation_id=cmd.operation_id,
+                    obligation_id=str(O),order_id=j.order_id,payment_id=j.payment_id,
+                    statement_reference=j.bank_statement_reference,statement_hash=j.source_hash,
+                    journal_reference=j.journal_reference,gross_cents=15000,fee_cents=0,net_cents=15000,
+                    receipt_id=str(UUID(int=12)),ledger_id=str(UUID(int=13)))
+                self.assertEqual((await client.get(url+"/history"+suffix,headers=headers)).status_code,503)
+                self.assertEqual((await client.post(url+"/checkout"+suffix,headers=headers)).status_code,503)
+                bound=replace(bound,obligation=replace(self.obligation,already_paid_cents=15000))
+                settled=await client.get(url+"/history"+suffix,headers=headers)
+                self.assertEqual(settled.status_code,200)
+                self.assertEqual(settled.json()["status"],"QUITADA")
+                self.assertEqual(settled.json()["remaining_cents"],0)
+                self.assertEqual(settled.json()["receipts"][0]["capital_cents"],15000)
+                self.assertEqual((await client.post(url+"/checkout"+suffix,headers=headers)).status_code,409)
+                self.assertEqual(self.posts,1)
+                self.assertEqual((await client.post(url+"/payout"+suffix,headers=headers)).status_code,404)
+                # Same HTTP authorizer, distinct loan/cycle/obligation branch.
+                self.scope=replace(self.scope,kind=ObligationKind.LOAN_INSTALLMENT,loan_id=L)
+                self.obligation=replace(self.obligation,kind=ObligationKind.LOAN_INSTALLMENT,loan_id=L)
+                self.journal=Journal()
+                self.candidate=self.make()
+                self.paid=False
+                bound=BoundCiReceivable(user,sid,self.scope,self.obligation,self.candidate)
+                loan_url=url.replace("CONTRIBUTION","LOAN_INSTALLMENT")
+                loan_suffix=suffix+"&loan_id="+str(L)
+                self.assertEqual((await client.get(loan_url+"/quote"+suffix,headers=headers)).status_code,422)
+                self.assertEqual((await client.get(loan_url+"/quote"+suffix+"&loan_id="+str(OTHER),headers=headers)).status_code,404)
+                loan_quote=await client.get(loan_url+"/quote"+loan_suffix,headers=headers)
+                self.assertEqual(loan_quote.status_code,200)
+                self.assertEqual(loan_quote.json()["obligation_kind"],"LOAN_INSTALLMENT")
+                self.assertEqual((await client.post(loan_url+"/checkout"+loan_suffix,headers=headers)).status_code,200)
+                self.assertEqual(self.posts,2)
+        print("R105C429_AUTHENTICATED_CI_HTTP=PASS")
+
+
 if __name__=="__main__":
     unittest.main()

@@ -65,3 +65,10 @@ const contribution={...full,...contributionScope,receipts:[capital]};
 assert.equal(parseCiMemberReceipts(contribution,contributionScope).receipts[0].capital_cents,15000);
 assert.throws(()=>parseCiMemberReceipts({...contribution,receipts:[{...capital,capital_cents:14700}]},contributionScope));
 console.log('R105C427_ANDROID_MEMBER_RECEIPT_HISTORY=PASS');
+
+const httpCiCheckout={source:'SYNTHETIC_CI_ONLY',production_authorized:false,
+  operation_id:'P_'+'f'.repeat(32),amount_cents:15000,synthetic_qr_text:'SYNTHETIC-CI-NONPAYABLE',
+  payable:false,bank_reconciled:false,ledger_written:false};
+assert.throws(()=>parseProviderPixCheckout(httpCiCheckout));
+assert.throws(()=>parseFinancialReceipt(httpCiCheckout,httpCiCheckout.operation_id));
+console.log('R105C429_ANDROID_CI_HTTP_NONPAYABLE=PASS');
