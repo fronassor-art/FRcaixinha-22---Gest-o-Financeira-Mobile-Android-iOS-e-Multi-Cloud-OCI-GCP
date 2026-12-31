@@ -3,7 +3,7 @@
 A prévia não é boleto, cobrança, prova de pagamento ou cálculo de restituição.
 Parcela de empréstimo SOLICITADO/APROVADO/RESERVADO nunca é dívida.
 """
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from ..v23_member_obligations_read import read_member_obligations
+from ..v23_member_obligations_read import read_member_obligations, read_registered_receivable
 from .product_v23 import PrivateProductRoute
 from ..dependencies import bearer_token
 from ..dependencies import (
@@ -281,4 +281,55 @@ async def get_admin_member_obligations(
         tenant=tenant_id, year=year, as_of=target,
         session=session, selected_cycle=cycle_id,
         selected_member=membership_id,
+    )
+
+
+@router.get("/me/receivables/{kind}/{obligation_id}/position")
+async def get_my_registered_receivable(
+    tenant_id: UUID, year: int, kind: str, obligation_id: UUID,
+    request: Request, session: AuthenticatedSession = Depends(get_current_session),
+):
+    """Read one own obligation with no financial operation or provider call."""
+    from ..m40810_bearer_input_guard import BearerInputBlocked, strict_bearer_candidate
+
+    target = datetime.now(BELEM).date()
+    _check(tenant_id, year, target, session, role="TENANT_MEMBER")
+    try:
+        strict_bearer_candidate(request.headers.getlist("authorization"), None)
+        now = datetime.now(timezone.utc)
+        sid = UUID(session.verified_session_id)
+        if (not sid.int or str(sid) != session.verified_session_id
+                or session.verification_source != "POSTGRES_TOKEN_HASH_REFRESH"
+                or not isinstance(session.verified_session_at, datetime)
+                or not isinstance(session.verified_session_expires_at, datetime)
+                or session.verified_session_at.utcoffset() is None
+                or session.verified_session_expires_at.utcoffset() is None
+                or not session.verified_session_at <= now < session.verified_session_expires_at):
+            raise ValueError()
+    except (BearerInputBlocked, ValueError, TypeError, AttributeError):
+        raise HTTPException(401, "Sessao Bearer nao comprovada.") from None
+
+    expected = {"cycle_id"}
+    if kind == "LOAN_INSTALLMENT":
+        expected.add("loan_id")
+    elif kind != "CONTRIBUTION":
+        raise HTTPException(422, "Tipo de obrigacao invalido.")
+    params = request.query_params.multi_items()
+    if (len(params) != len(expected) or {key for key, _ in params} != expected
+            or await request.body()):
+        raise HTTPException(422, "Parametros invalidos.")
+    try:
+        cycle_id = UUID(request.query_params["cycle_id"])
+        loan_id = UUID(request.query_params["loan_id"]) if "loan_id" in expected else None
+        if (not tenant_id.int or not obligation_id.int or not cycle_id.int
+                or str(cycle_id) != request.query_params["cycle_id"]
+                or (loan_id is not None and (not loan_id.int
+                    or str(loan_id) != request.query_params["loan_id"]))):
+            raise ValueError()
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(422, "Identificador invalido.") from None
+    return await read_registered_receivable(
+        token=bearer_token(request), tenant=tenant_id, year=year, as_of=target,
+        session=session, cycle_id=cycle_id, kind=kind,
+        obligation_id=obligation_id, loan_id=loan_id,
     )

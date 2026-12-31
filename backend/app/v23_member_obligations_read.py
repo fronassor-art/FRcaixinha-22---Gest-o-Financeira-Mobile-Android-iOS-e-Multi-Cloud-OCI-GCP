@@ -194,12 +194,12 @@ def decode_projection(
         _invalid()
 
 
-async def read_member_obligations(
+async def _read_projection(
     *, token, tenant, year, as_of, session,
     selected_cycle=None, selected_member=None,
 ):
-    """Reuse the original financial algorithm with attested SQL."""
-    from .routers.member_obligations import _check, _build_report
+    """Use the existing single attested, read-only SQL transaction."""
+    from .routers.member_obligations import _check
     from .v23_transaction import V23ReadTransaction
     from .routers.product_v23 import call
 
@@ -218,7 +218,7 @@ async def read_member_obligations(
     if row is None or set(row.keys()) != {"payload"}:
         _invalid()
 
-    cycle, member, cycle_start, cycle_end, contributions, loans, installments = decode_projection(
+    return decode_projection(
         row["payload"],
         tenant=tenant,
         user=UUID(session.user_id),
@@ -227,8 +227,102 @@ async def read_member_obligations(
         selected_cycle=selected_cycle,
         selected_member=selected_member,
     )
+
+
+async def read_member_obligations(
+    *, token, tenant, year, as_of, session,
+    selected_cycle=None, selected_member=None,
+):
+    """Reuse the original financial algorithm with attested SQL."""
+    from .routers.member_obligations import _build_report
+
+    cycle, member, start, end, contributions, loans, installments = await _read_projection(
+        token=token, tenant=tenant, year=year, as_of=as_of, session=session,
+        selected_cycle=selected_cycle, selected_member=selected_member,
+    )
     return _build_report(
         tenant, cycle, member, year, as_of, session,
-        contributions, loans, installments,
-        cycle_start, cycle_end,
+        contributions, loans, installments, start, end,
+    )
+
+
+def project_registered_receivable(
+    projection, *, tenant, year, as_of, session, kind, obligation_id, loan_id=None,
+):
+    """One registered obligation, not a quote or bank reconciliation."""
+    from .routers.member_obligations import _build_report, _cents
+    from .member_obligation_audit import DRAFT_LOAN
+
+    cycle, member, start, end, contributions, loans, installments = projection
+    if session.role != "TENANT_MEMBER":
+        raise HTTPException(403, "Perfil sem permissao.")
+    # Reject inconsistency anywhere in the selected member's snapshot, not just
+    # the target row. This uses the existing contractual financial algorithm.
+    _build_report(tenant, cycle, member, year, as_of, session,
+                  contributions, loans, installments, start, end)
+
+    principal_open = interest_open = mora_recorded = fine_recorded = None
+    installment_number = competence = older_open = None
+    if kind == "CONTRIBUTION" and loan_id is None:
+        row = next((r for r in contributions if r["id"] == obligation_id), None)
+        if row is None:
+            raise HTTPException(404, "Obrigacao inacessivel.")
+        due, paid = _cents(row["amount_due"]), _cents(row["amount_paid"])
+        status, competence = row["payment_status"], row["competence"]
+    elif kind == "LOAN_INSTALLMENT" and loan_id is not None:
+        row = next((r for r in installments if r["id"] == obligation_id
+                    and r["loan_id"] == loan_id), None)
+        loan = next((r for r in loans if r["id"] == loan_id), None)
+        if row is None or loan is None or loan["status"] in DRAFT_LOAN:
+            raise HTTPException(404, "Obrigacao inacessivel.")
+        due = _cents(row["total_due"])
+        paid = _cents(row["paid_principal"]) + _cents(row["paid_interest"])
+        principal_open = _cents(row["principal_due"] - row["paid_principal"])
+        interest_open = _cents(row["interest_due"] - row["paid_interest"])
+        mora_recorded, fine_recorded = _cents(row["paid_mora"]), _cents(row["paid_fine"])
+        status, installment_number = row["status"], row["installment_number"]
+        older_open = any(r["loan_id"] == loan_id
+                         and r["installment_number"] < installment_number
+                         and r["total_due"] > r["paid_principal"] + r["paid_interest"]
+                         for r in installments)
+    else:
+        raise HTTPException(422, "Tipo ou vinculo invalido.")
+    return {
+        "source": "POSTGRESQL_RLS_REGISTERED_NOT_BANK_RECONCILED",
+        "tenant_id": str(tenant), "cycle_id": str(cycle),
+        "membership_id": str(member), "cycle_year": year,
+        "obligation_kind": kind, "obligation_id": str(obligation_id),
+        "loan_id": str(loan_id) if loan_id is not None else None,
+        "competence": competence, "installment_number": installment_number,
+        "due_date": row["due_date"].isoformat(), "as_of": as_of.isoformat(),
+        "registered_status": status,
+        "base_due_cents": due, "base_paid_recorded_cents": paid,
+        "base_open_cents": due - paid,
+        "principal_open_cents": principal_open, "interest_open_cents": interest_open,
+        "paid_mora_recorded_cents": mora_recorded, "paid_fine_recorded_cents": fine_recorded,
+        "older_installment_open": older_open,
+        "bank_reconciled": False, "pix_payable": False,
+        "production_authorized": False, "payment_evidence_verified": False,
+        "unverified": ["CURRENT_CYCLE_STATE", "CURRENT_CONTRACT_POLICY",
+                       "PSP_SETTLEMENT_AND_FINANCIAL_RELEASE"],
+    }
+
+
+async def read_registered_receivable(
+    *, token, tenant, year, as_of, session, cycle_id, kind, obligation_id, loan_id,
+):
+    if session.role != "TENANT_MEMBER":
+        raise HTTPException(403, "Perfil sem permissao.")
+    if (type(cycle_id) is not UUID or not cycle_id.int
+            or type(obligation_id) is not UUID or not obligation_id.int
+            or not ((kind == "CONTRIBUTION" and loan_id is None)
+                    or (kind == "LOAN_INSTALLMENT" and type(loan_id) is UUID and loan_id.int))):
+        raise HTTPException(422, "Tipo ou vinculo invalido.")
+    projection = await _read_projection(
+        token=token, tenant=tenant, year=year, as_of=as_of, session=session,
+        selected_cycle=cycle_id,
+    )
+    return project_registered_receivable(
+        projection, tenant=tenant, year=year, as_of=as_of, session=session,
+        kind=kind, obligation_id=obligation_id, loan_id=loan_id,
     )

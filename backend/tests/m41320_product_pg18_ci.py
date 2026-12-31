@@ -1874,6 +1874,25 @@ async def main():
                     assert c216_result.closing_authorized is False
                     assert c216_result.profit_eligible is None
 
+                    if c216_role == "TENANT_MEMBER":
+                        from app.v23_member_obligations_read import project_registered_receivable
+                        c431_row = c216_contrib[0]
+                        c431_position = project_registered_receivable(
+                            (c216_cycle, c216_membership, c216_start, c216_end,
+                             c216_contrib, c216_loans, c216_installments),
+                            tenant=t, year=2026, as_of=date(2027, 2, 1),
+                            session=c216_session, kind="CONTRIBUTION",
+                            obligation_id=c431_row["id"],
+                        )
+                        assert c431_position["membership_id"] == str(ma)
+                        assert c431_position["base_due_cents"] == int(c431_row["amount_due"] * 100)
+                        assert c431_position["base_open_cents"] == int(
+                            (c431_row["amount_due"] - c431_row["amount_paid"]) * 100
+                        )
+                        assert c431_position["pix_payable"] is False
+                        assert c431_position["bank_reconciled"] is False
+                        print("R105C431_PG18_REGISTERED_POSITION=PASS")
+
                     c216_reports.append(
                         c216_result.model_dump(
                             exclude={"scope"}
