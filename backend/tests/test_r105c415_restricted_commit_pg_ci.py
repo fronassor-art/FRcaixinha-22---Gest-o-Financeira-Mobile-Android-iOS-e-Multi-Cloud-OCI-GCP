@@ -22,6 +22,7 @@ from app.mp_orders_settlement import AuthenticatedSettlementRow
 from app.pix_automation_contract import FinancialOperationBlocked, ObligationKind, PaymentObligation, build_pix_command
 from app.r105c410_locked_posting import LockedAccount, LockedReceivable, prepare_locked_posting
 from app.r105c415_commit_ack import verify_synthetic_commit_ack
+from app.r105c417_durable_receipt import confirm_durable_ci_receipt
 
 TENANT = UUID("ffffffff-0000-4000-8000-000000000011")
 AT = datetime(2027, 9, 10, tzinfo=timezone.utc)
@@ -137,6 +138,68 @@ BEGIN
 END $fn$;
 REVOKE ALL ON FUNCTION public.r105c415_ci_post(uuid,varchar,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.r105c415_ci_post(uuid,varchar,text) TO frcaixinha_mp_financial_worker;
+
+CREATE FUNCTION public.r105c417_ci_read(p_tenant uuid,p_op varchar,p_token text)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path=pg_catalog,public,pg_temp AS $fn$
+DECLARE
+  t public.r105c415_ci_ticket%ROWTYPE;
+  cash uuid; capital uuid;
+BEGIN
+  IF current_database()<>'frcaixinha_staging' OR session_user<>'frcaixinha_mp_financial_worker'
+     OR current_setting('transaction_read_only')<>'on'
+     OR p_tenant IS DISTINCT FROM 'ffffffff-0000-4000-8000-000000000011'::uuid
+     OR p_token IS NULL OR length(p_token)<>64 OR p_token ~ '[^0-9a-f]' THEN
+    RAISE EXCEPTION 'R105C417 read scope denied';
+  END IF;
+  SELECT * INTO t FROM public.r105c415_ci_ticket WHERE op=p_op;
+  IF NOT FOUND OR t.tenant IS DISTINCT FROM p_tenant
+     OR t.token_hash IS DISTINCT FROM sha256(convert_to(p_token,'UTF8')) THEN
+    RAISE EXCEPTION 'R105C417 read ticket denied';
+  END IF;
+  IF NOT t.consumed THEN RETURN NULL; END IF;
+  SELECT id INTO STRICT cash FROM public.ledger_accounts
+    WHERE tenant_id=t.tenant AND account_code='1.1.1' AND account_type='ASSET';
+  SELECT id INTO STRICT capital FROM public.ledger_accounts
+    WHERE tenant_id=t.tenant AND account_code='2.1.1' AND account_type='EQUITY';
+  -- Independent snapshot: do not invoke or reuse the writer.
+  IF NOT EXISTS(SELECT 1 FROM public.mp_pix_receipts_staging r
+    JOIN public.mp_pix_settlement_evidence_staging e ON e.operation_id=r.operation_id
+    JOIN public.ledger_transactions j ON j.id=r.ledger_transaction_id
+    JOIN public.contributions c ON c.id=r.obligation_id
+    JOIN public.mp_pix_collection_operations_staging p ON p.operation_id=r.operation_id
+    WHERE r.id=t.receipt_id AND r.tenant_id=t.tenant AND r.membership_id=t.member
+      AND r.operation_id=t.op AND r.obligation_id=t.obligation AND r.provider_order_id=t.order_id
+      AND r.provider_payment_id=t.payment_id AND r.statement_reference=t.statement_ref
+      AND r.amount_cents=t.cents AND r.ledger_transaction_id=t.ledger_id AND r.paid_at=t.settled_at
+      AND e.id=t.evidence_id AND e.tenant_id=t.tenant AND e.collector_id=t.collector
+      AND e.provider_payment_id=t.payment_id AND e.external_reference=t.external_ref
+      AND e.gross_cents=t.cents AND e.net_cents=t.cents AND e.fee_cents=0
+      AND e.statement_reference=t.statement_ref AND e.statement_external_evidence_hash=t.statement_hash
+      AND e.provider_read_verified AND e.independent_settlement_verified AND e.confirmed_at=t.settled_at
+      AND j.tenant_id=t.tenant AND j.reference_id=t.journal_ref
+      AND c.tenant_id=t.tenant AND c.amount_paid=t.cents::numeric/100 AND c.payment_status='QUITADA'
+      AND p.status='LIQUIDADO_CONCILIADO' AND p.tenant_id=t.tenant AND p.cycle_id=t.cycle
+      AND p.membership_id=t.member AND p.obligation_id=t.obligation AND p.expected_collector_id=t.collector
+      AND p.provider_order_id=t.order_id AND p.provider_payment_id=t.payment_id AND p.amount_cents=t.cents
+      AND p.external_reference=t.external_ref AND p.terms_version=t.terms AND p.environment='HOMOLOGACAO'
+      AND p.obligation_kind='CONTRIBUTION' AND p.loan_id IS NULL
+      AND c.cycle_id=t.cycle AND c.membership_id=t.member AND c.amount_due=t.cents::numeric/100
+      AND c.paid_at=t.settled_at AND j.transaction_date=t.settled_at)
+   OR (SELECT count(*) FROM public.ledger_entries WHERE transaction_id=t.ledger_id)<>2
+   OR NOT EXISTS(SELECT 1 FROM public.ledger_entries WHERE transaction_id=t.ledger_id AND tenant_id=t.tenant
+                 AND account_id=cash AND entry_type='DR' AND amount_cents=t.cents)
+   OR NOT EXISTS(SELECT 1 FROM public.ledger_entries WHERE transaction_id=t.ledger_id AND tenant_id=t.tenant
+                 AND account_id=capital AND entry_type='CR' AND amount_cents=t.cents) THEN
+    RAISE EXCEPTION 'R105C417 readback denied';
+  END IF;
+  RETURN jsonb_build_object('result','REPLAY','tenant_id',t.tenant,'operation_id',t.op,
+   'obligation_id',t.obligation,'order_id',t.order_id,'payment_id',t.payment_id,
+   'statement_reference',t.statement_ref,'statement_hash',t.statement_hash,'journal_reference',t.journal_ref,
+   'gross_cents',t.cents,'fee_cents',0,'net_cents',t.cents,'receipt_id',t.receipt_id,'ledger_id',t.ledger_id);
+END $fn$;
+REVOKE ALL ON FUNCTION public.r105c417_ci_read(uuid,varchar,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.r105c417_ci_read(uuid,varchar,text) TO frcaixinha_mp_financial_worker;
 """
 
 
@@ -193,6 +256,33 @@ async def test_restricted_commit_lost_ack_and_replay():
                 checkout.payment_id,ob.terms_version,sha256(token.encode()).digest(),st.statement_reference,
                 st.statement_source_hash,plan.journal_reference,AT,receipt,ledger,evidence)
         call="SELECT public.r105c415_ci_post($1,$2,$3)"
+        read_call="SELECT public.r105c417_ci_read($1,$2,$3)"
+        async def read_committed():
+            # A different physical session is required during the in-flight trial.
+            # The read-only transaction cannot call a path that consumes a ticket.
+            async with pool.acquire() as reader:
+                async with reader.transaction(readonly=True):
+                    assert await reader.fetchval("SHOW transaction_read_only")=="on"
+                    raw = await reader.fetchval(read_call,TENANT,cmd.operation_id,token)
+                    return None if raw is None else json.loads(raw)
+        assert await confirm_durable_ci_receipt(plan,read_committed) is None
+        assert not await admin.fetchval("SELECT has_function_privilege('frcaixinha_mp_webhook_ingest',"
+            "'public.r105c417_ci_read(uuid,character varying,text)','EXECUTE')")
+        async with pool.acquire() as c:
+            with pytest.raises(asyncpg.RaiseError):
+                await c.fetchval(read_call,TENANT,cmd.operation_id,token)
+            with pytest.raises(asyncpg.ReadOnlySQLTransactionError):
+                async with c.transaction(readonly=True):
+                    await c.fetchval(call,TENANT,cmd.operation_id,token)
+            async with c.transaction(readonly=True):
+                # Separate transactions for errors (PG aborts a failed transaction).
+                assert await c.fetchval(read_call,TENANT,cmd.operation_id,token) is None
+            with pytest.raises(asyncpg.RaiseError):
+                async with c.transaction(readonly=True):
+                    await c.fetchval(read_call,TENANT,cmd.operation_id,"0"*64)
+            with pytest.raises(asyncpg.RaiseError):
+                async with c.transaction(readonly=True):
+                    await c.fetchval(read_call,uuid4(),cmd.operation_id,token)
         assert not await admin.fetchval("SELECT has_function_privilege('frcaixinha_mp_webhook_ingest',"
             "'public.r105c415_ci_post(uuid,character varying,text)','EXECUTE')")
         with pytest.raises(asyncpg.RaiseError):
@@ -213,10 +303,14 @@ async def test_restricted_commit_lost_ack_and_replay():
                 async with c.transaction():
                     ack=verify_synthetic_commit_ack(plan,json.loads(await c.fetchval(call,TENANT,cmd.operation_id,token)))
                     assert ack.result=="POSTED"
+                    # PostgreSQL MVCC: another session cannot see uncommitted
+                    # ticket consumption or receipts, even with valid token.
+                    assert await confirm_durable_ci_receipt(plan,read_committed,provisional=ack) is None
                     raise RuntimeError("synthetic rollback")
         assert not await admin.fetchval("SELECT consumed FROM public.r105c415_ci_ticket WHERE op=$1",cmd.operation_id)
         assert not await admin.fetchval("SELECT EXISTS(SELECT 1 FROM public.ledger_transactions WHERE id=$1)",ledger)
         assert await admin.fetchval("SELECT amount_paid FROM public.contributions WHERE id=$1",obligation)==0
+        assert await confirm_durable_ci_receipt(plan,read_committed) is None
         async def execute():
             async with pool.acquire() as c:
                 async with c.transaction():
@@ -227,6 +321,19 @@ async def test_restricted_commit_lost_ack_and_replay():
         results=await asyncio.gather(execute(),execute())
         assert sorted(x.result for x in results)==["POSTED","REPLAY"]
         assert all(x.receipt_id==receipt and x.ledger_id==ledger and not x.production_authorized for x in results)
+        durable=await confirm_durable_ci_receipt(plan,read_committed,provisional=results[0])
+        assert durable.receipt_id==receipt and durable.ledger_id==ledger
+        assert durable.synthetic_ci_only and not durable.production_authorized
+        async def wrong_identity():
+            raw=await read_committed()
+            return dict(raw,receipt_id=str(uuid4()))
+        with pytest.raises(FinancialOperationBlocked):
+            await confirm_durable_ci_receipt(plan,wrong_identity,provisional=results[0])
+        async def forged_write_ack():
+            raw=await read_committed()
+            return dict(raw,result="POSTED")
+        with pytest.raises(FinancialOperationBlocked):
+            await confirm_durable_ci_receipt(plan,forged_write_ack)
         # Discard initial results (lost response model); reconnect and read back.
         async with pool.acquire() as c:
             raw=await c.fetchval(call,TENANT,cmd.operation_id,token)
@@ -246,6 +353,12 @@ async def test_restricted_commit_lost_ack_and_replay():
         async with pool.acquire() as c:
             with pytest.raises(asyncpg.InsufficientPrivilegeError):
                 await c.fetchval(call,TENANT,cmd.operation_id,token)
+        # Recover lost response without any write permission or provisional ACK.
+        recovered=await confirm_durable_ci_receipt(plan,read_committed)
+        assert recovered==durable
+        await admin.execute("REVOKE EXECUTE ON FUNCTION public.r105c417_ci_read(uuid,varchar,text) FROM frcaixinha_mp_financial_worker")
+        with pytest.raises(asyncpg.InsufficientPrivilegeError):
+            await confirm_durable_ci_receipt(plan,read_committed)
     finally:
         await pool.close()
         await admin.close()
