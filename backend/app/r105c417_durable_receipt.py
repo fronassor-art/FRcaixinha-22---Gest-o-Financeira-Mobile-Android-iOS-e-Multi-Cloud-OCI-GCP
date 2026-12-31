@@ -20,6 +20,8 @@ class DurableCiReceipt:
     receipt_id: UUID
     ledger_id: UUID
     gross_cents: int
+    fee_cents: int
+    net_cents: int
     synthetic_ci_only: bool = True
     production_authorized: bool = False
 
@@ -59,4 +61,5 @@ async def confirm_durable_ci_receipt(
     ) != (provisional.receipt_id, provisional.ledger_id):
         raise FinancialOperationBlocked("Identidade persistida diverge do ACK provisório")
     return DurableCiReceipt(observed.operation_id, observed.tenant_id,
-                            observed.receipt_id, observed.ledger_id, observed.gross_cents)
+                            observed.receipt_id, observed.ledger_id, observed.gross_cents,
+                            plan.fee_cents, plan.net_cents)

@@ -969,6 +969,7 @@ PYTHONPATH=backend python -m pytest -q --asyncio-mode=auto \
   backend/tests/test_r105c415_restricted_commit_pg_ci.py
 echo "R105C415_RESTRICTED_COMMIT_REPLAY_PG18=PASS"
 echo "R105C417_DURABLE_READBACK_PG18=PASS"
+echo "R105C419_RESTRICTED_FEE_COMMIT_AND_INSTALLMENT_ROLLBACK_PG18=PASS"
     ;;
   16[0-9][0-9][0-9][0-9]) echo "R105C415_DEFERRED_TO_PG18" ;;
   *) exit 1 ;;

@@ -213,8 +213,12 @@ async def test_real_tables_lock_balanced_receipt_rollback(fee):
 
 
 @pytest.mark.asyncio
-async def test_real_installment_partial_receipt_and_loan_payment_rollback():
+@pytest.mark.parametrize('gross', [10000, 15000])
+async def test_real_installment_partial_receipt_and_loan_payment_rollback(gross):
     """Only synthetic fixtures inside one rollback-only transaction."""
+    remaining=15000-gross
+    new_status="PARCIAL" if remaining else "QUITADA"
+    payment_type="PARCIAL" if remaining else "REGULAR"
     c = await asyncpg.connect(_dsn())
     try:
         await _identity(c)
@@ -230,11 +234,18 @@ async def test_real_installment_partial_receipt_and_loan_payment_rollback():
                             "VALUES($1,$2,$3,150)",policy,TENANT,cycle)
             await c.execute("INSERT INTO public.loans(id,tenant_id,cycle_id,borrower_membership_id,policy_id,"
                             "principal,monthly_rate,term_months,monthly_payment,last_payment,total_interest,status,disbursed_at)"
-                            "VALUES($1,$2,$3,$4,$5,130,0.1538,1,150,150,20,'DESEMBOLSADO',$6)",
-                            loan,TENANT,cycle,member,policy,AT)
+                            "VALUES($1,$2,$3,$4,$5,$6,0.1538,$7,150,150,$8,'DESEMBOLSADO',$9)",
+                            loan,TENANT,cycle,member,policy,130 if remaining else 260,
+                            1 if remaining else 2,20 if remaining else 40,AT)
             await c.execute("INSERT INTO public.loan_installments(id,tenant_id,loan_id,installment_number,due_date,"
                             "principal_due,interest_due,total_due) VALUES($1,$2,$3,1,$4,130,20,150)",
                             installment,TENANT,loan,AT.date())
+            # Full first installment is not a full loan settlement: second stays open.
+            second=uuid4() if not remaining else None
+            if second:
+                await c.execute("INSERT INTO public.loan_installments(id,tenant_id,loan_id,installment_number,due_date,"
+                                "principal_due,interest_due,total_due) VALUES($1,$2,$3,2,$4,130,20,150)",
+                                second,TENANT,loan,AT.date().replace(month=2))
             row = await c.fetchrow("SELECT i.*,l.borrower_membership_id,l.cycle_id,l.status AS loan_status "
                 "FROM public.loan_installments i JOIN public.loans l ON l.id=i.loan_id "
                 "WHERE i.id=$1 AND i.tenant_id=$2 AND l.tenant_id=$2 FOR UPDATE OF i,l",installment,TENANT)
@@ -245,7 +256,7 @@ async def test_real_installment_partial_receipt_and_loan_payment_rollback():
                 int((row["principal_due"]-row["paid_principal"])*100))
             ob = PaymentObligation(TENANT,cycle,member,installment,ObligationKind.LOAN_INSTALLMENT,
                 due.total,0,row["due_date"],"policy-2027-ci","2002","HOMOLOGACAO",loan_id=loan)
-            cmd = build_pix_command(ob,requested_cents=10000)
+            cmd = build_pix_command(ob,requested_cents=gross)
             # Reservation fixture is not a runtime writer; M5800 proves the
             # restricted reservation adapter separately.
             order,payment = "ORD01HRYFWNYRE1MR1E60MW3X0T4A","PAY01HRYFXQ53Q3JPEC48MYWMR4A"
@@ -267,10 +278,10 @@ async def test_real_installment_partial_receipt_and_loan_payment_rollback():
             locked = LockedReceivable(cmd,co,op["status"],(),False,False,accounts,loan_due=due)
             report = OrdersReadReport(order,payment,"processed","accredited","processed","accredited",True,True)
             st = AuthenticatedSettlementRow(TENANT,ob.provider_account_id,order,payment,cmd.external_reference,
-                "R105C413-SYNTHETIC-LOAN","d"*64,"BRL",10000,0,10000,"SETTLED",AT,AT,True,True,True)
+                "R105C413-SYNTHETIC-LOAN","d"*64,"BRL",gross,0,gross,"SETTLED",AT,AT,True,True,True)
             p = prepare_locked_posting(command=cmd,locked=locked,report=report,statement=st)
             a = p.loan_allocation
-            assert (a.paid_interest,a.paid_principal,p.remaining_cents)==(2000,8000,5000)
+            assert (a.paid_interest,a.paid_principal,p.remaining_cents)==(2000,gross-2000,remaining)
             assert not p.ready_for_database_commit
             ledger,evidence,receipt,loanpay = uuid4(),uuid4(),uuid4(),uuid4()
             await c.execute("INSERT INTO public.ledger_transactions(id,tenant_id,transaction_date,description,reference_id) "
@@ -282,20 +293,20 @@ async def test_real_installment_partial_receipt_and_loan_payment_rollback():
             await c.execute("INSERT INTO public.mp_pix_settlement_evidence_staging"
                 "(id,operation_id,tenant_id,provider_payment_id,collector_id,external_reference,gross_cents,"
                 "fee_cents,net_cents,statement_reference,statement_external_evidence_hash,provider_read_verified,"
-                "independent_settlement_verified,confirmed_at) VALUES($1,$2,$3,$4,$5,$6,10000,0,10000,$7,$8,true,true,$9)",
+                "independent_settlement_verified,confirmed_at) VALUES($1,$2,$3,$4,$5,$6,$7,0,$7,$8,$9,true,true,$10)",
                 evidence,cmd.operation_id,TENANT,payment,ob.provider_account_id,cmd.external_reference,
-                st.statement_reference,st.statement_source_hash,AT)
+                gross,st.statement_reference,st.statement_source_hash,AT)
             await c.execute("INSERT INTO public.mp_pix_receipts_staging"
                 "(id,tenant_id,membership_id,operation_id,provider_payment_id,provider_order_id,statement_reference,"
                 "obligation_id,amount_cents,interest_cents,mora_cents,fine_cents,principal_cents,ledger_transaction_id,paid_at)"
-                "VALUES($1,$2,$3,$4,$5,$6,$7,$8,10000,$9,$10,$11,$12,$13,$14)",
-                receipt,TENANT,member,cmd.operation_id,payment,order,st.statement_reference,installment,
+                "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+                receipt,TENANT,member,cmd.operation_id,payment,order,st.statement_reference,installment,gross,
                 a.paid_interest,a.paid_mora,a.paid_fine,a.paid_principal,ledger,AT)
             await c.execute("INSERT INTO public.loan_payments(id,tenant_id,loan_id,installment_id,amount_paid,"
-                "allocated_interest,allocated_principal,payment_type,payment_date) VALUES($1,$2,$3,$4,100,$5,$6,'PARCIAL',$7)",
-                loanpay,TENANT,loan,installment,Decimal(a.paid_interest)/100,Decimal(a.paid_principal)/100,AT)
-            await c.execute("UPDATE public.loan_installments SET paid_interest=$1,paid_principal=$2,status='PARCIAL',paid_at=$3 "
-                "WHERE id=$4 AND tenant_id=$5",Decimal(a.paid_interest)/100,Decimal(a.paid_principal)/100,AT,installment,TENANT)
+                "allocated_interest,allocated_principal,payment_type,payment_date) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                loanpay,TENANT,loan,installment,Decimal(gross)/100,Decimal(a.paid_interest)/100,Decimal(a.paid_principal)/100,payment_type,AT)
+            await c.execute("UPDATE public.loan_installments SET paid_interest=$1,paid_principal=$2,status=$3,paid_at=$4 "
+                "WHERE id=$5 AND tenant_id=$6",Decimal(a.paid_interest)/100,Decimal(a.paid_principal)/100,new_status,AT,installment,TENANT)
             await c.execute("UPDATE public.mp_pix_collection_operations_staging SET status='LIQUIDADO_CONCILIADO' "
                             "WHERE operation_id=$1 AND tenant_id=$2",cmd.operation_id,TENANT)
             await c.execute("SET CONSTRAINTS ALL IMMEDIATE")
@@ -306,8 +317,10 @@ async def test_real_installment_partial_receipt_and_loan_payment_rollback():
                 "JOIN public.mp_pix_receipts_staging r ON r.obligation_id=i.id "
                 "JOIN public.loan_payments p ON p.installment_id=i.id "
                 "WHERE i.id=$1 AND i.tenant_id=$2 AND p.id=$3",installment,TENANT,loanpay)
-            assert tuple(readback.values())==(Decimal(20),Decimal(80),"PARCIAL",Decimal(50),
-                "DESEMBOLSADO",2000,8000,10000,Decimal(100))
+            assert tuple(readback.values())==(Decimal(20),Decimal(gross-2000)/100,new_status,Decimal(remaining)/100,
+                "DESEMBOLSADO",2000,gross-2000,gross,Decimal(gross)/100)
+            if second:
+                assert await c.fetchval("SELECT status FROM public.loan_installments WHERE id=$1",second)=="PENDENTE"
             actual = await c.fetch("SELECT account_id,entry_type,amount_cents FROM public.ledger_entries "
                                    "WHERE transaction_id=$1",ledger)
             assert sorted((str(x["account_id"]),x["entry_type"],x["amount_cents"]) for x in actual)==sorted(
@@ -318,6 +331,8 @@ async def test_real_installment_partial_receipt_and_loan_payment_rollback():
         finally:
             await tx.rollback()
         assert await c.fetchval("SELECT count(*) FROM public.loan_payments")==before
+        if second:
+            assert not await c.fetchval("SELECT EXISTS(SELECT 1 FROM public.loan_installments WHERE id=$1)",second)
         for table,key in (("policies",policy),("loans",loan),("loan_installments",installment),
                           ("ledger_transactions",ledger),("mp_pix_receipts_staging",receipt),
                           ("mp_pix_settlement_evidence_staging",evidence)):
