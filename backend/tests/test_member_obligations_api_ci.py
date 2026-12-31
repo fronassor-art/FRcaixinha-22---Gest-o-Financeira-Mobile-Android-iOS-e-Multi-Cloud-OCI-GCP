@@ -234,11 +234,20 @@ def test_route_registration_get_only():
     from app.main import app
     routes=[r for r in app.routes
             if "/member-obligations/" in getattr(r,"path","")]
-    assert len(routes)==2
-    assert all(r.methods=={"GET"} for r in routes)
-    assert {r.name for r in routes}=={
-        "get_my_member_obligations","get_admin_member_obligations"
+    from app.dependencies import get_current_session
+    from app.routers.product_v23 import PrivateProductRoute
+    prefix = "/api/v1/tenants/{tenant_id}/cycles/{year}/member-obligations"
+    expected = {
+        (prefix + "/me", "get_my_member_obligations"),
+        (prefix + "/members/{membership_id}", "get_admin_member_obligations"),
+        (prefix + "/me/receivables/{kind}/{obligation_id}/position", "get_my_registered_receivable"),
     }
+    assert len(routes) == len(expected)
+    assert {(r.path, r.name) for r in routes} == expected
+    assert all(r.methods == {"GET"} for r in routes)
+    for route in routes:
+        assert isinstance(route, PrivateProductRoute)
+        assert any(dep.call is get_current_session for dep in route.dependant.dependencies)
 
 
 @pytest.mark.asyncio
