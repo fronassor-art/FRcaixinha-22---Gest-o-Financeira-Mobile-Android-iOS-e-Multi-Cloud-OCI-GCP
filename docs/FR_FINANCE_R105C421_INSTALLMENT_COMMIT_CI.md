@@ -1,0 +1,7 @@
+# R105C421 — primeira parcela: commit restrito, readback independente (CI somente)
+
+Base 12a4ba21a86eb8d9ff8ac2553b8ac5ba1c7dba05. Caderno/Contrato V2.3 §§6.2, 7.2, 8.6; CP26-0007/0009/0069/0077. Matriz sem novos aceites.
+- Reutiliza reserva/checkout real do schema descartável (M038), planos R105C410, ACK R105C415 e leitura R105C417. DDL inline no teste: ticket privado de operação e token hash; worker existente sem INSERT direto; locks de ticket, operação, empréstimo e parcela; rejeita obrigação anterior pendente e revalida valores.
+- Casos sintéticos de primeira parcela R$150 (sem tarifa/mora/multa): R$100 parcial = R$20 juros/R$80 principal, saldo R$50; R$150 integral = R$20 juros/R$130 principal. Segunda parcela permanece pendente, empréstimo permanece DESEMBOLSADO. Ledger, recibo, evidência, histórico loan_payments e baixa são atômicos.
+- Testa rollback, duas chamadas concorrentes, replay, leitura pós-commit sem reexecutar gravação, rejeição de componentes divergentes e recuperação depois de revogar escritor. Função de leitura interna sem grant ao worker. Teste sintético, proprietário postgres descartável; não prova papel mínimo de produção.
+- Escopo limitado: primeira imputação sem tarifas ou encargos, empréstimo não encerrado. M038 ainda bloqueia nova tentativa em obrigação com operação LIQUIDADO_CONCILIADO: segunda cobrança após pagamento parcial exige desenho e prova próprios (não alterar M038 neste pacote). Não há autorização de desembolso, custódia operacional, migração, implantação ou release. M40840 NO-GO preservado.

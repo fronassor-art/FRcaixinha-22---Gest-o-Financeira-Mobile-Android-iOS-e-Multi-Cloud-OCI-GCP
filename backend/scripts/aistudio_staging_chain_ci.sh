@@ -966,10 +966,12 @@ ENVIRONMENT=ci PIX_REAL=OFF PAGAMENTOS_REAIS=OFF ATIVACAO_REAL=OFF \
 CI_M5800_ADMIN_URL='postgresql://postgres:ci-test-only@127.0.0.1:5432/frcaixinha_staging' \
 CI_M5800_WORKER_URL='postgresql://frcaixinha_mp_financial_worker:ci-test-only@127.0.0.1:5432/frcaixinha_staging' \
 PYTHONPATH=backend python -m pytest -q --asyncio-mode=auto \
-  backend/tests/test_r105c415_restricted_commit_pg_ci.py
+  backend/tests/test_r105c415_restricted_commit_pg_ci.py \
+  backend/tests/test_r105c421_restricted_installment_pg_ci.py
 echo "R105C415_RESTRICTED_COMMIT_REPLAY_PG18=PASS"
 echo "R105C417_DURABLE_READBACK_PG18=PASS"
 echo "R105C419_RESTRICTED_FEE_COMMIT_AND_INSTALLMENT_ROLLBACK_PG18=PASS"
+echo "R105C421_RESTRICTED_INSTALLMENT_COMMIT_READBACK_PG18=PASS"
     ;;
   16[0-9][0-9][0-9][0-9]) echo "R105C415_DEFERRED_TO_PG18" ;;
   *) exit 1 ;;

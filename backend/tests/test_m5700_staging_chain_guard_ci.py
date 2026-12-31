@@ -26,6 +26,8 @@ def test_sql_chain_scripts_isolated_and_ordered():
         "R105C413_FEE_AND_LOAN_PARTIAL_ROLLBACK_PG18=PASS",
         "test_r105c415_restricted_commit_pg_ci.py",
         "R105C415_RESTRICTED_COMMIT_REPLAY_PG18=PASS",
+        "test_r105c421_restricted_installment_pg_ci.py",
+        "R105C421_RESTRICTED_INSTALLMENT_COMMIT_READBACK_PG18=PASS",
         "CI_M4410_WEBHOOK_WORKER_URL",
         "CI_M4410_ADMIN_URL",
         "CI_M5800_WORKER_URL",
