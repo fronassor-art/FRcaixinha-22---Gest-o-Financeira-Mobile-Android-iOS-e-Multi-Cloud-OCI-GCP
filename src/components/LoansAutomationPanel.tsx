@@ -19,10 +19,23 @@ interface Props {
 export const LoansAutomationPanel: React.FC<Props> = ({
   state, loans, simulation, principal, months, onRefresh,
 }) => {
-  const [checkout, setCheckout] = useState<ProviderPixCheckout | null>(null);
+  const [checkout, setCheckout] = useState<{key:string;value:ProviderPixCheckout} | null>(null);
   const [working, setWorking] = useState<string | null>(null);
   const [message, setMessage] = useState('');
   const contextKey = [state.currentUserId,state.currentTenantId,state.currentRole].join(':');
+  const [caps, setCaps] = useState({key:'', collection:false, payout:false});
+  const collectionEnabled = caps.key === contextKey && caps.collection;
+  const payoutEnabled = caps.key === contextKey && caps.payout;
+  useEffect(() => {
+    let active = true;
+    const tenant = state.currentTenantId;
+    setCaps({key:contextKey,collection:false,payout:false});
+    if (tenant) financialApi.fetchPixAutomationCapabilities(tenant).then(value => {
+      if (active) setCaps({key:contextKey,collection:value.pix_collection_enabled===true,
+        payout:value.pix_payout_enabled===true});
+    }).catch(() => { if (active) setCaps({key:contextKey,collection:false,payout:false}); });
+    return () => { active=false; };
+  }, [contextKey,state.currentTenantId]);
   useEffect(() => {
     setCheckout(null);
     setWorking(null);
@@ -64,7 +77,7 @@ export const LoansAutomationPanel: React.FC<Props> = ({
 
   function payout(loanId: string) {
     const tenant = state.currentTenantId;
-    if (!tenant || state.currentRole !== 'TENANT_ADMIN') return;
+    if (!tenant || state.currentRole !== 'TENANT_ADMIN' || !payoutEnabled) return;
     void run(loanId, async () => {
       const preview = await financialApi.loanDisbursementPreview(tenant, loanId);
       if (!preview || preview.destination_registered !== true ||
@@ -82,7 +95,7 @@ export const LoansAutomationPanel: React.FC<Props> = ({
 
   function installmentPix(loanId: string, installmentId: string) {
     const tenant = state.currentTenantId;
-    if (!tenant) return;
+    if (!tenant || !collectionEnabled) return;
     const originalSession = authService.captureSession();
     void run(installmentId, async () => {
       const checkoutResult = await financialApi.createLoanInstallmentPix(
@@ -92,7 +105,7 @@ export const LoansAutomationPanel: React.FC<Props> = ({
       if (!authService.isSessionSnapshotCurrent(originalSession)) {
         return 'Contexto alterado. Cobrança descartada da tela.';
       }
-      setCheckout(checkoutResult);
+      setCheckout({key:contextKey,value:checkoutResult});
       return 'Cobrança Pix criada e vinculada à parcela. Aguardando conciliação.';
     });
   }
@@ -126,20 +139,20 @@ export const LoansAutomationPanel: React.FC<Props> = ({
             </p>
           )}
           {state.currentRole === 'TENANT_ADMIN' && loan.status === 'APROVADO' && (
-            <button type="button" disabled={working !== null}
+            <button type="button" disabled={working !== null || !payoutEnabled}
               onClick={() => payout(loan.id)}
               className="rounded-lg bg-slate-900 px-3 py-2 text-sm text-white disabled:opacity-60">
-              Validar destino e ordenar Pix ao membro
+              {payoutEnabled ? 'Validar destino e ordenar Pix ao membro' : 'Pix de saída indisponível'}
             </button>
           )}
           {loan.status === 'DESEMBOLSADO' && loan.installments.map(inst => (
             <div key={inst.id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span>Parcela {inst.installment_number} • {inst.due_date} • {inst.status}</span>
               {inst.status !== 'QUITADA' && (
-                <button type="button" disabled={working !== null}
+                <button type="button" disabled={working !== null || !collectionEnabled}
                   onClick={() => installmentPix(loan.id,inst.id)}
                   className="rounded-lg bg-emerald-900 px-3 py-2 font-semibold text-white disabled:opacity-60">
-                  Gerar Pix da parcela
+                  {collectionEnabled ? 'Gerar Pix da parcela' : 'Pix da parcela indisponível'}
                 </button>
               )}
             </div>
@@ -148,8 +161,8 @@ export const LoansAutomationPanel: React.FC<Props> = ({
       ))}
       {message && <p role="status"
         className="rounded-lg border border-slate-200 p-3 text-sm">{message}</p>}
-      {checkout && state.currentTenantId && (
-        <RealPixCheckout checkout={checkout} tenantId={state.currentTenantId}
+      {checkout && checkout.key===contextKey && state.currentTenantId && (
+        <RealPixCheckout checkout={checkout.value} tenantId={state.currentTenantId}
                          onClose={() => setCheckout(null)} />
       )}
       <p className="text-xs text-amber-900">

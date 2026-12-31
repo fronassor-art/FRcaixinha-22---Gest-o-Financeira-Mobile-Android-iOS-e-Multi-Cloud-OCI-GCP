@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import QRCode from 'qrcode';
 import { financialApi } from '../services/financialApiService';
 import { authService } from '../services/authService';
 import type { ProviderPixCheckout, FinancialReceipt } from '../services/pixAutomationBoundary';
@@ -14,10 +15,28 @@ const money = (cents: number) => new Intl.NumberFormat('pt-BR', {
   style: 'currency', currency: 'BRL',
 }).format(cents / 100);
 
-export const RealPixCheckout: React.FC<Props> = ({ checkout, tenantId, onClose }) => {
+// Remount when the operation or QR changes; never retain a previous receipt.
+export const RealPixCheckout: React.FC<Props> = props => (
+  <CheckoutContent key={JSON.stringify([props.tenantId, props.checkout.operation_id,
+    props.checkout.order_id, props.checkout.payment_id, props.checkout.amount_cents, props.checkout.qr_code])} {...props}/>
+);
+
+const CheckoutContent: React.FC<Props> = ({ checkout, tenantId, onClose }) => {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [receipt, setReceipt] = useState<FinancialReceipt | null>(null);
+  const [qrImage, setQrImage] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    // Render the exact copy/paste string verified by the server, including
+    // when Orders provides no image. Do not trust a second, unrelated image.
+    setQrImage(null);
+    QRCode.toDataURL(checkout.qr_code, { errorCorrectionLevel: 'M', margin: 4, width: 320 })
+      .then(image => { if (active) setQrImage(image); })
+      .catch(() => { if (active) setQrImage(null); });
+    return () => { active = false; };
+  }, [checkout.qr_code]);
 
   async function copy() {
     try {
@@ -62,7 +81,7 @@ export const RealPixCheckout: React.FC<Props> = ({ checkout, tenantId, onClose }
           <div>
             <h3 className="text-lg font-bold text-slate-900">Pix Mercado Pago</h3>
             <p className="text-xs text-slate-600">
-              Cobrança identificada • Aguardando confirmação bancária
+              {receipt ? 'Pagamento conciliado' : 'Cobrança identificada • Aguardando confirmação bancária'}
             </p>
           </div>
           <button type="button" onClick={onClose}
@@ -71,10 +90,11 @@ export const RealPixCheckout: React.FC<Props> = ({ checkout, tenantId, onClose }
         <p className="text-2xl font-extrabold text-emerald-800">
           {money(checkout.amount_cents)}
         </p>
-        {checkout.qr_code_base64 && (
-          <img alt="QR Code Pix retornado pelo provedor"
+        {!receipt && <>
+        {qrImage && (
+          <img alt="QR Code Pix do código retornado pelo provedor"
                className="mx-auto h-52 w-52 object-contain"
-               src={`data:image/png;base64,${checkout.qr_code_base64}`} />
+               src={qrImage} />
         )}
         <div>
           <label htmlFor="real-pix-copy" className="block text-sm font-semibold text-slate-800">
@@ -87,6 +107,7 @@ export const RealPixCheckout: React.FC<Props> = ({ checkout, tenantId, onClose }
             Copiar código
           </button>
         </div>
+        </>}
         <p className="break-all text-xs text-slate-600">
           Operação: {checkout.operation_id}
           {checkout.order_id ? ` • Order: ${checkout.order_id}` : ''}

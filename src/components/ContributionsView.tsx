@@ -8,6 +8,7 @@ import { formatBRL } from '../services/financialEngine';
 import { authService } from '../services/authService';
 import { RealPixCheckout } from './RealPixCheckout';
 import type { ProviderPixCheckout } from '../services/pixAutomationBoundary';
+import { requireContributionPixQuote } from '../services/pixAutomationBoundary';
 import {CycleContributionPolicy,parseCyclePriceInput} from '../services/cyclePriceBoundary';
 import {CyclePriceAttempt,reuseOrCreateCyclePriceAttempt} from '../services/cyclePriceAttempt';
 import {CycleOpeningPreviewPanel} from './CycleOpeningPreviewPanel';
@@ -28,7 +29,7 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
   // O papel integra a chave: uma resposta do perfil administrador nunca pode ser exibida no perfil membro.
   const key = contributionScopeKey(state.currentUserId, state.currentTenantId, state.currentRole);
   const [revision, setRevision] = useState(0);
-  const [checkout, setCheckout] = useState<ProviderPixCheckout | null>(null);
+  const [checkout, setCheckout] = useState<{key:string;value:ProviderPixCheckout} | null>(null);
   const [pixBusyId, setPixBusyId] = useState<string | null>(null);
   const [pixCapability,setPixCapability]=useState<{key:string;enabled:boolean}>({key:'',enabled:false});
   const [pixFeedback, setPixFeedback] = useState('');
@@ -153,7 +154,7 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
     }
   }
 
-  async function generateMonthlyPix(contributionId: string) {
+  async function generateMonthlyPix(contributionId: string, cycleId: string) {
     const tenant = state.currentTenantId;
     if (!tenant || !(pixCapability.key===key && pixCapability.enabled)) {
       setPixFeedback('Pix indisponível: integração de pagamentos ainda não autorizada.');
@@ -165,10 +166,16 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
     setPixFeedback('Solicitando QR Code vinculado à competência...');
     setCheckout(null);
     try {
+      const rawQuote = await financialApi.contributionPixQuote(tenant, contributionId, cycleId);
+      if (!authService.isSessionSnapshotCurrent(snapshot)) return;
+      const expected = requireContributionPixQuote(rawQuote, contributionId, cycleId);
       const response = await financialApi.createContributionPix(tenant, contributionId);
+      if (response.amount_cents !== expected) {
+        throw new Error('Valor da cobrança divergente. Consulte o servidor antes de repetir.');
+      }
       if (!authService.isSessionSnapshotCurrent(snapshot) ||
           startKey !== contributionScopeKey(state.currentUserId, state.currentTenantId, state.currentRole)) return;
-      setCheckout(response);
+      setCheckout({key:startKey,value:response});
       setPixFeedback('Cobrança identificada. Aguarde a confirmação externa.');
     } catch (error) {
       if (authService.isSessionSnapshotCurrent(snapshot)) {
@@ -291,7 +298,7 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
                 {c.payment_status !== 'QUITADA' && c.due_cents > c.paid_cents && (
                   <button type="button"
                     disabled={!pixEnabled || pixBusyId !== null}
-                    onClick={() => generateMonthlyPix(c.id)}
+                    onClick={() => generateMonthlyPix(c.id,c.cycle_id)}
                     className="mt-4 w-full rounded-lg bg-emerald-900 px-4 py-3 text-sm font-semibold text-white disabled:opacity-60">
                     {!pixEnabled ? 'Pix indisponível — aguardando integração' : pixBusyId === c.id ? 'Solicitando...' : 'Gerar Pix desta competência'}
                   </button>
@@ -301,8 +308,8 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({ state }) =
           </div>
         )}
       </div>
-      {checkout && state.currentTenantId && (
-        <RealPixCheckout checkout={checkout} tenantId={state.currentTenantId}
+      {checkout && checkout.key===key && state.currentTenantId && (
+        <RealPixCheckout checkout={checkout.value} tenantId={state.currentTenantId}
                          onClose={() => setCheckout(null)} />
       )}
     </section>

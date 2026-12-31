@@ -60,18 +60,29 @@ export function parseProviderPixCheckout(raw: unknown): ProviderPixCheckout {
       || d.bank_reconciled !== false || d.ledger_written !== false) {
     throw new Error('QR Pix sem referência oficial validada.');
   }
-  if (d.qr_code_base64 !== undefined &&
+  if (d.qr_code_base64 !== undefined && d.qr_code_base64 !== null &&
       (typeof d.qr_code_base64 !== 'string' ||
        d.qr_code_base64.length > 700000 ||
        !hexOrBase64.test(d.qr_code_base64))) {
     throw new Error('Imagem Pix inválida.');
   }
-  if (d.ticket_url !== undefined &&
+  if (d.ticket_url !== undefined && d.ticket_url !== null &&
       (typeof d.ticket_url !== 'string' ||
        !/^https:\/\/(?:www\.)?mercadopago\.com\.br\//.test(d.ticket_url))) {
     throw new Error('Link Pix inválido.');
   }
-  return d as ProviderPixCheckout;
+  // Orders serializes absent optional provider fields as JSON null.
+  // Never propagate null or unrecognized provider response fields.
+  return {
+    operation_id: d.operation_id, payment_id: d.payment_id as string,
+    amount_cents: d.amount_cents, status: d.status as ProviderPixCheckout['status'],
+    qr_code: d.qr_code, capital_recognized: false,
+    bank_reconciled: false, ledger_written: false,
+    ...(isOrders ? {checkout_type: 'orders_pix' as const,
+      order_id: d.order_id as string, status_detail: 'waiting_transfer' as const} : {}),
+    ...(typeof d.qr_code_base64 === 'string' ? {qr_code_base64: d.qr_code_base64} : {}),
+    ...(typeof d.ticket_url === 'string' ? {ticket_url: d.ticket_url} : {}),
+  };
 }
 
 export function parseFinancialReceipt(raw: unknown, operationId: string): FinancialReceipt {
@@ -97,4 +108,21 @@ export function parseFinancialReceipt(raw: unknown, operationId: string): Financ
     throw new Error('Comprovante não conciliado; aguarde confirmação externa.');
   }
   return d as FinancialReceipt;
+}
+
+/** Authoritative, cycle-scoped quote is required before requesting a contribution QR.
+ * This is a client consistency check, never an authorization or payment proof.
+ */
+export function requireContributionPixQuote(raw:unknown, obligationId:string, cycleId:string):number {
+  if (!raw || typeof raw!=='object' || Array.isArray(raw)) throw new Error('Cotação Pix indisponível.');
+  const q=raw as Record<string,unknown>;
+  const due=q.expected_cents, paid=q.paid_cents, open=q.open_cents;
+  if (!obligationId || !cycleId || q.obligation_kind!=='CONTRIBUTION' ||
+      q.obligation_id!==obligationId || q.cycle_id!==cycleId ||
+      q.pix_payable!==true || q.bank_reconciled!==false ||
+      typeof due!=='number' || !Number.isSafeInteger(due) ||
+      typeof paid!=='number' || !Number.isSafeInteger(paid) || paid<0 ||
+      typeof open!=='number' || !Number.isSafeInteger(open) ||
+      open<=0 || due-paid!==open) throw new Error('Contribuição sem cotação Pix autorizada.');
+  return open;
 }

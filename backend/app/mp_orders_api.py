@@ -63,8 +63,9 @@ def _expected(command: PixPaymentCommand, credentials: ProviderCredentials):
     if type(command) is not PixPaymentCommand or type(credentials) is not ProviderCredentials:
         raise ProviderRequestBlocked("Cobrança Orders sem contrato")
     credentials.require(purpose="IN", network=False)
-    if credentials.account_id != command.obligation.provider_account_id:
-        raise ProviderRequestBlocked("Conta de recebedor incompatível")
+    if (credentials.account_id != command.obligation.provider_account_id
+            or credentials.environment != command.obligation.environment):
+        raise ProviderRequestBlocked("Conta ou ambiente de recebedor incompatível")
 
 
 def build_create_order_pix_request(

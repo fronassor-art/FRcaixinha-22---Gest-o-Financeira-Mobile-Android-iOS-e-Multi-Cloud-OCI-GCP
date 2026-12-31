@@ -1,0 +1,30 @@
+name: FR Finance R105C397 incoming Pix composition CI
+on:
+  push:
+    branches: [atualizacao-ai-studio-9b46a63187]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  incoming-pix-source-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install httpx==0.28.1 fastapi==0.115.8
+      - run: python -B -m unittest backend.tests.test_r105c397_incoming_pix -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npx --no-install tsx src/tests/r105c397_pix_boundary.test.ts
+      - name: Render synthetic nonpayable QR with the existing Android dependency
+        run: >-
+          node --input-type=module -e
+          "import QRCode from 'qrcode';
+          const image=await QRCode.toDataURL('SYNTHETIC-CI-NONPAYABLE',
+          {errorCorrectionLevel:'M',margin:4,width:320});
+          if(!image.startsWith('data:image/png;base64,')) process.exit(1);"

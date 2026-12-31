@@ -678,10 +678,11 @@ class FinancialApiService {
     return this.request(`/api/v1/tenants/${encodeURIComponent(tenantId)}/financial-automation/capabilities`);
   }
 
-  public async contributionPixQuote(tenantId: string, contributionId: string) {
+  public async contributionPixQuote(tenantId: string, contributionId: string, cycleId?: string) {
     assertTenantReadScope(this.currentTenantReader(), tenantId, 'DASHBOARD');
-    return this.request<any>(
-      `/api/v1/tenants/${encodeURIComponent(tenantId)}/financial-automation/contributions/${encodeURIComponent(contributionId)}/quote`);
+    if (!cycleId) throw new Error('Selecione o ciclo da contribuição.');
+    return this.request<unknown>(
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/financial-automation/contributions/${encodeURIComponent(contributionId)}/quote?cycle_id=${encodeURIComponent(cycleId)}`);
   }
 
   public async createContributionPix(tenantId: string, contributionId: string): Promise<ProviderPixCheckout> {

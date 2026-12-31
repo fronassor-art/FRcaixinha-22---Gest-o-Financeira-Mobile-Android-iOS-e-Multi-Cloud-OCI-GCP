@@ -118,6 +118,23 @@ def validate_orders_independent_settlement(
         raise FinancialOperationBlocked("Orders sem conciliação bancária independente")
 
 
+def validate_reserved_checkout(command: PixPaymentCommand, checkout: OrdersPixCheckout) -> None:
+    """A replay is not authority to return a foreign or already-settled QR."""
+    if (type(command) is not PixPaymentCommand
+            or type(checkout) is not OrdersPixCheckout
+            or checkout.operation_id != command.operation_id
+            or checkout.amount_cents != command.amount_cents
+            or checkout.checkout_type != "orders_pix"
+            or checkout.status != "action_required"
+            or checkout.status_detail != "waiting_transfer"
+            or checkout.capital_recognized is not False
+            or checkout.bank_reconciled is not False
+            or checkout.ledger_written is not False
+            or type(checkout.qr_code) is not str
+            or not 0 < len(checkout.qr_code) <= 4096):
+        raise FinancialOperationBlocked("Checkout de reserva divergente")
+
+
 class OrdersCollectionAutomation:
     def __init__(
         self,*,provider:OrdersCollectionProvider,
@@ -134,8 +151,9 @@ class OrdersCollectionAutomation:
         status=await self.journal.reserve_idempotent(command)
         if status=="EXISTS":
             old=await self.journal.lookup_checkout(command.operation_id)
-            if type(old) is not OrdersPixCheckout:
+            if old is None:
                 raise FinancialOperationBlocked("Order em estado incerto")
+            validate_reserved_checkout(command, old)
             return old
         if status!="NEW":
             raise FinancialOperationBlocked("Order não autorizada pelo journal")
@@ -143,15 +161,7 @@ class OrdersCollectionAutomation:
             result=await self.provider.create(
                 command=command,payer_email=payer_email,
             )
-            if (type(result) is not OrdersPixCheckout
-                    or result.operation_id!=command.operation_id
-                    or result.amount_cents!=command.amount_cents
-                    or result.status!="action_required"
-                    or result.status_detail!="waiting_transfer"
-                    or result.capital_recognized is not False
-                    or result.bank_reconciled is not False
-                    or result.ledger_written is not False):
-                raise FinancialOperationBlocked("Order criada sem estado validado")
+            validate_reserved_checkout(command, result)
             await self.journal.write_checkout(command,result)
             return result
         except Exception:
@@ -165,12 +175,8 @@ class OrdersCollectionAutomation:
         # Verify the persisted reservation BEFORE trusting GET/notification.
         # A caller-supplied Order ID is never sufficient to choose a payee.
         persisted=await self.journal.lookup_checkout(command.operation_id)
-        if (type(persisted) is not OrdersPixCheckout
-                or persisted.operation_id!=command.operation_id
-                or persisted.order_id!=order_id
-                or persisted.amount_cents!=command.amount_cents
-                or persisted.bank_reconciled is not False
-                or persisted.ledger_written is not False):
+        validate_reserved_checkout(command, persisted)
+        if persisted.order_id != order_id:
             raise FinancialOperationBlocked("Order sem reserva comprovada")
         report=await self.provider.get(command=command,order_id=order_id)
         if (type(report) is not OrdersReadReport
