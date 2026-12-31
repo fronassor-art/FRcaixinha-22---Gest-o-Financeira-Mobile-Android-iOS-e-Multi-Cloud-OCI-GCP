@@ -75,7 +75,10 @@ async def test_real_tables_lock_balanced_receipt_rollback():
             assert row["payment_status"] == "PENDENTE"
             with pytest.raises(asyncpg.LockNotAvailableError):
                 await other.fetchrow("SELECT id FROM public.contributions WHERE id=$1 FOR UPDATE NOWAIT",row["id"])
-            ob = PaymentObligation(TENANT,row["cycle_id"],row["membership_id"],row["id"],
+            # asyncpg UUID values can use a driver-specific type. Normalize only
+            # database IDs at the adapter boundary; the domain keeps exact UUID checks.
+            ob = PaymentObligation(TENANT,UUID(str(row["cycle_id"])),
+                UUID(str(row["membership_id"])),UUID(str(row["id"])),
                 ObligationKind.CONTRIBUTION,int(row["amount_due"]*100),int(row["amount_paid"]*100),
                 row["due_date"],op["terms_version"],op["expected_collector_id"],op["environment"])
             command = PixPaymentCommand(ob,op["amount_cents"],OP,op["external_reference"],
@@ -83,7 +86,8 @@ async def test_real_tables_lock_balanced_receipt_rollback():
             co = OrdersPixCheckout(OP,op["provider_order_id"],op["provider_payment_id"],
                 op["amount_cents"],"action_required","waiting_transfer",op["qr_code"],
                 op["qr_code_base64"],op["ticket_url"])
-            accounts = tuple(LockedAccount(a["id"],a["tenant_id"],a["account_code"],a["account_type"])
+            accounts = tuple(LockedAccount(UUID(str(a["id"])),UUID(str(a["tenant_id"])),
+                                           a["account_code"],a["account_type"])
                 for a in await c.fetch("SELECT id,tenant_id,account_code,account_type "
                                       "FROM public.ledger_accounts WHERE tenant_id=$1 FOR UPDATE",TENANT))
             holds = tuple(r["reason_code"] for r in await c.fetch(
@@ -161,9 +165,12 @@ async def test_real_tables_lock_balanced_receipt_rollback():
                 "FROM public.mp_pix_receipts_staging r JOIN public.contributions c ON c.id=r.obligation_id "
                 "JOIN public.mp_pix_collection_operations_staging o ON o.operation_id=r.operation_id "
                 "WHERE r.id=$1 AND r.tenant_id=$2",rid,TENANT)
-            assert tuple(readback.values())==(15000,lid,Decimal(150),"QUITADA","LIQUIDADO_CONCILIADO")
+            assert (readback["amount_cents"],UUID(str(readback["ledger_transaction_id"])),
+                    readback["amount_paid"],readback["payment_status"],readback["status"]) == (
+                        15000,lid,Decimal(150),"QUITADA","LIQUIDADO_CONCILIADO")
             actual = await c.fetch("SELECT account_id,entry_type,amount_cents FROM public.ledger_entries WHERE transaction_id=$1",lid)
-            assert set(tuple(x.values()) for x in actual)==set(p.lines)
+            assert set((UUID(str(x["account_id"])),x["entry_type"],x["amount_cents"])
+                       for x in actual)==set(p.lines)
             with pytest.raises(asyncpg.UniqueViolationError):
                 async with c.transaction():
                     await c.execute(sql,uuid4(),*args)
