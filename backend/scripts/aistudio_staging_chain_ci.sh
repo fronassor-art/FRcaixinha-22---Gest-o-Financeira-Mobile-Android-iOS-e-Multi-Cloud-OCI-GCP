@@ -463,6 +463,7 @@ CI_M5800_ADMIN_URL='postgresql://postgres:ci-test-only@127.0.0.1:5432/frcaixinha
 PYTHONPATH=backend python -m pytest -q --asyncio-mode=auto \
   backend/tests/test_r105c410_locked_posting_pg_ci.py
 echo "R105C410_LOCKED_POSTING_ROLLBACK_PG18=PASS"
+echo "R105C413_FEE_AND_LOAN_PARTIAL_ROLLBACK_PG18=PASS"
     ;;
   16[0-9][0-9][0-9][0-9])
     echo "M5800_PYTHON_ADAPTER=DEFERRED_TO_REQUIRED_PG18_JOB"

@@ -1,5 +1,6 @@
 """R105C410: CI-only locked posting specification. No SQL, I/O or commit."""
 from dataclasses import dataclass
+from re import fullmatch
 from uuid import UUID
 
 from .mp_orders_api import OrdersPixCheckout, OrdersReadReport
@@ -22,6 +23,17 @@ class LockedAccount:
 
 
 @dataclass(frozen=True)
+class SyntheticPspFeeBinding:
+    """CI fixture of an explicitly selected expense account, not an approval."""
+    tenant_id: UUID
+    provider_account_id: str
+    terms_version: str
+    expense_account_id: UUID
+    policy_sha256: str
+    source: str = "SYNTHETIC_CI_ONLY"
+
+
+@dataclass(frozen=True)
 class LockedReceivable:
     command: PixPaymentCommand
     checkout: OrdersPixCheckout
@@ -31,6 +43,7 @@ class LockedReceivable:
     evidence_exists: bool
     accounts: tuple[LockedAccount, ...]
     loan_due: LoanDueComponents | None = None
+    fee_binding: SyntheticPspFeeBinding | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +56,7 @@ class PostingCandidate:
     loan_allocation: LoanAllocation | None
     ready_for_database_commit: bool = False
     financial_effect_applied: bool = False
+    fee_policy_sha256: str | None = None
 
 
 # SQL003 canonical chart; interest, mora and fine retain separate receipt
@@ -86,9 +100,6 @@ def prepare_locked_posting(*, command: PixPaymentCommand, locked: LockedReceivab
         raise FinancialOperationBlocked("Contribuição não admite juros")
     plan = build_orders_ledger_plan(command=command, verified_order=report,
                                    statement=statement, loan_allocation=alloc)
-    # No invented tariff account: SQL003 does not designate a PSP fee account.
-    if plan.fee_cents:
-        raise FinancialOperationBlocked("Conta canônica de tarifa PSP não aprovada")
     if type(locked.accounts) is not tuple or any(
         type(a) is not LockedAccount or type(a.id) is not UUID
         or a.tenant_id != ob.tenant_id for a in locked.accounts
@@ -98,8 +109,29 @@ def prepare_locked_posting(*, command: PixPaymentCommand, locked: LockedReceivab
             or len({a.id for a in locked.accounts}) != len(locked.accounts)):
         raise FinancialOperationBlocked("Plano de contas ambíguo")
     accounts = {a.code: a for a in locked.accounts}
+    fee_account = None
+    binding = locked.fee_binding
+    if plan.fee_cents:
+        # SQL003 has no designated fee account. Require an explicit, scoped
+        # synthetic binding to a locked EXPENSE row; never infer from code.
+        if (type(binding) is not SyntheticPspFeeBinding
+                or binding.source != "SYNTHETIC_CI_ONLY"
+                or type(binding.tenant_id) is not UUID or binding.tenant_id != ob.tenant_id
+                or binding.provider_account_id != ob.provider_account_id
+                or binding.terms_version != ob.terms_version
+                or type(binding.expense_account_id) is not UUID
+                or type(binding.policy_sha256) is not str
+                or fullmatch(r"[0-9a-f]{64}", binding.policy_sha256) is None):
+            raise FinancialOperationBlocked("Conta de tarifa PSP sem vínculo explícito")
+        fee_account = next((a for a in locked.accounts if a.id == binding.expense_account_id), None)
+        if (fee_account is None or fee_account.kind != "EXPENSE"
+                or fee_account.code in {code for code, _ in _CANONICAL.values()}):
+            raise FinancialOperationBlocked("Tarifa PSP não pode afetar capital ou receita")
     lines = []
     for line in plan.lines:
+        if line.purpose is Role.PSP_FEE:
+            lines.append((fee_account.id, line.side, line.cents))
+            continue
         code, kind = _CANONICAL[line.purpose]
         a = accounts.get(code)
         if a is None or a.kind != kind:
@@ -107,4 +139,5 @@ def prepare_locked_posting(*, command: PixPaymentCommand, locked: LockedReceivab
         lines.append((a.id, line.side, line.cents))
     return PostingCandidate(plan, tuple(lines), ob.already_paid_cents,
                             ob.already_paid_cents + command.amount_cents,
-                            ob.open_cents - command.amount_cents, alloc)
+                            ob.open_cents - command.amount_cents, alloc,
+                            fee_policy_sha256=binding.policy_sha256 if fee_account else None)
