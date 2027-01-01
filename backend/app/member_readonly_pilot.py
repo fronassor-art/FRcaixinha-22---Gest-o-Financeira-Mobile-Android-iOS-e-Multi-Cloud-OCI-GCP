@@ -25,6 +25,8 @@ _TENANT_GET = tuple(re.compile(p) for p in (
     r"/(?:dashboard|my-contracts|quotas|contributions/v23|loans)",
     r"/contributions/annual-preview/(?:me|admin)",
     r"/cycles/" + _YEAR + r"/(?:member-obligations|member-risk)/me",
+    # R105C460: registered position is GET-only; no payment authority.
+    r"/cycles/" + _YEAR + r"/member-obligations/me/receivables/(?:CONTRIBUTION|LOAN_INSTALLMENT)/" + _UUID + r"/position",
     r"/cycles/" + _YEAR + r"/(?:member-obligations|member-risk)/members/" + _UUID,
     r"/cycles/" + _YEAR + r"/financial-integrity/preview",
     r"/financial-automation/capabilities",

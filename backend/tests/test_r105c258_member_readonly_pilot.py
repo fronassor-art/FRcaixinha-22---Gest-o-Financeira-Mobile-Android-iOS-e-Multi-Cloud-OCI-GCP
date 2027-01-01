@@ -338,3 +338,49 @@ def test_r105c386_identity_probe_central_pilot():
                 ("FRFINANCE_MEMBER_READ_CONTRACTS","0"), ("PIX_REAL","ON"),
                 ("ENVIRONMENT","production"), ("FRCAIXINHA_TEST_AUTH","1")):
         assert not pilot_request_allowed("POST", IDENTITY_ROUTE, {**env,k:v})
+
+
+# R105C460: the registered-position route deployed by R105C457 must reach
+# the existing authenticated read handler even with the staging pilot active.
+_RECEIVABLE = T + "/cycles/2027/member-obligations/me/receivables/"
+_OBLIGATION = "23456789-abcd-ef01-2345-6789abcdef01"
+
+@pytest.mark.parametrize("kind", ["CONTRIBUTION", "LOAN_INSTALLMENT"])
+def test_registered_receivable_admitted_only_as_get(kind):
+    path = _RECEIVABLE + kind + "/" + _OBLIGATION + "/position"
+    for env in (ENV, staging_env()):
+        assert pilot_request_allowed("GET", path, env)
+        for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD"):
+            assert not pilot_request_allowed(method, path, env)
+        for name, value in (
+            ("PIX_REAL", "ON"), ("PAGAMENTOS_REAIS", "ON"),
+            ("ATIVACAO_REAL", "ON"), ("PRODUCTION", "ACTIVE"),
+            ("FRFINANCE_MEMBER_READ_CONTRACTS", "0"),
+        ):
+            assert not pilot_request_allowed("GET", path, {**env, name: value})
+
+@pytest.mark.parametrize("path", [
+    _RECEIVABLE + "OTHER/" + _OBLIGATION + "/position",
+    _RECEIVABLE + "contribution/" + _OBLIGATION + "/position",
+    _RECEIVABLE + "CONTRIBUTION/invalid/position",
+    _RECEIVABLE + "CONTRIBUTION/" + _OBLIGATION + "/position/extra",
+    _RECEIVABLE + "CONTRIBUTION/" + _OBLIGATION + "/checkout",
+    _RECEIVABLE.replace("/me/", "/members/" + _OBLIGATION + "/")
+        + "CONTRIBUTION/" + _OBLIGATION + "/position",
+    _RECEIVABLE.replace("/2027/", "/invalid/")
+        + "CONTRIBUTION/" + _OBLIGATION + "/position",
+])
+def test_registered_receivable_no_wildcard(path):
+    assert not pilot_request_allowed("GET", path, staging_env())
+
+def test_registered_position_does_not_release_payment_operations():
+    env = staging_env()
+    for path in (
+        T + "/financial-automation/contributions/" + _OBLIGATION + "/pix",
+        T + "/financial-automation/loans/" + _OBLIGATION
+            + "/installments/" + _OBLIGATION + "/pix",
+        T + "/v23/manual-receipts",
+        T + "/financial-automation/loans/" + _OBLIGATION + "/payout",
+        "/api/v1/webhooks/orders",
+    ):
+        assert not pilot_request_allowed("POST", path, env)
