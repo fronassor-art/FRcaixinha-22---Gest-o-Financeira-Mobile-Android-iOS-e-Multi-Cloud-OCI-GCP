@@ -69,6 +69,9 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
     signature = "public.fr_v23_license(uuid,uuid)"
     read = "SELECT members_limit,quotas_limit FROM public.fr_v23_license($1,$2)"
     definition = await owner.fetchval("SELECT pg_get_functiondef($1::text::regprocedure)", signature)
+    definer = await owner.fetchrow("""SELECT r.rolname,p.prosecdef,r.rolcanlogin,r.rolsuper,r.rolbypassrls
+       FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner WHERE p.oid=$1::text::regprocedure""",signature)
+    assert tuple(definer)==("frcaixinha_pg18_v23_owner_ci",True,False,False,False), "unexpected license definer"
     paid_before = await owner.fetchrow(read, paid_tenant, paid_admin)
     assert paid_before is not None
     tx = owner.transaction()
@@ -101,6 +104,19 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
           REVOKE ALL ON public.fr_v23_institutional_grant_ci,public.fr_v23_institutional_revocation_ci
             FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
                  frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier;
+          -- Canonical SECURITY DEFINER is the existing NOLOGIN/NOBYPASSRLS CI role.
+          -- Row locking needs UPDATE on one column, not permission to change rows.
+          GRANT SELECT ON public.fr_v23_institutional_grant_ci,public.fr_v23_institutional_revocation_ci
+            TO frcaixinha_pg18_v23_owner_ci;
+          GRANT UPDATE (singleton) ON public.fr_v23_institutional_grant_ci TO frcaixinha_pg18_v23_owner_ci;
+          CREATE POLICY r105c469_grant_read ON public.fr_v23_institutional_grant_ci
+            FOR SELECT TO frcaixinha_pg18_v23_owner_ci USING (true);
+          CREATE POLICY r105c469_revocation_read ON public.fr_v23_institutional_revocation_ci
+            FOR SELECT TO frcaixinha_pg18_v23_owner_ci USING (true);
+          CREATE POLICY r105c469_grant_lock ON public.fr_v23_institutional_grant_ci
+            FOR UPDATE TO frcaixinha_pg18_v23_owner_ci USING (true) WITH CHECK (false);
+          CREATE POLICY r105c469_grant_no_write ON public.fr_v23_institutional_grant_ci AS RESTRICTIVE
+            FOR UPDATE TO frcaixinha_pg18_v23_owner_ci USING (true) WITH CHECK (false);
           CREATE TRIGGER immutable_row BEFORE UPDATE OR DELETE ON public.fr_v23_institutional_grant_ci
             FOR EACH ROW EXECUTE FUNCTION public.fr_v23_immutable();
           CREATE TRIGGER immutable_truncate BEFORE TRUNCATE ON public.fr_v23_institutional_grant_ci
@@ -149,16 +165,18 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
            box, second, str(who), who)
         await owner.execute("""INSERT INTO public.memberships(tenant_id,user_id,role,status)
            VALUES($1,$3,'TENANT_ADMIN','ATIVA'),($2,$3,'TENANT_ADMIN','ATIVA')""", box, second, who)
-        async def denied(tenant, admin):
+        async def denied(tenant, admin, reason="institutional license unavailable"):
             # Savepoint because expected SQL errors abort a PostgreSQL transaction.
             try:
                 async with owner.transaction():
                     await owner.fetchrow(read,tenant,admin)
-            except asyncpg.InsufficientPrivilegeError:
+            except asyncpg.InsufficientPrivilegeError as exc:
+                # ACL errors must never masquerade as a valid domain denial.
+                assert exc.message == reason, "unexpected denial: "+exc.message
                 return
             raise AssertionError("R105C468_UNEXPECTED_ENTITLEMENT")
-        await denied(box,who)  # is_owner_box and Master alone are insufficient.
-        await denied(second,who)
+        await denied(box,who,"license missing or ambiguous")  # Master/owner flag alone is insufficient.
+        await denied(second,who,"license missing or ambiguous")
         # Fixture capacity is read from the real catalog in CI; no production
         # capacity or duration is implied by these synthetic values.
         async def grant(start_seconds,end_seconds):
@@ -181,13 +199,31 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
         assert tuple(limits)==tuple(await owner.fetchrow(
             "SELECT members_limit,quotas_limit FROM public.platform_license_plans WHERE tier='ESSENCIAL'"))
         await denied(box,paid_admin)
-        await denied(second,who)
+        await denied(second,who,"license missing or ambiguous")
         for role in ("frcaixinha_pg18_app","frcaixinha_pg18_auth","frcaixinha_pg18_verifier",
                      "frcaixinha_app_role","frcaixinha_auth_role","frcaixinha_verifier_role"):
             for relation in ("fr_v23_institutional_grant_ci","fr_v23_institutional_revocation_ci"):
                 for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE"):
                     assert not await owner.fetchval("SELECT has_table_privilege($1::name,$2::text,$3::text)",role,"public."+relation,privilege)
+                for privilege in ("SELECT","INSERT","UPDATE","REFERENCES"):
+                    assert not await owner.fetchval("SELECT has_any_column_privilege($1::name,$2::text,$3::text)",role,"public."+relation,privilege)
             assert not await owner.fetchval("SELECT has_function_privilege($1::name,$2::text,$3::text)",role,signature,"EXECUTE")
+        # Confirm the privileged function's row lock cannot be used to mutate the grant.
+        savepoint=owner.transaction()
+        await savepoint.start()
+        try:
+            await owner.execute("SET LOCAL ROLE frcaixinha_pg18_v23_owner_ci")
+            try:
+                await owner.execute("UPDATE public.fr_v23_institutional_grant_ci SET singleton=true WHERE singleton")
+            except asyncpg.PostgresError as exc:
+                # The immutable trigger can run before the restrictive WITH CHECK.
+                assert (exc.sqlstate=="42501" or
+                        (exc.sqlstate=="P0001" and exc.message=="immutable V23")), exc.sqlstate
+            else:
+                raise AssertionError("R105C469_DEFINER_MUTATION_ACCEPTED")
+        finally:
+            await savepoint.rollback()
+        assert await owner.fetchval("SELECT current_user")=="postgres"
         assert await owner.fetchval("SELECT count(*) FROM public.saas_license_entitlements WHERE tenant_id=$1",box)==0
         assert await owner.fetchval("SELECT count(*) FROM public.saas_payment_intents WHERE tenant_id=$1",box)==0
         await owner.execute("UPDATE public.tenants SET is_owner_box=false WHERE id=$1",box)
@@ -206,7 +242,9 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
         await tx.rollback()
     assert await owner.fetchval("SELECT pg_get_functiondef($1::text::regprocedure)",signature)==definition
     assert await owner.fetchval("SELECT to_regclass('public.fr_v23_institutional_grant_ci')") is None
+    assert await owner.fetchval("SELECT to_regclass('public.fr_v23_institutional_revocation_ci')") is None
     print("R105C468_INSTITUTIONAL_CANONICAL_LICENSE_CI_ROLLBACK=PASS")
+    print("R105C469_OWNER_RLS_AND_DOMAIN_DENIALS=PASS")
 
 async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token, member_token):
     """Rehearse a narrow manual-only ACL in the existing disposable transaction.
