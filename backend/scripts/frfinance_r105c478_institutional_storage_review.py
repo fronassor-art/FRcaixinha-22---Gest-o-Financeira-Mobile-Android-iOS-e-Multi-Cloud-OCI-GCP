@@ -6,6 +6,7 @@ deliberately inert: no canonical reader, issuer, commercial trigger or data.
 from __future__ import annotations
 
 import argparse
+from ipaddress import IPv4Address, IPv4Network
 
 OWNER = "frc_ai_owner"
 LICENSE_DEFINITION = "5900920d154a803d21e9d6d10efc797c757af32dc366984339886969410220ea"
@@ -17,9 +18,27 @@ BASE = ("fr_v23_institutional_issuance_fence", "fr_v23_institutional_grant",
 def names(ci=False):
     return tuple("public." + n + ("_review_ci" if ci else "") for n in BASE)
 
-def guard(ci=False):
+def guard(ci=False, *, ci_server_addr=None, ci_backend_pid=None):
     target = "frcaixinha_ci" if ci else "frcaixinha_aistudio_dev"
     port = 5432 if ci else 5433
+    address = "127.0.0.1"
+    session_guard = ""
+    if ci:
+        # A Docker-published loopback endpoint is not loopback from the
+        # server's perspective. Bind the disposable preview to the exact
+        # private IPv4 address and backend PID of the attested connection.
+        if not isinstance(ci_server_addr, str):
+            raise ValueError("CI_SERVER_ADDRESS_REQUIRED")
+        ip = IPv4Address(ci_server_addr)
+        if not any(ip in IPv4Network(cidr) for cidr in
+                   ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            raise ValueError("CI_SERVER_ADDRESS_NOT_PRIVATE")
+        if type(ci_backend_pid) is not int or not 0 < ci_backend_pid <= 2147483647:
+            raise ValueError("CI_BACKEND_PID_REQUIRED")
+        address = str(ip)
+        session_guard = f"\n     OR pg_backend_pid() IS DISTINCT FROM {ci_backend_pid}"
+    elif ci_server_addr is not None or ci_backend_pid is not None:
+        raise ValueError("CI_PINS_FORBIDDEN_IN_ORACLE_PREVIEW")
     canon = "" if ci else f"""
   IF NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner
     WHERE p.oid=to_regprocedure('public.fr_v23_license(uuid,uuid)')
@@ -33,7 +52,7 @@ def guard(ci=False):
 BEGIN
   IF current_database()<>'{target}' OR current_user<>'postgres'
      OR session_user<>current_user OR inet_server_port() IS DISTINCT FROM {port}
-     OR inet_server_addr() IS DISTINCT FROM '127.0.0.1'::inet
+     OR inet_server_addr() IS DISTINCT FROM '{address}'::inet{session_guard}
      OR current_setting('server_version_num')::int NOT BETWEEN 180000 AND 189999
      OR pg_is_in_recovery()
   THEN RAISE EXCEPTION 'R105C478_WRONG_TARGET'; END IF;
@@ -44,11 +63,11 @@ BEGIN
 END $r478$;
 """
 
-def forward(ci=False):
+def forward(ci=False, *, ci_server_addr=None, ci_backend_pid=None):
     f,g,v=names(ci)
     roles="PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role"
     roles+=",frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier,frcaixinha_pg18_v23_owner_ci" if ci else ",frc_ai_v23_owner"
-    out=guard(ci)+f"""
+    out=guard(ci, ci_server_addr=ci_server_addr, ci_backend_pid=ci_backend_pid)+f"""
 CREATE TABLE {f} (
  singleton boolean PRIMARY KEY CHECK(singleton),
  tenant_id uuid NOT NULL UNIQUE REFERENCES public.tenants(id),
@@ -92,9 +111,9 @@ COMMENT ON TABLE {t} IS '{MARK}';
 """
     return out
 
-def reverse(ci=False):
+def reverse(ci=False, *, ci_server_addr=None, ci_backend_pid=None):
     tables=names(ci)
-    out=guard(ci)
+    out=guard(ci, ci_server_addr=ci_server_addr, ci_backend_pid=ci_backend_pid)
     for t in tables:
         out+=f"LOCK TABLE {t} IN ACCESS EXCLUSIVE MODE;\n"
     out+="DO $empty$\nBEGIN\n"

@@ -355,8 +355,35 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
             assert preview.endswith("ROLLBACK;\n") and "COMMIT;" not in preview
         # Use the same empty-storage forward/reverse builder in PG18 CI,
         # with isolated names and a pinned CI target, no real grant.
-        await owner.execute(review["forward"](ci=True))
+        ci_pins=dict(ci=True,ci_server_addr=await owner.fetchval("SELECT host(inet_server_addr())"),
+                     ci_backend_pid=owner.get_server_pid())
+        # Parent already attested GITHUB_ACTIONS, isolation, flags, database,
+        # role, port and PG version. A mismatching server or backend must fail
+        # before DDL, even within this authenticated disposable session.
+        for bad in (
+            {**ci_pins,"ci_server_addr":"127.0.0.2" if ci_pins["ci_server_addr"]!="127.0.0.2" else "127.0.0.3"},
+            {**ci_pins,"ci_backend_pid":ci_pins["ci_backend_pid"]+1},
+        ):
+            try:
+                async with owner.transaction():
+                    await owner.execute(review["forward"](**bad))
+            except asyncpg.RaiseError as exc:
+                assert exc.message=="R105C478_WRONG_TARGET"
+            else:
+                raise AssertionError("R105C479_WRONG_CI_PIN_ACCEPTED")
+        for invalid in ({"ci":True}, {**ci_pins,"ci_server_addr":"8.8.8.8"},
+                        {**ci_pins,"ci":False}, {**ci_pins,"ci_backend_pid":True}):
+            try:
+                review["forward"](**invalid)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("R105C479_INVALID_CI_PIN_ACCEPTED")
         storage=review["names"](ci=True)
+        for relation in storage:
+            assert await owner.fetchval("SELECT to_regclass($1)",relation) is None
+        print("R105C479_CI_ADDRESS_AND_SESSION_PIN_NEGATIVES=PASS")
+        await owner.execute(review["forward"](**ci_pins))
         for relation in storage:
             assert await owner.fetchval("""SELECT c.relrowsecurity AND c.relforcerowsecurity
               AND r.rolname='frc_ai_owner' FROM pg_class c JOIN pg_roles r ON r.oid=c.relowner
@@ -374,7 +401,7 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
             await owner.execute("INSERT INTO "+storage[0]+"(singleton,tenant_id) VALUES(true,$1)",box)
             try:
                 async with owner.transaction():
-                    await owner.execute(review["reverse"](ci=True))
+                    await owner.execute(review["reverse"](**ci_pins))
             except asyncpg.RaiseError as exc:
                 assert exc.message=="R105C478_REVERSE_REFUSES_NOT_EMPTY_OR_DRIFT"
             else:
@@ -382,7 +409,7 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
             assert await owner.fetchval("SELECT count(*) FROM "+storage[0])==1
         finally:
             await occupied.rollback()
-        await owner.execute(review["reverse"](ci=True))
+        await owner.execute(review["reverse"](**ci_pins))
         for relation in storage:
             assert await owner.fetchval("SELECT to_regclass($1)",relation) is None
         print("R105C478_EMPTY_STORAGE_FORWARD_REVERSE_AND_OCCUPIED_DENIAL_CI=PASS")
