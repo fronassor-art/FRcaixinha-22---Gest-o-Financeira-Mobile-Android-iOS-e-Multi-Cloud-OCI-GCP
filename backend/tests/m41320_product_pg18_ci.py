@@ -94,9 +94,29 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
           );
           CREATE TABLE public.fr_v23_institutional_revocation_ci (
             singleton boolean PRIMARY KEY REFERENCES public.fr_v23_institutional_grant_ci(singleton),
-            decision_hash text NOT NULL CHECK(decision_hash ~ '^[0-9a-f]{64}$'),
-            recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+            decision_hash text CHECK(decision_hash ~ '^[0-9a-f]{64}$'),
+            recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            revoked_at timestamptz,
+            CHECK ((revoked_at IS NULL) = (decision_hash IS NULL)),
+            CHECK (revoked_at IS NULL OR revoked_at >= recorded_at)
           );
+          -- A committed state row must exist before any institutional right is
+          -- usable. On revocation update that same tuple; a stale SELECT FOR
+          -- SHARE then rechecks it (or gets serialization failure).
+          CREATE FUNCTION public.r105c471_ci_revoke_once() RETURNS trigger
+          LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+          BEGIN
+            IF OLD.revoked_at IS NOT NULL OR OLD.decision_hash IS NOT NULL
+               OR NEW.singleton IS DISTINCT FROM OLD.singleton
+               OR NEW.recorded_at IS DISTINCT FROM OLD.recorded_at
+               OR NEW.decision_hash IS NULL OR NEW.revoked_at IS NULL
+            THEN RAISE EXCEPTION 'institutional revocation immutable' USING ERRCODE='23514'; END IF;
+            NEW.revoked_at:=clock_timestamp();
+            RETURN NEW;
+          END $$;
+          REVOKE ALL ON FUNCTION public.r105c471_ci_revoke_once() FROM PUBLIC,
+              frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
+              frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier;
           ALTER TABLE public.fr_v23_institutional_grant_ci ENABLE ROW LEVEL SECURITY;
           ALTER TABLE public.fr_v23_institutional_grant_ci FORCE ROW LEVEL SECURITY;
           ALTER TABLE public.fr_v23_institutional_revocation_ci ENABLE ROW LEVEL SECURITY;
@@ -108,7 +128,8 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
           -- Row locking needs UPDATE on one column, not permission to change rows.
           GRANT SELECT ON public.fr_v23_institutional_grant_ci,public.fr_v23_institutional_revocation_ci
             TO frcaixinha_pg18_v23_owner_ci;
-          GRANT UPDATE (singleton) ON public.fr_v23_institutional_grant_ci TO frcaixinha_pg18_v23_owner_ci;
+          GRANT UPDATE (singleton) ON public.fr_v23_institutional_grant_ci,public.fr_v23_institutional_revocation_ci
+            TO frcaixinha_pg18_v23_owner_ci;
           CREATE POLICY r105c469_grant_read ON public.fr_v23_institutional_grant_ci
             FOR SELECT TO frcaixinha_pg18_v23_owner_ci USING (true);
           CREATE POLICY r105c469_revocation_read ON public.fr_v23_institutional_revocation_ci
@@ -121,8 +142,14 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
             FOR EACH ROW EXECUTE FUNCTION public.fr_v23_immutable();
           CREATE TRIGGER immutable_truncate BEFORE TRUNCATE ON public.fr_v23_institutional_grant_ci
             FOR EACH STATEMENT EXECUTE FUNCTION public.fr_v23_immutable();
-          CREATE TRIGGER immutable_row BEFORE UPDATE OR DELETE ON public.fr_v23_institutional_revocation_ci
+          CREATE POLICY r105c471_revocation_lock ON public.fr_v23_institutional_revocation_ci
+            FOR UPDATE TO frcaixinha_pg18_v23_owner_ci USING (true) WITH CHECK (false);
+          CREATE POLICY r105c471_revocation_no_write ON public.fr_v23_institutional_revocation_ci AS RESTRICTIVE
+            FOR UPDATE TO frcaixinha_pg18_v23_owner_ci USING (true) WITH CHECK (false);
+          CREATE TRIGGER immutable_row BEFORE DELETE ON public.fr_v23_institutional_revocation_ci
             FOR EACH ROW EXECUTE FUNCTION public.fr_v23_immutable();
+          CREATE TRIGGER revoke_once BEFORE UPDATE ON public.fr_v23_institutional_revocation_ci
+            FOR EACH ROW EXECUTE FUNCTION public.r105c471_ci_revoke_once();
           CREATE TRIGGER immutable_truncate BEFORE TRUNCATE ON public.fr_v23_institutional_revocation_ci
             FOR EACH STATEMENT EXECUTE FUNCTION public.fr_v23_immutable();
         """)
@@ -134,6 +161,7 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
  IF EXISTS(SELECT 1 FROM public.fr_v23_institutional_grant_ci WHERE tenant_id=p_tenant) THEN
   SELECT g.members_limit,g.quotas_limit INTO members_limit,quotas_limit
   FROM public.fr_v23_institutional_grant_ci g
+  JOIN public.fr_v23_institutional_revocation_ci r ON r.singleton=g.singleton
   JOIN public.tenants t ON t.id=g.tenant_id
   JOIN public.users u ON u.id=g.admin_id
   JOIN public.memberships m ON m.tenant_id=t.id AND m.user_id=u.id
@@ -144,10 +172,10 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
     AND p.status='ACTIVE' AND p.members_limit=g.members_limit AND p.quotas_limit=g.quotas_limit
     AND g.recorded_at<=g.valid_from AND g.valid_from<=clock_timestamp()
     AND g.valid_until>clock_timestamp()
-    AND NOT EXISTS(SELECT 1 FROM public.fr_v23_institutional_revocation_ci r WHERE r.singleton=g.singleton)
+    AND r.revoked_at IS NULL AND r.decision_hash IS NULL
     AND NOT EXISTS(SELECT 1 FROM public.saas_license_entitlements e WHERE e.tenant_id=g.tenant_id
         AND e.status='ACTIVE' AND e.valid_until>clock_timestamp())
-  FOR SHARE OF g,t,u,m,p;
+  FOR SHARE OF g,t,u,m,p,r;
   IF NOT FOUND THEN RAISE EXCEPTION 'institutional license unavailable' USING ERRCODE='42501'; END IF;
   RETURN NEXT;
   RETURN;
@@ -179,13 +207,22 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
         await denied(second,who,"license missing or ambiguous")
         # Fixture capacity is read from the real catalog in CI; no production
         # capacity or duration is implied by these synthetic values.
-        async def grant(start_seconds,end_seconds):
+        async def grant(start_seconds,end_seconds, with_fence=True):
             await owner.execute("""INSERT INTO public.fr_v23_institutional_grant_ci
                (singleton,tenant_id,admin_id,plan_tier,members_limit,quotas_limit,valid_from,valid_until,decision_hash,recorded_at)
                SELECT true,$1,$2,tier,members_limit,quotas_limit,
                  now()+$4::integer*interval '1 second',now()+$5::integer*interval '1 second',$3,
                  LEAST(now(),now()+($4::integer-1)*interval '1 second')
                FROM public.platform_license_plans WHERE tier='ESSENCIAL'""",box,who,"a"*64,start_seconds,end_seconds)
+            if with_fence:
+                await owner.execute("INSERT INTO public.fr_v23_institutional_revocation_ci(singleton) VALUES(true)")
+        savepoint=owner.transaction()
+        await savepoint.start()
+        try:
+            await grant(-1,3600,with_fence=False)
+            await denied(box,who)
+        finally:
+            await savepoint.rollback()
         for begin,end in ((-3600,-1800),(1800,3600)):
             savepoint=owner.transaction()
             await savepoint.start()
@@ -208,21 +245,26 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
                 for privilege in ("SELECT","INSERT","UPDATE","REFERENCES"):
                     assert not await owner.fetchval("SELECT has_any_column_privilege($1::name,$2::text,$3::text)",role,"public."+relation,privilege)
             assert not await owner.fetchval("SELECT has_function_privilege($1::name,$2::text,$3::text)",role,signature,"EXECUTE")
-        # Confirm the privileged function's row lock cannot be used to mutate the grant.
-        savepoint=owner.transaction()
-        await savepoint.start()
-        try:
-            await owner.execute("SET LOCAL ROLE frcaixinha_pg18_v23_owner_ci")
+        # Confirm neither row lock grants the definer authority to mutate.
+        for sql in (
+            "UPDATE public.fr_v23_institutional_grant_ci SET singleton=true WHERE singleton",
+            "UPDATE public.fr_v23_institutional_revocation_ci SET singleton=true WHERE singleton",
+        ):
+            savepoint=owner.transaction()
+            await savepoint.start()
             try:
-                await owner.execute("UPDATE public.fr_v23_institutional_grant_ci SET singleton=true WHERE singleton")
-            except asyncpg.PostgresError as exc:
-                # The immutable trigger can run before the restrictive WITH CHECK.
-                assert (exc.sqlstate=="42501" or
-                        (exc.sqlstate=="P0001" and exc.message=="immutable V23")), exc.sqlstate
-            else:
-                raise AssertionError("R105C469_DEFINER_MUTATION_ACCEPTED")
-        finally:
-            await savepoint.rollback()
+                await owner.execute("SET LOCAL ROLE frcaixinha_pg18_v23_owner_ci")
+                try:
+                    await owner.execute(sql)
+                except asyncpg.PostgresError as exc:
+                    # Immutable/monotonic triggers may precede restrictive WITH CHECK.
+                    assert (exc.sqlstate=="42501" or
+                            (exc.sqlstate=="P0001" and exc.message=="immutable V23") or
+                            (exc.sqlstate=="23514" and exc.message=="institutional revocation immutable")), exc.sqlstate
+                else:
+                    raise AssertionError("R105C469_DEFINER_MUTATION_ACCEPTED")
+            finally:
+                await savepoint.rollback()
         assert await owner.fetchval("SELECT current_user")=="postgres"
         assert await owner.fetchval("SELECT count(*) FROM public.saas_license_entitlements WHERE tenant_id=$1",box)==0
         assert await owner.fetchval("SELECT count(*) FROM public.saas_payment_intents WHERE tenant_id=$1",box)==0
@@ -235,8 +277,20 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
         await owner.execute("UPDATE public.memberships SET status='SUSPENSA' WHERE tenant_id=$1 AND user_id=$2",box,who)
         await denied(box,who)
         await owner.execute("UPDATE public.memberships SET status='ATIVA' WHERE tenant_id=$1 AND user_id=$2",box,who)
-        await owner.execute("INSERT INTO public.fr_v23_institutional_revocation_ci(singleton,decision_hash) VALUES(true,$1)","b"*64)
+        await owner.execute("""UPDATE public.fr_v23_institutional_revocation_ci
+          SET decision_hash=$1,revoked_at=clock_timestamp() WHERE singleton""","b"*64)
         await denied(box,who)
+        for sql in (
+            "UPDATE public.fr_v23_institutional_revocation_ci SET revoked_at=NULL,decision_hash=NULL WHERE singleton",
+            "UPDATE public.fr_v23_institutional_revocation_ci SET decision_hash=repeat('c',64) WHERE singleton",
+        ):
+            try:
+                async with owner.transaction():
+                    await owner.execute(sql)
+            except asyncpg.CheckViolationError as exc:
+                assert exc.message=="institutional revocation immutable"
+            else:
+                raise AssertionError("R105C471_REVOCATION_REWRITTEN")
         assert tuple(await owner.fetchrow(read,paid_tenant,paid_admin)) == tuple(paid_before)
     finally:
         await tx.rollback()
@@ -244,7 +298,103 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
     assert await owner.fetchval("SELECT to_regclass('public.fr_v23_institutional_grant_ci')") is None
     assert await owner.fetchval("SELECT to_regclass('public.fr_v23_institutional_revocation_ci')") is None
     print("R105C468_INSTITUTIONAL_CANONICAL_LICENSE_CI_ROLLBACK=PASS")
+    assert await owner.fetchval("SELECT to_regprocedure('public.r105c471_ci_revoke_once()')") is None
     print("R105C469_OWNER_RLS_AND_DOMAIN_DENIALS=PASS")
+    print("R105C471_MONOTONIC_REVOCATION_CANONICAL_CI=PASS")
+
+
+async def exercise_r105c471_fence_concurrency(owner):
+    """Exercise the exact revocation tuple predicate/lock in disposable PG18.
+
+    The preceding canonical license exercise proves integration/RLS; this
+    independent committed fixture proves the lock primitive across connections,
+    not an operational grant or a live-cycle financial transaction.
+    """
+    if (os.getenv("GITHUB_ACTIONS")!="true" or os.getenv("FRCAIXINHA_CI_ISOLATED")!="1"
+            or any(os.getenv(k)!="OFF" for k in ("PIX_REAL","PAGAMENTOS_REAIS","ATIVACAO_REAL"))
+            or not await owner.fetchval("""SELECT current_database()='frcaixinha_ci'
+                AND session_user='postgres' AND current_user='postgres'
+                AND inet_server_port()=5432
+                AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999""")):
+        raise RuntimeError("R105C471_DISPOSABLE_ONLY")
+    assert not owner.is_in_transaction()
+    relation="public.fr_v23_institutional_fence_race_ci"
+    assert await owner.fetchval("SELECT to_regclass($1)",relation) is None
+    peer=None
+    pending=None
+    created=False
+    read="""SELECT r.id FROM public.fr_v23_institutional_fence_race_ci r
+        WHERE r.id=$1 AND r.revoked_at IS NULL AND r.decision_hash IS NULL FOR SHARE OF r"""
+    revoke="""UPDATE public.fr_v23_institutional_fence_race_ci
+        SET revoked_at=clock_timestamp(),decision_hash=repeat('a',64)
+        WHERE id=$1 AND revoked_at IS NULL AND decision_hash IS NULL"""
+    async def expect_blocked():
+        for _ in range(500):
+            if pending.done():
+                raise AssertionError("R105C471_EXPECTED_LOCK_WAIT_NOT_OBSERVED")
+            if await owner.fetchval("SELECT $1::int=ANY(pg_blocking_pids($2::int))",
+                                    owner.get_server_pid(),peer.get_server_pid()):
+                return
+            await asyncio.sleep(0.02)
+        raise AssertionError("R105C471_LOCK_WAIT_TIMEOUT")
+    try:
+        await owner.execute("""CREATE TABLE public.fr_v23_institutional_fence_race_ci (
+            id integer PRIMARY KEY, revoked_at timestamptz,
+            decision_hash text CHECK(decision_hash ~ '^[0-9a-f]{64}$'),
+            CHECK ((revoked_at IS NULL) = (decision_hash IS NULL))
+        )""")
+        created=True
+        await owner.execute("""ALTER TABLE public.fr_v23_institutional_fence_race_ci ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE public.fr_v23_institutional_fence_race_ci FORCE ROW LEVEL SECURITY;
+            REVOKE ALL ON public.fr_v23_institutional_fence_race_ci FROM PUBLIC,
+              frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
+              frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier;
+            INSERT INTO public.fr_v23_institutional_fence_race_ci(id) VALUES(1),(2),(3)""")
+        peer=await asyncpg.connect(host="127.0.0.1",port=5432,database="frcaixinha_ci",
+                                   user="postgres",password="ci-test-only")
+        await peer.execute("SET statement_timeout='20s'")
+        # Revocation wins: a read with an older statement snapshot blocks
+        # on the changed tuple; READ COMMITTED must recheck and deny it.
+        async with owner.transaction(isolation="read_committed"):
+            assert await owner.execute(revoke,1)=="UPDATE 1"
+            pending=asyncio.create_task(peer.fetchval(read,1))
+            await expect_blocked()
+        assert await asyncio.wait_for(pending,10) is None
+        pending=None
+        # The active right wins first: revocation waits until the operation
+        # releases its share lock, then subsequent admission sees no right.
+        async with owner.transaction(isolation="read_committed"):
+            assert await owner.fetchval(read,2)==2
+            pending=asyncio.create_task(peer.execute(revoke,2))
+            await expect_blocked()
+        assert await asyncio.wait_for(pending,10)=="UPDATE 1"
+        pending=None
+        assert await owner.fetchval(read,2) is None
+        # A stale REPEATABLE READ snapshot must not treat the old tuple as
+        # current. PostgreSQL returns serialization failure (40001).
+        try:
+            async with peer.transaction(isolation="repeatable_read"):
+                assert await peer.fetchval("SELECT id FROM "+relation+" WHERE id=3")==3
+                assert await owner.execute(revoke,3)=="UPDATE 1"
+                await peer.fetchval(read,3)
+        except asyncpg.SerializationError as exc:
+            assert exc.sqlstate=="40001"
+        else:
+            raise AssertionError("R105C471_STALE_SNAPSHOT_ACCEPTED")
+        assert await owner.fetchval(read,3) is None
+    finally:
+        if pending is not None:
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending,return_exceptions=True)
+        try:
+            if peer is not None:
+                await peer.close()
+        finally:
+            if created:
+                await owner.execute("DROP TABLE public.fr_v23_institutional_fence_race_ci")
+    assert await owner.fetchval("SELECT to_regclass($1)",relation) is None
+    print("R105C471_REVOCATION_LOCK_ORDER_AND_STALE_SNAPSHOT_CI=PASS")
 
 async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token, member_token):
     """Rehearse a narrow manual-only ACL in the existing disposable transaction.
@@ -665,6 +815,7 @@ async def main():
             ent,pay=await seed_license(t,admin,"MONTHLY",8990)
             other_ent,other_pay=await seed_license(other,other_admin,"ANNUAL",70033)
             await exercise_r105c468_institutional_license(owner,t,admin)
+            await exercise_r105c471_fence_concurrency(owner)
             assert await owner.fetchval("SELECT quotas_limit FROM public.fr_v23_license($1,$2)",other,other_admin)==40
             await owner.execute("UPDATE public.saas_payment_intents SET expected_amount_cents=70034 WHERE id=$1",other_pay)
             try:
