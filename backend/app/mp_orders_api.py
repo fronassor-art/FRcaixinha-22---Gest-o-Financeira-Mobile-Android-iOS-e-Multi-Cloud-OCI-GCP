@@ -222,21 +222,29 @@ async def create_order_pix(
         data=_read_json(response),command=command,credentials=credentials)
 
 
-async def read_order_pix(
-    *, order_id: str,command: PixPaymentCommand,
-    credentials: ProviderCredentials,transport: httpx.AsyncBaseTransport|None=None,
-) -> OrdersReadReport:
+def build_read_order_pix_request(
+    *, order_id: str, command: PixPaymentCommand,
+    credentials: ProviderCredentials,
+) -> httpx.Request:
     _expected(command,credentials)
     if type(order_id) is not str or not _ORDER.fullmatch(order_id):
         raise ProviderRequestBlocked("ID Order inválido")
-    credentials.require(purpose="IN",network=transport is None)
-    request=httpx.Request(
+    return httpx.Request(
         "GET",BASE+"/v1/orders/"+order_id,
         headers={
             "Authorization":"Bearer "+credentials.access_token,
             "Accept":"application/json",
         },
     )
+
+
+async def read_order_pix(
+    *, order_id: str,command: PixPaymentCommand,
+    credentials: ProviderCredentials,transport: httpx.AsyncBaseTransport|None=None,
+) -> OrdersReadReport:
+    _expected(command,credentials)
+    credentials.require(purpose="IN",network=transport is None)
+    request=build_read_order_pix_request(order_id=order_id,command=command,credentials=credentials)
     response=await _send(
         request,transport=transport,
         approved_network=credentials.server_approved_for_real_network,

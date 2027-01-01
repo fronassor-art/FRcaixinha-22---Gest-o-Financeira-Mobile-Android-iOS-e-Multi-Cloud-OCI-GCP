@@ -16,6 +16,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install httpx==0.28.1 fastapi==0.115.8 asyncpg==0.30.0
       - run: python -B -m unittest backend.tests.test_r105c397_incoming_pix -v
+      - run: python -B -m unittest backend.tests.test_r105c480_orders_egress_review -v
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

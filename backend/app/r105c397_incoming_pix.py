@@ -15,7 +15,9 @@ from uuid import UUID
 import httpx
 
 from .m40840_financial_sql_release_no_go import require_nonproduction_financial_sql
-from .mp_orders_api import create_order_pix, read_order_pix, OrdersPixCheckout
+from .mp_orders_api import (create_order_pix, read_order_pix, OrdersPixCheckout,
+    build_create_order_pix_request, build_read_order_pix_request)
+from .r105c480_orders_egress_review import review_order_request
 from .mp_orders_ledger_plan import build_orders_ledger_plan, OrdersJournalPlan
 from .mp_orders_settlement import TrustedSettlementReader
 from .mp_orders_webhook import SignedOrderEvent, verify_order_notification
@@ -147,15 +149,21 @@ class IncomingPixCandidate:
     # OrdersCollectionProvider port; never call without scoped_command.
     async def create(self, *, command, payer_email):
         _require_ci()
+        credentials=self._credentials(command)
+        request=build_create_order_pix_request(command=command,credentials=credentials,payer_email=payer_email)
+        review_order_request(request=request,command=command,credentials=credentials,payer_email=payer_email)
         return await create_order_pix(
-            command=command, credentials=self._credentials(command),
+            command=command, credentials=credentials,
             payer_email=payer_email, transport=self._transport,
         )
 
     async def get(self, *, command, order_id):
         _require_ci()
+        credentials=self._credentials(command)
+        request=build_read_order_pix_request(command=command,credentials=credentials,order_id=order_id)
+        review_order_request(request=request,command=command,credentials=credentials,order_id=order_id)
         return await read_order_pix(
-            command=command, credentials=self._credentials(command),
+            command=command, credentials=credentials,
             order_id=order_id, transport=self._transport,
         )
 
