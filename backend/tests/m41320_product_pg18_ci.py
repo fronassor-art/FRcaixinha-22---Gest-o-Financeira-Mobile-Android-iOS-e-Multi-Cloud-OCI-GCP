@@ -183,6 +183,11 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
     assert tuple(definer)==("frcaixinha_pg18_v23_owner_ci",True,False,False,False), "unexpected license definer"
     paid_before = await owner.fetchrow(read, paid_tenant, paid_admin)
     assert paid_before is not None
+    entitlement_acl_query="""SELECT c.relacl::text,a.attname,a.attacl::text
+       FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+       WHERE c.oid='public.saas_license_entitlements'::regclass
+         AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"""
+    entitlement_acl_before=await owner.fetch(entitlement_acl_query)
     commercial_triggers_before=await owner.fetch("""
        SELECT tgname,pg_get_triggerdef(oid) AS definition FROM pg_trigger
        WHERE tgrelid='public.saas_license_entitlements'::regclass AND NOT tgisinternal
@@ -342,9 +347,66 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
         # Install the actual-table trigger design only in this disposable
         # transaction. No production migration, role or application grant.
         await owner.execute(R105C475_FENCE_CI_DDL)
+        import runpy
+        review=runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                  "scripts/frfinance_r105c478_institutional_storage_review.py"))
+        for undo in (False,True):
+            preview=review["render_review"](undo)
+            assert preview.endswith("ROLLBACK;\n") and "COMMIT;" not in preview
+        # Use the same empty-storage forward/reverse builder in PG18 CI,
+        # with isolated names and a pinned CI target, no real grant.
+        await owner.execute(review["forward"](ci=True))
+        storage=review["names"](ci=True)
+        for relation in storage:
+            assert await owner.fetchval("""SELECT c.relrowsecurity AND c.relforcerowsecurity
+              AND r.rolname='frc_ai_owner' FROM pg_class c JOIN pg_roles r ON r.oid=c.relowner
+              WHERE c.oid=$1::text::regclass""",relation)
+            assert await owner.fetchval("SELECT count(*) FROM "+relation)==0
+            for role in ("frcaixinha_pg18_app","frcaixinha_pg18_auth",
+                         "frcaixinha_pg18_verifier","frcaixinha_pg18_v23_owner_ci"):
+                for priv in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE"):
+                    assert not await owner.fetchval("SELECT has_table_privilege($1::name,$2::text,$3::text)",role,relation,priv)
+                for priv in ("SELECT","INSERT","UPDATE","REFERENCES"):
+                    assert not await owner.fetchval("SELECT has_any_column_privilege($1::name,$2::text,$3::text)",role,relation,priv)
+        occupied=owner.transaction()
+        await occupied.start()
+        try:
+            await owner.execute("INSERT INTO "+storage[0]+"(singleton,tenant_id) VALUES(true,$1)",box)
+            try:
+                async with owner.transaction():
+                    await owner.execute(review["reverse"](ci=True))
+            except asyncpg.RaiseError as exc:
+                assert exc.message=="R105C478_REVERSE_REFUSES_NOT_EMPTY_OR_DRIFT"
+            else:
+                raise AssertionError("R105C478_REVERSE_DROPPED_OCCUPIED_STATE")
+            assert await owner.fetchval("SELECT count(*) FROM "+storage[0])==1
+        finally:
+            await occupied.rollback()
+        await owner.execute(review["reverse"](ci=True))
+        for relation in storage:
+            assert await owner.fetchval("SELECT to_regclass($1)",relation) is None
+        print("R105C478_EMPTY_STORAGE_FORWARD_REVERSE_AND_OCCUPIED_DENIAL_CI=PASS")
+        # The exact R105C477 trigger bodies now run under the existing
+        # nonsuperuser owner. No new role and no grant to the V2.3 reader.
+        await owner.execute(review["CI_TRIGGER_OWNER_SQL"])
+        for fn in ("r105c475_ci_reserve_institutional","r105c475_ci_refresh_commercial"):
+            assert await owner.fetchval("""SELECT p.prosecdef AND r.rolname='frc_ai_owner'
+               AND NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcanlogin
+               AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+               FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner
+               WHERE p.oid=$1::text::regprocedure""","public."+fn+"()")
         await owner.execute("""INSERT INTO public.fr_v23_institutional_issuance_fence_ci(singleton,tenant_id,commercial)
             SELECT true,$1,COALESCE(range_agg(tstzrange(valid_from,valid_until,'[)')),'{}'::tstzmultirange)
             FROM public.saas_license_entitlements WHERE tenant_id=$1 AND status='ACTIVE'""",box)
+        async with owner.transaction():
+            await owner.execute("SET LOCAL ROLE frc_ai_owner")
+            assert await owner.fetchval("""SELECT count(tenant_id) FROM public.saas_license_entitlements
+                WHERE tenant_id=$1""",paid_tenant)==0
+            assert not await owner.fetchval("""SELECT has_column_privilege(current_user,
+                'public.saas_license_entitlements','id','SELECT')""")
+            assert not await owner.fetchval("""SELECT has_table_privilege(current_user,
+                'public.saas_license_entitlements','UPDATE')""")
+            await owner.execute("RESET ROLE")
         assert await owner.fetchval("""SELECT commercial='{}'::tstzmultirange
             FROM public.fr_v23_institutional_issuance_fence_ci WHERE singleton""")
         async def overlap_denied(operation):
@@ -495,6 +557,10 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
     assert await owner.fetch("""SELECT tgname,pg_get_triggerdef(oid) AS definition FROM pg_trigger
         WHERE tgrelid='public.saas_license_entitlements'::regclass AND NOT tgisinternal ORDER BY tgname""")==commercial_triggers_before
     print("R105C475_ACTUAL_TABLE_ISSUANCE_FENCE_ROLLBACK_CI=PASS")
+    assert not await owner.fetchval("""SELECT EXISTS(SELECT 1 FROM pg_policy
+        WHERE polrelid='public.saas_license_entitlements'::regclass AND polname='r105c478_scoped_entitlement')""")
+    assert await owner.fetch(entitlement_acl_query)==entitlement_acl_before
+    print("R105C478_NONSUPERUSER_SCOPED_TRIGGER_AND_ROLLBACK_CI=PASS")
 
 
 async def exercise_r105c471_fence_concurrency(owner):
