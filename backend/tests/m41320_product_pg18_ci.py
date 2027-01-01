@@ -57,7 +57,7 @@ from app.v23_onboarding_execution import require_onboarding_executor
 
 
 
-async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin):
+async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin, seed_license):
     """CI-only canonical license branch; no real grant or persistent DDL."""
     if (os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("FRCAIXINHA_CI_ISOLATED") != "1"
             or any(os.getenv(k) != "OFF" for k in ("PIX_REAL","PAGAMENTOS_REAIS","ATIVACAO_REAL"))
@@ -174,7 +174,7 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
     AND g.valid_until>clock_timestamp()
     AND r.revoked_at IS NULL AND r.decision_hash IS NULL
     AND NOT EXISTS(SELECT 1 FROM public.saas_license_entitlements e WHERE e.tenant_id=g.tenant_id
-        AND e.status='ACTIVE' AND e.valid_until>clock_timestamp())
+        AND e.status='ACTIVE' AND e.valid_from<g.valid_until AND g.valid_from<e.valid_until)
   FOR SHARE OF g,t,u,m,p,r;
   IF NOT FOUND THEN RAISE EXCEPTION 'institutional license unavailable' USING ERRCODE='42501'; END IF;
   RETURN NEXT;
@@ -235,6 +235,16 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
         limits = await owner.fetchrow(read,box,who)
         assert tuple(limits)==tuple(await owner.fetchrow(
             "SELECT members_limit,quotas_limit FROM public.platform_license_plans WHERE tier='ESSENCIAL'"))
+        # Prove the canonical reader denies overlap with the actual commercial
+        # entitlement relation, then restore the institutional-only fixture.
+        overlap_tx=owner.transaction()
+        await overlap_tx.start()
+        try:
+            await seed_license(box,who,"MONTHLY",8990)
+            await denied(box,who)
+        finally:
+            await overlap_tx.rollback()
+        assert tuple(await owner.fetchrow(read,box,who))==tuple(limits)
         await denied(box,paid_admin)
         await denied(second,who,"license missing or ambiguous")
         for role in ("frcaixinha_pg18_app","frcaixinha_pg18_auth","frcaixinha_pg18_verifier",
@@ -395,6 +405,123 @@ async def exercise_r105c471_fence_concurrency(owner):
                 await owner.execute("DROP TABLE public.fr_v23_institutional_fence_race_ci")
     assert await owner.fetchval("SELECT to_regclass($1)",relation) is None
     print("R105C471_REVOCATION_LOCK_ORDER_AND_STALE_SNAPSHOT_CI=PASS")
+
+async def exercise_r105c474_cross_domain_fence(owner):
+    """A shared-row exclusion primitive for commercial/institutional issuance.
+
+    Only disposable PG18. This tests the cross-domain serialization rule,
+    not an operational grant, a production trigger, or a financial release.
+    """
+    if (os.getenv("GITHUB_ACTIONS")!="true" or os.getenv("FRCAIXINHA_CI_ISOLATED")!="1"
+            or any(os.getenv(k)!="OFF" for k in ("PIX_REAL","PAGAMENTOS_REAIS","ATIVACAO_REAL"))
+            or not await owner.fetchval("""SELECT current_database()='frcaixinha_ci'
+                AND session_user='postgres' AND current_user='postgres'
+                AND inet_server_port()=5432
+                AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999""")):
+        raise RuntimeError("R105C474_DISPOSABLE_ONLY")
+    assert not owner.is_in_transaction()
+    name="public.fr_v23_license_overlap_ci"
+    assert await owner.fetchval("SELECT to_regclass($1)",name) is None
+    created=False
+    peer=None
+    pending=None
+    start=datetime.now(timezone.utc)
+    end=start+timedelta(days=30)
+    later=end+timedelta(days=30)
+    # Each command updates the SAME row, rather than relying on a stale
+    # NOT EXISTS snapshot of the other domain. The CHECK enforces disjoint
+    # half-open ranges even when a blocked UPDATE is re-evaluated.
+    institutional=f"""UPDATE {name} SET institutional=tstzrange($2,$3,'[)')
+        WHERE id=$1 AND institutional IS NULL"""
+    commercial=f"""UPDATE {name} SET commercial=tstzrange($2,$3,'[)')
+        WHERE id=$1 AND commercial IS NULL"""
+    async def blocked():
+        for _ in range(500):
+            if pending.done():
+                raise AssertionError("R105C474_EXPECTED_LOCK_WAIT_NOT_OBSERVED")
+            if await owner.fetchval("SELECT $1::int=ANY(pg_blocking_pids($2::int))",
+                                    owner.get_server_pid(),peer.get_server_pid()):
+                return
+            await asyncio.sleep(.02)
+        raise AssertionError("R105C474_LOCK_WAIT_TIMEOUT")
+    try:
+        await owner.execute(f"""CREATE TABLE {name} (
+          id integer PRIMARY KEY,
+          institutional tstzrange, commercial tstzrange,
+          CONSTRAINT r105c474_disjoint CHECK
+              (institutional IS NULL OR commercial IS NULL OR NOT (institutional && commercial)),
+          CHECK (institutional IS NULL OR
+             (NOT isempty(institutional) AND NOT lower_inf(institutional) AND NOT upper_inf(institutional)
+              AND lower_inc(institutional) AND NOT upper_inc(institutional))),
+          CHECK (commercial IS NULL OR
+             (NOT isempty(commercial) AND NOT lower_inf(commercial) AND NOT upper_inf(commercial)
+              AND lower_inc(commercial) AND NOT upper_inc(commercial)))
+        );
+        ALTER TABLE {name} ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE {name} FORCE ROW LEVEL SECURITY;
+        REVOKE ALL ON {name} FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,
+          frcaixinha_verifier_role,frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier,
+          frcaixinha_pg18_v23_owner_ci;
+        INSERT INTO {name}(id) VALUES(1),(2),(3),(4),(5)""")
+        created=True
+        peer=await asyncpg.connect(host="127.0.0.1",port=5432,database="frcaixinha_ci",
+                                   user="postgres",password="ci-test-only")
+        await peer.execute("SET statement_timeout='20s'")
+        for row_id,first,second in ((1,institutional,commercial),(2,commercial,institutional)):
+            async with owner.transaction(isolation="read_committed"):
+                assert await owner.execute(first,row_id,start,end)=="UPDATE 1"
+                pending=asyncio.create_task(peer.execute(second,row_id,start,end))
+                await blocked()
+            try:
+                await asyncio.wait_for(pending,10)
+            except asyncpg.CheckViolationError as exc:
+                assert exc.constraint_name=="r105c474_disjoint"
+            else:
+                raise AssertionError("R105C474_OVERLAP_COMMITTED")
+            finally:
+                pending=None
+            state=await owner.fetchrow(f"SELECT institutional IS NOT NULL i,commercial IS NOT NULL c FROM {name} WHERE id=$1",row_id)
+            assert tuple(state)==((True,False) if row_id==1 else (False,True))
+        # Adjacent (non-overlapping) terms are permitted by the interval rule.
+        assert await owner.execute(institutional,3,start,end)=="UPDATE 1"
+        assert await owner.execute(commercial,3,end,later)=="UPDATE 1"
+        assert await owner.execute(institutional,3,start,end)=="UPDATE 0"
+        # A transaction with an older snapshot cannot admit a conflicting term.
+        try:
+            async with peer.transaction(isolation="repeatable_read"):
+                assert await peer.fetchval(f"SELECT id FROM {name} WHERE id=4")==4
+                assert await owner.execute(commercial,4,start,end)=="UPDATE 1"
+                await peer.execute(institutional,4,start,end)
+        except asyncpg.SerializationError as exc:
+            assert exc.sqlstate=="40001"
+        else:
+            raise AssertionError("R105C474_STALE_SNAPSHOT_ACCEPTED")
+        # Rollback of the first issuer must leave the other issuer free to win.
+        tx=owner.transaction(isolation="read_committed")
+        await tx.start()
+        try:
+            assert await owner.execute(institutional,5,start,end)=="UPDATE 1"
+            pending=asyncio.create_task(peer.execute(commercial,5,start,end))
+            await blocked()
+        finally:
+            await tx.rollback()
+        assert await asyncio.wait_for(pending,10)=="UPDATE 1"
+        pending=None
+        assert await owner.fetchval(f"SELECT institutional IS NULL AND commercial IS NOT NULL FROM {name} WHERE id=5")
+    finally:
+        if pending is not None:
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending,return_exceptions=True)
+        try:
+            if peer is not None:
+                await peer.close()
+        finally:
+            if created:
+                await owner.execute(f"DROP TABLE {name}")
+    assert await owner.fetchval("SELECT to_regclass($1)",name) is None
+    print("R105C474_CROSS_DOMAIN_OVERLAP_LOCK_CI=PASS")
+
 
 async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token, member_token):
     """Rehearse a narrow manual-only ACL in the existing disposable transaction.
@@ -814,8 +941,9 @@ async def main():
             await post("/cycles",payload,h,403)
             ent,pay=await seed_license(t,admin,"MONTHLY",8990)
             other_ent,other_pay=await seed_license(other,other_admin,"ANNUAL",70033)
-            await exercise_r105c468_institutional_license(owner,t,admin)
+            await exercise_r105c468_institutional_license(owner,t,admin,seed_license)
             await exercise_r105c471_fence_concurrency(owner)
+            await exercise_r105c474_cross_domain_fence(owner)
             assert await owner.fetchval("SELECT quotas_limit FROM public.fr_v23_license($1,$2)",other,other_admin)==40
             await owner.execute("UPDATE public.saas_payment_intents SET expected_amount_cents=70034 WHERE id=$1",other_pay)
             try:
