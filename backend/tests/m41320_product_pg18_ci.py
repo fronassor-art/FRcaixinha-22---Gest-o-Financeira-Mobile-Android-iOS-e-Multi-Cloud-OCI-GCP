@@ -56,6 +56,158 @@ from app.v23_manual_boundary import (
 from app.v23_onboarding_execution import require_onboarding_executor
 
 
+
+async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin):
+    """CI-only canonical license branch; no real grant or persistent DDL."""
+    if (os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("FRCAIXINHA_CI_ISOLATED") != "1"
+            or any(os.getenv(k) != "OFF" for k in ("PIX_REAL","PAGAMENTOS_REAIS","ATIVACAO_REAL"))
+            or not await owner.fetchval("""SELECT current_database()='frcaixinha_ci'
+                AND session_user='postgres' AND current_user='postgres'
+                AND inet_server_port()=5432
+                AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999""")):
+        raise RuntimeError("R105C468_DISPOSABLE_ONLY")
+    signature = "public.fr_v23_license(uuid,uuid)"
+    read = "SELECT members_limit,quotas_limit FROM public.fr_v23_license($1,$2)"
+    definition = await owner.fetchval("SELECT pg_get_functiondef($1::text::regprocedure)", signature)
+    paid_before = await owner.fetchrow(read, paid_tenant, paid_admin)
+    assert paid_before is not None
+    tx = owner.transaction()
+    await tx.start()
+    try:
+        await owner.execute("""
+          CREATE TABLE public.fr_v23_institutional_grant_ci (
+            singleton boolean PRIMARY KEY CHECK(singleton),
+            tenant_id uuid NOT NULL REFERENCES public.tenants(id),
+            admin_id uuid NOT NULL REFERENCES public.users(id),
+            plan_tier varchar(20) NOT NULL REFERENCES public.platform_license_plans(tier)
+                CHECK(plan_tier IN ('ESSENCIAL','INTERMEDIARIO')),
+            members_limit integer NOT NULL CHECK(members_limit>0),
+            quotas_limit integer NOT NULL CHECK(quotas_limit>0),
+            valid_from timestamptz NOT NULL,
+            valid_until timestamptz NOT NULL CHECK(valid_until>valid_from),
+            decision_hash text NOT NULL CHECK(decision_hash ~ '^[0-9a-f]{64}$'),
+            recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            CHECK(recorded_at<=valid_from)
+          );
+          CREATE TABLE public.fr_v23_institutional_revocation_ci (
+            singleton boolean PRIMARY KEY REFERENCES public.fr_v23_institutional_grant_ci(singleton),
+            decision_hash text NOT NULL CHECK(decision_hash ~ '^[0-9a-f]{64}$'),
+            recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+          );
+          ALTER TABLE public.fr_v23_institutional_grant_ci ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE public.fr_v23_institutional_grant_ci FORCE ROW LEVEL SECURITY;
+          ALTER TABLE public.fr_v23_institutional_revocation_ci ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE public.fr_v23_institutional_revocation_ci FORCE ROW LEVEL SECURITY;
+          REVOKE ALL ON public.fr_v23_institutional_grant_ci,public.fr_v23_institutional_revocation_ci
+            FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
+                 frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier;
+          CREATE TRIGGER immutable_row BEFORE UPDATE OR DELETE ON public.fr_v23_institutional_grant_ci
+            FOR EACH ROW EXECUTE FUNCTION public.fr_v23_immutable();
+          CREATE TRIGGER immutable_truncate BEFORE TRUNCATE ON public.fr_v23_institutional_grant_ci
+            FOR EACH STATEMENT EXECUTE FUNCTION public.fr_v23_immutable();
+          CREATE TRIGGER immutable_row BEFORE UPDATE OR DELETE ON public.fr_v23_institutional_revocation_ci
+            FOR EACH ROW EXECUTE FUNCTION public.fr_v23_immutable();
+          CREATE TRIGGER immutable_truncate BEFORE TRUNCATE ON public.fr_v23_institutional_revocation_ci
+            FOR EACH STATEMENT EXECUTE FUNCTION public.fr_v23_immutable();
+        """)
+        # Retain the exact commercial function body; insert one guarded branch
+        # without renaming the existing function or touching its callers or ACL.
+        anchor = " FOR row_data IN SELECT pl.members_limit"
+        assert definition.count(anchor) == 1
+        institutional = """
+ IF EXISTS(SELECT 1 FROM public.fr_v23_institutional_grant_ci WHERE tenant_id=p_tenant) THEN
+  SELECT g.members_limit,g.quotas_limit INTO members_limit,quotas_limit
+  FROM public.fr_v23_institutional_grant_ci g
+  JOIN public.tenants t ON t.id=g.tenant_id
+  JOIN public.users u ON u.id=g.admin_id
+  JOIN public.memberships m ON m.tenant_id=t.id AND m.user_id=u.id
+  JOIN public.platform_license_plans p ON p.tier=g.plan_tier
+  WHERE g.tenant_id=p_tenant AND g.admin_id=p_admin
+    AND t.admin_user_id=u.id AND t.is_owner_box AND t.status='ATIVO'
+    AND u.is_master AND u.status='ACTIVE' AND m.role='TENANT_ADMIN' AND m.status='ATIVA'
+    AND p.status='ACTIVE' AND p.members_limit=g.members_limit AND p.quotas_limit=g.quotas_limit
+    AND g.recorded_at<=g.valid_from AND g.valid_from<=clock_timestamp()
+    AND g.valid_until>clock_timestamp()
+    AND NOT EXISTS(SELECT 1 FROM public.fr_v23_institutional_revocation_ci r WHERE r.singleton=g.singleton)
+    AND NOT EXISTS(SELECT 1 FROM public.saas_license_entitlements e WHERE e.tenant_id=g.tenant_id
+        AND e.status='ACTIVE' AND e.valid_until>clock_timestamp())
+  FOR SHARE OF g,t,u,m,p;
+  IF NOT FOUND THEN RAISE EXCEPTION 'institutional license unavailable' USING ERRCODE='42501'; END IF;
+  RETURN NEXT;
+  RETURN;
+ END IF;
+"""
+        await owner.execute(definition.replace(anchor, institutional + anchor, 1))
+        check = await owner.fetchrow(read, paid_tenant, paid_admin)
+        assert tuple(check) == tuple(paid_before), "commercial regression"
+        who, box, second = uuid4(), uuid4(), uuid4()
+        await owner.execute("""INSERT INTO public.users(id,email,full_name,cpf,phone,status,is_master)
+           VALUES($1,$2,'CI institutional',$3,'+550000000000','ACTIVE',true)""",
+           who, f"ci-institutional-{who}@example.invalid", who.hex[:14])
+        await owner.execute("""INSERT INTO public.tenants(id,display_name,contracting_party_id,admin_user_id,status,is_owner_box)
+           VALUES($1,'CI official',$3,$4,'ATIVO',true),($2,'CI other',$3,$4,'ATIVO',false)""",
+           box, second, str(who), who)
+        await owner.execute("""INSERT INTO public.memberships(tenant_id,user_id,role,status)
+           VALUES($1,$3,'TENANT_ADMIN','ATIVA'),($2,$3,'TENANT_ADMIN','ATIVA')""", box, second, who)
+        async def denied(tenant, admin):
+            # Savepoint because expected SQL errors abort a PostgreSQL transaction.
+            try:
+                async with owner.transaction():
+                    await owner.fetchrow(read,tenant,admin)
+            except asyncpg.InsufficientPrivilegeError:
+                return
+            raise AssertionError("R105C468_UNEXPECTED_ENTITLEMENT")
+        await denied(box,who)  # is_owner_box and Master alone are insufficient.
+        await denied(second,who)
+        # Fixture capacity is read from the real catalog in CI; no production
+        # capacity or duration is implied by these synthetic values.
+        async def grant(start_seconds,end_seconds):
+            await owner.execute("""INSERT INTO public.fr_v23_institutional_grant_ci
+               (singleton,tenant_id,admin_id,plan_tier,members_limit,quotas_limit,valid_from,valid_until,decision_hash,recorded_at)
+               SELECT true,$1,$2,tier,members_limit,quotas_limit,
+                 now()+$4::integer*interval '1 second',now()+$5::integer*interval '1 second',$3,
+                 LEAST(now(),now()+($4::integer-1)*interval '1 second')
+               FROM public.platform_license_plans WHERE tier='ESSENCIAL'""",box,who,"a"*64,start_seconds,end_seconds)
+        for begin,end in ((-3600,-1800),(1800,3600)):
+            savepoint=owner.transaction()
+            await savepoint.start()
+            try:
+                await grant(begin,end)
+                await denied(box,who)
+            finally:
+                await savepoint.rollback()
+        await grant(-1,3600)
+        limits = await owner.fetchrow(read,box,who)
+        assert tuple(limits)==tuple(await owner.fetchrow(
+            "SELECT members_limit,quotas_limit FROM public.platform_license_plans WHERE tier='ESSENCIAL'"))
+        await denied(box,paid_admin)
+        await denied(second,who)
+        for role in ("frcaixinha_pg18_app","frcaixinha_pg18_auth","frcaixinha_pg18_verifier",
+                     "frcaixinha_app_role","frcaixinha_auth_role","frcaixinha_verifier_role"):
+            for relation in ("fr_v23_institutional_grant_ci","fr_v23_institutional_revocation_ci"):
+                for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE"):
+                    assert not await owner.fetchval("SELECT has_table_privilege($1::name,$2::text,$3::text)",role,"public."+relation,privilege)
+            assert not await owner.fetchval("SELECT has_function_privilege($1::name,$2::text,$3::text)",role,signature,"EXECUTE")
+        assert await owner.fetchval("SELECT count(*) FROM public.saas_license_entitlements WHERE tenant_id=$1",box)==0
+        assert await owner.fetchval("SELECT count(*) FROM public.saas_payment_intents WHERE tenant_id=$1",box)==0
+        await owner.execute("UPDATE public.tenants SET is_owner_box=false WHERE id=$1",box)
+        await denied(box,who)
+        await owner.execute("UPDATE public.tenants SET is_owner_box=true WHERE id=$1",box)
+        await owner.execute("UPDATE public.users SET is_master=false WHERE id=$1",who)
+        await denied(box,who)
+        await owner.execute("UPDATE public.users SET is_master=true WHERE id=$1",who)
+        await owner.execute("UPDATE public.memberships SET status='SUSPENSA' WHERE tenant_id=$1 AND user_id=$2",box,who)
+        await denied(box,who)
+        await owner.execute("UPDATE public.memberships SET status='ATIVA' WHERE tenant_id=$1 AND user_id=$2",box,who)
+        await owner.execute("INSERT INTO public.fr_v23_institutional_revocation_ci(singleton,decision_hash) VALUES(true,$1)","b"*64)
+        await denied(box,who)
+        assert tuple(await owner.fetchrow(read,paid_tenant,paid_admin)) == tuple(paid_before)
+    finally:
+        await tx.rollback()
+    assert await owner.fetchval("SELECT pg_get_functiondef($1::text::regprocedure)",signature)==definition
+    assert await owner.fetchval("SELECT to_regclass('public.fr_v23_institutional_grant_ci')") is None
+    print("R105C468_INSTITUTIONAL_CANONICAL_LICENSE_CI_ROLLBACK=PASS")
+
 async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token, member_token):
     """Rehearse a narrow manual-only ACL in the existing disposable transaction.
 
@@ -474,6 +626,7 @@ async def main():
             await post("/cycles",payload,h,403)
             ent,pay=await seed_license(t,admin,"MONTHLY",8990)
             other_ent,other_pay=await seed_license(other,other_admin,"ANNUAL",70033)
+            await exercise_r105c468_institutional_license(owner,t,admin)
             assert await owner.fetchval("SELECT quotas_limit FROM public.fr_v23_license($1,$2)",other,other_admin)==40
             await owner.execute("UPDATE public.saas_payment_intents SET expected_amount_cents=70034 WHERE id=$1",other_pay)
             try:
