@@ -98,13 +98,22 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
   -- Updating a tuple (rather than a read-only lock) rejects stale RR
   -- snapshots and serializes against commercial creation/renewal.
+  -- Lock/version the tuple BEFORE assigning a range. PostgreSQL can
+  -- evaluate a CHECK on a proposed row before detecting a stale UPDATE.
+  -- The first statement leaves the disjoint-domain values unchanged;
+  -- a stale RR transaction therefore must fail with 40001, not a CHECK.
   UPDATE public.fr_v23_institutional_issuance_fence_ci
-    SET revision=revision+1,
-        institutional=tstzrange(NEW.valid_from,NEW.valid_until,'[)')
+    SET revision=revision+1
     WHERE singleton AND tenant_id=NEW.tenant_id AND institutional IS NULL;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'institutional issuance fence missing or already reserved'
       USING ERRCODE='42501';
+  END IF;
+  UPDATE public.fr_v23_institutional_issuance_fence_ci
+    SET institutional=tstzrange(NEW.valid_from,NEW.valid_until,'[)')
+    WHERE singleton AND tenant_id=NEW.tenant_id AND institutional IS NULL;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'institutional issuance fence lost' USING ERRCODE='42501';
   END IF;
   RETURN NEW;
 END $$;
@@ -792,17 +801,39 @@ async def exercise_r105c475_actual_commercial_race(owner, tenant, entitlement):
         assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_institutional_grant_ci")==0
         # Stale snapshot of the active commercial term must not create a
         # grant after a concurrent state change, even if it now fits.
+        state_sql="""SELECT revision,commercial='{}'::tstzmultirange AS empty,
+                          institutional IS NULL AS unreserved
+                    FROM public.fr_v23_institutional_issuance_fence_ci WHERE singleton"""
         try:
             async with peer.transaction(isolation="repeatable_read"):
-                assert await peer.fetchval("""SELECT commercial<>'{}'::tstzmultirange
-                    FROM public.fr_v23_institutional_issuance_fence_ci WHERE singleton""")
+                stale=await peer.fetchrow(state_sql)
+                assert stale is not None and not stale["empty"] and stale["unreserved"]
                 assert await owner.execute(suspend,entitlement)=="UPDATE 1"
+                fresh=await owner.fetchrow(state_sql)
+                assert fresh["revision"]==stale["revision"]+1
+                assert fresh["empty"] and fresh["unreserved"]
+                assert await peer.fetchrow(state_sql)==stale
                 await peer.execute(grant,tenant,start,end)
         except asyncpg.SerializationError as exc:
             assert exc.sqlstate=="40001"
         else:
             raise AssertionError("R105C475_ACTUAL_STALE_ISSUANCE_ACCEPTED")
         assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_institutional_grant_ci")==0
+        assert await owner.fetchrow(state_sql)==fresh, "stale attempt mutated fence"
+        # A new transaction can legitimately reserve the now-empty range.
+        # Roll it back to prove retry eligibility without changing the fixture.
+        retry=peer.transaction(isolation="repeatable_read")
+        await retry.start()
+        try:
+            assert await peer.execute(grant,tenant,start,end)=="INSERT 0 1"
+            reserved=await peer.fetchrow(state_sql)
+            assert reserved["revision"]==fresh["revision"]+1
+            assert reserved["empty"] and not reserved["unreserved"]
+        finally:
+            await retry.rollback()
+        assert await owner.fetchrow(state_sql)==fresh
+        assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_institutional_grant_ci")==0
+        print("R105C477_STALE_RR_VERSION_FIRST_AND_FRESH_RETRY_CI=PASS")
     finally:
         if pending is not None:
             if not pending.done():
