@@ -57,6 +57,106 @@ from app.v23_onboarding_execution import require_onboarding_executor
 
 
 
+# CI-only DDL, not a migration artifact. The entrypoint and SQL both guard the target.
+R105C475_FENCE_CI_DDL = """-- R105C475: disposable PostgreSQL18 ONLY, invoked inside the guarded
+-- R105C468 canonical test transaction. Never a production migration.
+-- A pre-seeded single official-tenant fence excludes overlapping terms;
+-- every change to the real-schema commercial entitlement table refreshes
+-- its active multirange after updating the same serialization tuple.
+DO $guard$
+BEGIN
+  IF current_database()<>'frcaixinha_ci' OR current_user<>'postgres'
+     OR session_user<>'postgres' OR inet_server_port() IS DISTINCT FROM 5432
+     OR current_setting('server_version_num')::int NOT BETWEEN 180000 AND 189999
+  THEN RAISE EXCEPTION 'R105C475_DISPOSABLE_ONLY' USING ERRCODE='42501';
+  END IF;
+END $guard$;
+CREATE TABLE public.fr_v23_institutional_issuance_fence_ci (
+  singleton boolean PRIMARY KEY CHECK (singleton),
+  tenant_id uuid NOT NULL UNIQUE REFERENCES public.tenants(id),
+  revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
+  institutional tstzrange,
+  commercial tstzmultirange NOT NULL DEFAULT '{}'::tstzmultirange,
+  CONSTRAINT r105c475_disjoint_domains CHECK (
+    institutional IS NULL OR NOT (commercial && tstzmultirange(institutional))
+  ),
+  CHECK (institutional IS NULL OR (
+    NOT isempty(institutional) AND NOT lower_inf(institutional)
+    AND NOT upper_inf(institutional) AND lower_inc(institutional)
+    AND NOT upper_inc(institutional)
+  ))
+);
+ALTER TABLE public.fr_v23_institutional_issuance_fence_ci ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.fr_v23_institutional_issuance_fence_ci FORCE ROW LEVEL SECURITY;
+REVOKE ALL ON public.fr_v23_institutional_issuance_fence_ci FROM
+  PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
+  frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier,
+  frcaixinha_pg18_v23_owner_ci;
+
+CREATE FUNCTION public.r105c475_ci_reserve_institutional() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $
+BEGIN
+  -- Updating a tuple (rather than a read-only lock) rejects stale RR
+  -- snapshots and serializes against commercial creation/renewal.
+  UPDATE public.fr_v23_institutional_issuance_fence_ci
+    SET revision=revision+1,
+        institutional=tstzrange(NEW.valid_from,NEW.valid_until,'[)')
+    WHERE singleton AND tenant_id=NEW.tenant_id AND institutional IS NULL;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'institutional issuance fence missing or already reserved'
+      USING ERRCODE='42501';
+  END IF;
+  RETURN NEW;
+END $;
+
+CREATE FUNCTION public.r105c475_ci_refresh_commercial() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $
+DECLARE old_tenant uuid; new_tenant uuid; scoped_tenant uuid;
+BEGIN
+  IF TG_OP <> 'INSERT' THEN old_tenant:=OLD.tenant_id; END IF;
+  IF TG_OP <> 'DELETE' THEN new_tenant:=NEW.tenant_id; END IF;
+  UPDATE public.fr_v23_institutional_issuance_fence_ci
+    SET revision=revision+1
+    WHERE singleton AND (tenant_id=old_tenant OR tenant_id=new_tenant)
+    RETURNING tenant_id INTO scoped_tenant;
+  IF FOUND THEN
+    -- Separate VOLATILE statement after the lock: READ COMMITTED obtains
+    -- a fresh snapshot. RR/serializable stale writers fail on the UPDATE.
+    -- Aggregate all active terms, not just the most recently changed row.
+    UPDATE public.fr_v23_institutional_issuance_fence_ci f
+       SET commercial=COALESCE((
+         SELECT range_agg(tstzrange(e.valid_from,e.valid_until,'[)'))
+         FROM public.saas_license_entitlements e
+         WHERE e.tenant_id=scoped_tenant AND e.status='ACTIVE'
+       ),'{}'::tstzmultirange)
+       WHERE f.tenant_id=scoped_tenant;
+  END IF;
+  RETURN NULL;
+END $;
+
+CREATE FUNCTION public.r105c475_ci_deny_truncate() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $
+BEGIN
+  RAISE EXCEPTION 'institutional issuance fence requires row history' USING ERRCODE='42501';
+END $;
+REVOKE ALL ON FUNCTION public.r105c475_ci_reserve_institutional(),
+  public.r105c475_ci_refresh_commercial(),public.r105c475_ci_deny_truncate()
+  FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
+  frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier,
+  frcaixinha_pg18_v23_owner_ci;
+
+CREATE TRIGGER r105c475_ci_grant_reserve
+ AFTER INSERT ON public.fr_v23_institutional_grant_ci
+ FOR EACH ROW EXECUTE FUNCTION public.r105c475_ci_reserve_institutional();
+CREATE TRIGGER r105c475_ci_commercial_refresh
+ AFTER INSERT OR UPDATE OR DELETE ON public.saas_license_entitlements
+ FOR EACH ROW EXECUTE FUNCTION public.r105c475_ci_refresh_commercial();
+CREATE TRIGGER r105c475_ci_commercial_no_truncate
+ BEFORE TRUNCATE ON public.saas_license_entitlements
+ FOR EACH STATEMENT EXECUTE FUNCTION public.r105c475_ci_deny_truncate();
+"""
+
+
 async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin, seed_license):
     """CI-only canonical license branch; no real grant or persistent DDL."""
     if (os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("FRCAIXINHA_CI_ISOLATED") != "1"
@@ -74,6 +174,10 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
     assert tuple(definer)==("frcaixinha_pg18_v23_owner_ci",True,False,False,False), "unexpected license definer"
     paid_before = await owner.fetchrow(read, paid_tenant, paid_admin)
     assert paid_before is not None
+    commercial_triggers_before=await owner.fetch("""
+       SELECT tgname,pg_get_triggerdef(oid) AS definition FROM pg_trigger
+       WHERE tgrelid='public.saas_license_entitlements'::regclass AND NOT tgisinternal
+       ORDER BY tgname""")
     tx = owner.transaction()
     await tx.start()
     try:
@@ -213,9 +317,45 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
                SELECT true,$1,$2,tier,members_limit,quotas_limit,
                  now()+$4::integer*interval '1 second',now()+$5::integer*interval '1 second',$3,
                  LEAST(now(),now()+($4::integer-1)*interval '1 second')
-               FROM public.platform_license_plans WHERE tier='ESSENCIAL'""",box,who,"a"*64,start_seconds,end_seconds)
+               FROM public.platform_license_plans WHERE tier='INTERMEDIARIO'""",box,who,"a"*64,start_seconds,end_seconds)
             if with_fence:
                 await owner.execute("INSERT INTO public.fr_v23_institutional_revocation_ci(singleton) VALUES(true)")
+        # Preserve the R105C474 canonical reader regression before adding
+        # issuance protection: without triggers it must still fail closed.
+        baseline=owner.transaction()
+        await baseline.start()
+        try:
+            await grant(-1,3600)
+            await seed_license(box,who,"MONTHLY",8990)
+            await denied(box,who)
+        finally:
+            await baseline.rollback()
+        # Install the actual-table trigger design only in this disposable
+        # transaction. No production migration, role or application grant.
+        await owner.execute(R105C475_FENCE_CI_DDL)
+        await owner.execute("""INSERT INTO public.fr_v23_institutional_issuance_fence_ci(singleton,tenant_id,commercial)
+            SELECT true,$1,COALESCE(range_agg(tstzrange(valid_from,valid_until,'[)')),'{}'::tstzmultirange)
+            FROM public.saas_license_entitlements WHERE tenant_id=$1 AND status='ACTIVE'""",box)
+        assert await owner.fetchval("""SELECT commercial='{}'::tstzmultirange
+            FROM public.fr_v23_institutional_issuance_fence_ci WHERE singleton""")
+        async def overlap_denied(operation):
+            try:
+                async with owner.transaction():
+                    await operation()
+            except asyncpg.CheckViolationError as exc:
+                assert exc.constraint_name=="r105c475_disjoint_domains", exc.constraint_name
+            else:
+                raise AssertionError("R105C475_ISSUANCE_OVERLAP_ACCEPTED")
+        # Commercial first: the institution cannot reserve the same period.
+        savepoint=owner.transaction()
+        await savepoint.start()
+        try:
+            await seed_license(box,who,"MONTHLY",8990)
+            await overlap_denied(lambda: grant(-1,3600))
+            assert await owner.fetchval("""SELECT institutional IS NULL
+                FROM public.fr_v23_institutional_issuance_fence_ci WHERE singleton""")
+        finally:
+            await savepoint.rollback()
         savepoint=owner.transaction()
         await savepoint.start()
         try:
@@ -234,27 +374,56 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
         await grant(-1,3600)
         limits = await owner.fetchrow(read,box,who)
         assert tuple(limits)==tuple(await owner.fetchrow(
-            "SELECT members_limit,quotas_limit FROM public.platform_license_plans WHERE tier='ESSENCIAL'"))
-        # Prove the canonical reader denies overlap with the actual commercial
-        # entitlement relation, then restore the institutional-only fixture.
-        overlap_tx=owner.transaction()
-        await overlap_tx.start()
-        try:
-            await seed_license(box,who,"MONTHLY",8990)
-            await denied(box,who)
-        finally:
-            await overlap_tx.rollback()
+            "SELECT members_limit,quotas_limit FROM public.platform_license_plans WHERE tier='INTERMEDIARIO'"))
+        assert tuple(limits)==(50,50)
+        # Institutional first: the real-schema commercial issue is denied
+        # at the write boundary, not just at later authorization.
+        await overlap_denied(lambda: seed_license(box,who,"MONTHLY",8990))
         assert tuple(await owner.fetchrow(read,box,who))==tuple(limits)
+        # Adjacent commercial term is permitted; moving it into the reserved
+        # window or reactivating a suspended overlapping term is rejected.
+        adjacent_tx=owner.transaction()
+        await adjacent_tx.start()
+        try:
+            start,end=await owner.fetchrow("""SELECT valid_from,valid_until
+               FROM public.fr_v23_institutional_grant_ci WHERE singleton""")
+            adjacent,_=await seed_license(box,who,"MONTHLY",8990,
+                valid_from=end,valid_until=end+timedelta(days=30))
+            assert await owner.fetchval("""SELECT commercial=tstzmultirange(tstzrange($1,$2,'[)'))
+                FROM public.fr_v23_institutional_issuance_fence_ci WHERE singleton""",
+                end,end+timedelta(days=30))
+            assert tuple(await owner.fetchrow(read,box,who))==tuple(limits)
+            await overlap_denied(lambda: owner.execute("""UPDATE public.saas_license_entitlements
+                SET valid_from=$2,valid_until=$3 WHERE id=$1""",adjacent,start,end))
+            await owner.execute("UPDATE public.saas_license_entitlements SET status='SUSPENDED' WHERE id=$1",adjacent)
+            assert await owner.fetchval("""SELECT commercial='{}'::tstzmultirange
+                FROM public.fr_v23_institutional_issuance_fence_ci WHERE singleton""")
+            await owner.execute("""UPDATE public.saas_license_entitlements
+                SET valid_from=$2,valid_until=$3 WHERE id=$1""",adjacent,start,end)
+            await overlap_denied(lambda: owner.execute("""UPDATE public.saas_license_entitlements
+                SET status='ACTIVE' WHERE id=$1""",adjacent))
+        finally:
+            await adjacent_tx.rollback()
+        assert tuple(await owner.fetchrow(read,box,who))==tuple(limits)
+        assert await owner.fetchval("""SELECT commercial='{}'::tstzmultirange
+             FROM public.fr_v23_institutional_issuance_fence_ci WHERE singleton""")
         await denied(box,paid_admin)
         await denied(second,who,"license missing or ambiguous")
         for role in ("frcaixinha_pg18_app","frcaixinha_pg18_auth","frcaixinha_pg18_verifier",
                      "frcaixinha_app_role","frcaixinha_auth_role","frcaixinha_verifier_role"):
-            for relation in ("fr_v23_institutional_grant_ci","fr_v23_institutional_revocation_ci"):
+            for relation in ("fr_v23_institutional_grant_ci","fr_v23_institutional_revocation_ci",
+                             "fr_v23_institutional_issuance_fence_ci"):
                 for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE"):
                     assert not await owner.fetchval("SELECT has_table_privilege($1::name,$2::text,$3::text)",role,"public."+relation,privilege)
                 for privilege in ("SELECT","INSERT","UPDATE","REFERENCES"):
                     assert not await owner.fetchval("SELECT has_any_column_privilege($1::name,$2::text,$3::text)",role,"public."+relation,privilege)
             assert not await owner.fetchval("SELECT has_function_privilege($1::name,$2::text,$3::text)",role,signature,"EXECUTE")
+            for helper in ("r105c475_ci_reserve_institutional","r105c475_ci_refresh_commercial","r105c475_ci_deny_truncate"):
+                assert not await owner.fetchval("SELECT has_function_privilege($1::name,$2::text,'EXECUTE')",role,"public."+helper+"()")
+        for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE"):
+            assert not await owner.fetchval("SELECT has_table_privilege('frcaixinha_pg18_v23_owner_ci'::name,'public.fr_v23_institutional_issuance_fence_ci'::text,$1::text)",privilege)
+        assert await owner.fetchval("""SELECT relrowsecurity AND relforcerowsecurity
+            FROM pg_class WHERE oid='public.fr_v23_institutional_issuance_fence_ci'::regclass""")
         # Confirm neither row lock grants the definer authority to mutate.
         for sql in (
             "UPDATE public.fr_v23_institutional_grant_ci SET singleton=true WHERE singleton",
@@ -311,6 +480,12 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
     assert await owner.fetchval("SELECT to_regprocedure('public.r105c471_ci_revoke_once()')") is None
     print("R105C469_OWNER_RLS_AND_DOMAIN_DENIALS=PASS")
     print("R105C471_MONOTONIC_REVOCATION_CANONICAL_CI=PASS")
+    assert await owner.fetchval("SELECT to_regclass('public.fr_v23_institutional_issuance_fence_ci')") is None
+    for name in ("r105c475_ci_reserve_institutional","r105c475_ci_refresh_commercial","r105c475_ci_deny_truncate"):
+        assert await owner.fetchval("SELECT to_regprocedure($1)","public."+name+"()") is None
+    assert await owner.fetch("""SELECT tgname,pg_get_triggerdef(oid) AS definition FROM pg_trigger
+        WHERE tgrelid='public.saas_license_entitlements'::regclass AND NOT tgisinternal ORDER BY tgname""")==commercial_triggers_before
+    print("R105C475_ACTUAL_TABLE_ISSUANCE_FENCE_ROLLBACK_CI=PASS")
 
 
 async def exercise_r105c471_fence_concurrency(owner):
@@ -521,6 +696,137 @@ async def exercise_r105c474_cross_domain_fence(owner):
                 await owner.execute(f"DROP TABLE {name}")
     assert await owner.fetchval("SELECT to_regclass($1)",name) is None
     print("R105C474_CROSS_DOMAIN_OVERLAP_LOCK_CI=PASS")
+
+
+async def exercise_r105c475_actual_commercial_race(owner, tenant, entitlement):
+    """Both issuance orders through the same trigger on actual CI tables.
+
+    The tenant and entitlement already exist as synthetic paid fixtures. This
+    does not assert official identity or grant a real institutional license.
+    """
+    if (os.getenv("GITHUB_ACTIONS")!="true" or os.getenv("FRCAIXINHA_CI_ISOLATED")!="1"
+            or any(os.getenv(k)!="OFF" for k in ("PIX_REAL","PAGAMENTOS_REAIS","ATIVACAO_REAL"))
+            or not await owner.fetchval("""SELECT current_database()='frcaixinha_ci'
+                AND session_user='postgres' AND current_user='postgres'
+                AND inet_server_port()=5432
+                AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999""")):
+        raise RuntimeError("R105C475_DISPOSABLE_ONLY")
+    assert not owner.is_in_transaction()
+    assert await owner.fetchval("SELECT to_regclass('public.fr_v23_institutional_grant_ci')") is None
+    assert await owner.fetchval("SELECT to_regclass('public.fr_v23_institutional_issuance_fence_ci')") is None
+    before=await owner.fetchrow("""SELECT status,valid_from,valid_until FROM public.saas_license_entitlements
+       WHERE id=$1 AND tenant_id=$2""",entitlement,tenant)
+    assert before is not None and before["status"]=="ACTIVE"
+    assert await owner.fetchval("""SELECT count(*) FROM public.saas_license_entitlements
+       WHERE tenant_id=$1 AND status='ACTIVE'""",tenant)==1
+    start,end=before["valid_from"],before["valid_until"]
+    catalog_query="""SELECT tgname,pg_get_triggerdef(oid) AS definition FROM pg_trigger
+      WHERE tgrelid='public.saas_license_entitlements'::regclass AND NOT tgisinternal ORDER BY tgname"""
+    triggers_before=await owner.fetch(catalog_query)
+    grant="""INSERT INTO public.fr_v23_institutional_grant_ci(singleton,tenant_id,valid_from,valid_until)
+       VALUES(true,$1,$2,$3)"""
+    activate="UPDATE public.saas_license_entitlements SET status='ACTIVE' WHERE id=$1"
+    suspend="UPDATE public.saas_license_entitlements SET status='SUSPENDED' WHERE id=$1"
+    pending=None
+    peer=None
+    installed=False
+    async def blocked():
+        for _ in range(500):
+            if pending.done():
+                raise AssertionError("R105C475_ACTUAL_EXPECTED_LOCK_WAIT")
+            if await owner.fetchval("SELECT $1::int=ANY(pg_blocking_pids($2::int))",
+                                    owner.get_server_pid(),peer.get_server_pid()):
+                return
+            await asyncio.sleep(.02)
+        raise AssertionError("R105C475_ACTUAL_LOCK_WAIT_TIMEOUT")
+    async def reject_pending():
+        try:
+            await asyncio.wait_for(pending,10)
+        except asyncpg.CheckViolationError as exc:
+            assert exc.constraint_name=="r105c475_disjoint_domains",exc.constraint_name
+        else:
+            raise AssertionError("R105C475_ACTUAL_OVERLAP_COMMITTED")
+    try:
+        async with owner.transaction():
+            assert await owner.execute(suspend,entitlement)=="UPDATE 1"
+            # Minimal synthetic grant input for trigger concurrency; canonical
+            # grant/identity/immutability are tested by R105C468 separately.
+            await owner.execute("""CREATE TABLE public.fr_v23_institutional_grant_ci(
+              singleton boolean PRIMARY KEY CHECK(singleton),
+              tenant_id uuid NOT NULL REFERENCES public.tenants(id),
+              valid_from timestamptz NOT NULL,
+              valid_until timestamptz NOT NULL CHECK(valid_until>valid_from));
+              ALTER TABLE public.fr_v23_institutional_grant_ci ENABLE ROW LEVEL SECURITY;
+              ALTER TABLE public.fr_v23_institutional_grant_ci FORCE ROW LEVEL SECURITY;
+              REVOKE ALL ON public.fr_v23_institutional_grant_ci FROM PUBLIC,
+               frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
+               frcaixinha_pg18_app,frcaixinha_pg18_auth,frcaixinha_pg18_verifier,
+               frcaixinha_pg18_v23_owner_ci""")
+            await owner.execute(R105C475_FENCE_CI_DDL)
+            await owner.execute("""INSERT INTO public.fr_v23_institutional_issuance_fence_ci(singleton,tenant_id,commercial)
+            SELECT true,$1,COALESCE(range_agg(tstzrange(valid_from,valid_until,'[)')),'{}'::tstzmultirange)
+            FROM public.saas_license_entitlements WHERE tenant_id=$1 AND status='ACTIVE'""",tenant)
+        installed=True
+        peer=await asyncpg.connect(host="127.0.0.1",port=5432,database="frcaixinha_ci",
+                                    user="postgres",password="ci-test-only")
+        await peer.execute("SET statement_timeout='20s'")
+        # Grant wins: real entitlement reactivation waits then rejects.
+        async with owner.transaction(isolation="read_committed"):
+            assert await owner.execute(grant,tenant,start,end)=="INSERT 0 1"
+            pending=asyncio.create_task(peer.execute(activate,entitlement))
+            await blocked()
+        await reject_pending()
+        pending=None
+        assert await owner.fetchval("SELECT status FROM public.saas_license_entitlements WHERE id=$1",entitlement)=="SUSPENDED"
+        # Reset ONLY the removable synthetic fixture for the opposite order.
+        async with owner.transaction():
+            await owner.execute("DELETE FROM public.fr_v23_institutional_grant_ci")
+            await owner.execute("""UPDATE public.fr_v23_institutional_issuance_fence_ci
+              SET institutional=NULL,revision=revision+1 WHERE singleton""")
+        async with owner.transaction(isolation="read_committed"):
+            assert await owner.execute(activate,entitlement)=="UPDATE 1"
+            pending=asyncio.create_task(peer.execute(grant,tenant,start,end))
+            await blocked()
+        await reject_pending()
+        pending=None
+        assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_institutional_grant_ci")==0
+        # Stale snapshot of the active commercial term must not create a
+        # grant after a concurrent state change, even if it now fits.
+        try:
+            async with peer.transaction(isolation="repeatable_read"):
+                assert await peer.fetchval("""SELECT commercial<>'{}'::tstzmultirange
+                    FROM public.fr_v23_institutional_issuance_fence_ci WHERE singleton""")
+                assert await owner.execute(suspend,entitlement)=="UPDATE 1"
+                await peer.execute(grant,tenant,start,end)
+        except asyncpg.SerializationError as exc:
+            assert exc.sqlstate=="40001"
+        else:
+            raise AssertionError("R105C475_ACTUAL_STALE_ISSUANCE_ACCEPTED")
+        assert await owner.fetchval("SELECT count(*) FROM public.fr_v23_institutional_grant_ci")==0
+    finally:
+        if pending is not None:
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending,return_exceptions=True)
+        try:
+            if peer is not None:
+                await peer.close()
+        finally:
+            if installed:
+                async with owner.transaction():
+                    await owner.execute("""DROP TRIGGER r105c475_ci_commercial_refresh ON public.saas_license_entitlements;
+                      DROP TRIGGER r105c475_ci_commercial_no_truncate ON public.saas_license_entitlements;
+                      DROP TABLE public.fr_v23_institutional_grant_ci;
+                      DROP FUNCTION public.r105c475_ci_reserve_institutional();
+                      DROP FUNCTION public.r105c475_ci_refresh_commercial();
+                      DROP FUNCTION public.r105c475_ci_deny_truncate();
+                      DROP TABLE public.fr_v23_institutional_issuance_fence_ci""")
+                    assert await owner.execute(activate,entitlement)=="UPDATE 1"
+    assert await owner.fetch(catalog_query)==triggers_before
+    assert await owner.fetchrow("""SELECT status,valid_from,valid_until FROM public.saas_license_entitlements
+      WHERE id=$1 AND tenant_id=$2""",entitlement,tenant)==before
+    assert await owner.fetchval("SELECT to_regclass('public.fr_v23_institutional_issuance_fence_ci')") is None
+    print("R105C475_ACTUAL_COMMERCIAL_TRIGGER_LOCK_ORDERS_CI=PASS")
 
 
 async def exercise_r105c317_manual_acl(owner, tenant, contribution, admin_token, member_token):
@@ -916,11 +1222,11 @@ async def main():
         # Synthetic Contract A, price and payment in the SAME disposable canonical schema.
         contract_a=await owner.fetchval("INSERT INTO public.contract_documents(document_kind,version_label,sha256,source_reference,published_at) VALUES('PLATFORM_LICENSE',$1,$2,'CI_ONLY_V23_A',now()) RETURNING id","CI-"+uuid4().hex,"c"*64)
         price=await owner.fetchval("INSERT INTO public.platform_license_price_versions(plan_tier,monthly_price,annual_price,reason) VALUES('ESSENCIAL',89.90,700.33,'CI independent pricing only') RETURNING id")
-        async def seed_license(tenant_id,actor,period,amount):
+        async def seed_license(tenant_id,actor,period,amount,*,valid_from=None,valid_until=None):
             acc=await owner.fetchval("INSERT INTO public.contract_acceptances(document_id,document_kind,user_id,tenant_id,evidence_hash,evidence_method) VALUES($1,'PLATFORM_LICENSE',$2,NULL,$3,'CI_VERIFIED_IDENTITY') RETURNING id",contract_a,actor,"d"*64)
             prep=await owner.fetchval("INSERT INTO public.saas_subscription_preparations(tenant_id,admin_user_id,plan_tier,price_version_id,billing_period,contract_acceptance_id) VALUES($1,$2,'ESSENCIAL',$3,$4,$5) RETURNING id",tenant_id,actor,price,period,acc)
             pay=await owner.fetchval("INSERT INTO public.saas_payment_intents(preparation_id,tenant_id,admin_user_id,price_version_id,expected_amount_cents,external_reference,idempotency_key,provider_payment_id,platform_collector_id,live_mode,status,paid_at,reconciled_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'123',false,'APPROVED',now(),now()) RETURNING id",prep,tenant_id,actor,price,amount,"CI-"+uuid4().hex,uuid4().hex,str(uuid4().int)[:38])
-            ent=await owner.fetchval("INSERT INTO public.saas_license_entitlements(preparation_id,payment_intent_id,tenant_id,plan_tier,valid_from,valid_until) VALUES($1,$2,$3,'ESSENCIAL',now()-interval '1 day',now()+interval '30 days') RETURNING id",prep,pay,tenant_id)
+            ent=await owner.fetchval("INSERT INTO public.saas_license_entitlements(preparation_id,payment_intent_id,tenant_id,plan_tier,valid_from,valid_until) VALUES($1,$2,$3,'ESSENCIAL',COALESCE($4::timestamptz,now()-interval '1 day'),COALESCE($5::timestamptz,now()+interval '30 days')) RETURNING id",prep,pay,tenant_id,valid_from,valid_until)
             return ent,pay
         prefix=f"{settings.API_V1_STR}/tenants/{t}/v23"
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://ci.invalid") as client:
@@ -944,6 +1250,7 @@ async def main():
             await exercise_r105c468_institutional_license(owner,t,admin,seed_license)
             await exercise_r105c471_fence_concurrency(owner)
             await exercise_r105c474_cross_domain_fence(owner)
+            await exercise_r105c475_actual_commercial_race(owner,t,ent)
             assert await owner.fetchval("SELECT quotas_limit FROM public.fr_v23_license($1,$2)",other,other_admin)==40
             await owner.execute("UPDATE public.saas_payment_intents SET expected_amount_cents=70034 WHERE id=$1",other_pay)
             try:
