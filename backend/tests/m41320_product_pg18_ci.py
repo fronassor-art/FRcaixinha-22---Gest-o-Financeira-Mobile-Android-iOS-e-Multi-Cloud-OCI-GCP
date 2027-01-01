@@ -94,7 +94,7 @@ REVOKE ALL ON public.fr_v23_institutional_issuance_fence_ci FROM
   frcaixinha_pg18_v23_owner_ci;
 
 CREATE FUNCTION public.r105c475_ci_reserve_institutional() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
   -- Updating a tuple (rather than a read-only lock) rejects stale RR
   -- snapshots and serializes against commercial creation/renewal.
@@ -107,10 +107,10 @@ BEGIN
       USING ERRCODE='42501';
   END IF;
   RETURN NEW;
-END $;
+END $$;
 
 CREATE FUNCTION public.r105c475_ci_refresh_commercial() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE old_tenant uuid; new_tenant uuid; scoped_tenant uuid;
 BEGIN
   IF TG_OP <> 'INSERT' THEN old_tenant:=OLD.tenant_id; END IF;
@@ -132,13 +132,13 @@ BEGIN
        WHERE f.tenant_id=scoped_tenant;
   END IF;
   RETURN NULL;
-END $;
+END $$;
 
 CREATE FUNCTION public.r105c475_ci_deny_truncate() RETURNS trigger
-LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
   RAISE EXCEPTION 'institutional issuance fence requires row history' USING ERRCODE='42501';
-END $;
+END $$;
 REVOKE ALL ON FUNCTION public.r105c475_ci_reserve_institutional(),
   public.r105c475_ci_refresh_commercial(),public.r105c475_ci_deny_truncate()
   FROM PUBLIC,frcaixinha_app_role,frcaixinha_auth_role,frcaixinha_verifier_role,
