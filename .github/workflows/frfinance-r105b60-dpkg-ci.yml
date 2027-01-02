@@ -1,0 +1,28 @@
+name: FR Finance R105B60 DPKG correction offline CI
+on:
+  push:
+    branches: [atualizacao-ai-studio-9b46a63187]
+    paths:
+      - 'backend/scripts/frfinance_r105b60_rebind.py'
+      - 'backend/tests/test_frfinance_r105b60_rebind.py'
+      - '.github/workflows/frfinance-r105b60-dpkg-ci.yml'
+  pull_request:
+    paths:
+      - 'backend/scripts/frfinance_r105b60_rebind.py'
+      - 'backend/tests/test_frfinance_r105b60_rebind.py'
+      - '.github/workflows/frfinance-r105b60-dpkg-ci.yml'
+permissions:
+  contents: read
+jobs:
+  dpkg-correction-offline:
+    runs-on: ubuntu-latest
+    env:
+      PIX_REAL: 'OFF'
+      PAGAMENTOS_REAIS: 'OFF'
+      ATIVACAO_REAL: 'OFF'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -I -B backend/tests/test_frfinance_r105b60_rebind.py

@@ -1,0 +1,43 @@
+# FR Finance M18-15 — DESIGN ONLY; private HTTPS transport rehearsal.
+# No public certificate, DNS change, public listener or business route.
+# Set FR_FINANCE_API_FQDN only after explicit hostname and execution review.
+{
+    admin off
+    skip_install_trust
+    servers {
+        protocols h1 h2
+    }
+    auto_https disable_redirects
+}
+
+https://{$FR_FINANCE_API_FQDN}:8443 {
+    bind 127.0.0.1
+    tls internal
+
+    header {
+        Cache-Control "no-store"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+    }
+
+    @private_health {
+        remote_ip 127.0.0.1
+        method GET
+        path /api/health
+        expression {http.request.uri} == '/api/health'
+    }
+    handle @private_health {
+        reverse_proxy 127.0.0.1:8000 {
+            header_up -Authorization
+            header_up -Cookie
+            header_up -Origin
+            header_down -Set-Cookie
+            header_down -Access-Control-Allow-Origin
+            header_down -Access-Control-Allow-Credentials
+        }
+    }
+    handle {
+        respond 404
+    }
+}

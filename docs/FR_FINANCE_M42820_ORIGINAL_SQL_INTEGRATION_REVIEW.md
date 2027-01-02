@@ -1,0 +1,9 @@
+# M42820 — contrato SQL da API original e minuta autoritativa de revisão
+
+Base M42811 sincronizada 6d5cf69eaca09782a53e70f420a9bc47c267fda6, CI 23/23 e principal 7/7. CM/CTM V2.3, CP26-0062/0068/0099/0151/0162; issue #5. Nenhuma mudança de regra comercial.
+
+O executor M42800 agora aceita apenas as 26 chamadas SQL fixas da API V2.3 (25 funções públicas; form_options tem duas formas), com quantidade de parâmetros, bearer e tenant UUID verificados antes de adquirir o pool. Não permite invocar helpers internos, SQL arbitrário ou concatenar comandos. A suíte existente de integração permanece e a CI principal ganha testes de paridade e recusa antes do pool.
+
+A ferramenta frfinance_m42820_original_schema_review.py deriva uma minuta integral a partir do blob SQL já homologado, conservando 20 tabelas e 49 funções, sem copiar um segundo arquivo de SQL nem tocar no guard original. A minuta é intencionalmente **não aplicável**: valida identidade original, interrompe incondicionalmente antes do DDL, termina com ROLLBACK, remove GRANT de execução de CI sem conceder ao runtime, mantém revogações e substitui a alteração anual duplicada por pré-condição de catálogo SQL112. O CLI só imprime relatório de hashes, não SQL, não conecta. Não executar no PG original. Não equivale a uma migração aprovada.
+
+Restam: catálogo real/SQL112-113, compatibilidade de todos os escritores legados, unicidade ciclo/competência/preparação, revisão dos dados e backfill de claims, owner/SECURITY DEFINER com FORCE RLS, segregação de sessão e verificador, função de licença live_mode=false (não usar como pagamento real), rollback e backup restaurável. O onboarding usa ainda a fixture de DBA exclusivamente CI; não habilitar o executor real sem substituição por privilégio mínimo. A minuta requer revisão independente e autorização específica antes de produzir arquivo local aplicável. Nenhuma migração, ACL ou serviço alterado. M40840 NO-GO, produção bloqueada e flags reais OFF.

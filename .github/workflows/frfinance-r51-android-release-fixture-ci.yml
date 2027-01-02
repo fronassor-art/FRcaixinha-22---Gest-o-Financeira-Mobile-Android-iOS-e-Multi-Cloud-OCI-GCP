@@ -1,0 +1,170 @@
+name: FR Finance R51 Android release fixture only
+
+on:
+  push:
+    branches: [atualizacao-ai-studio-9b46a63187]
+    paths:
+      - '**'
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  release-fixture:
+    if: github.repository == 'fronassor-art/FRcaixinha-22---Gest-o-Financeira-Mobile-Android-iOS-e-Multi-Cloud-OCI-GCP' && ((github.event_name == 'pull_request' && github.event.pull_request.number == 2 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'atualizacao-ai-studio-9b46a63187') || (github.event_name == 'push' && github.ref == 'refs/heads/atualizacao-ai-studio-9b46a63187'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
+          gradle-home-cache-includes: |
+            caches/modules-2
+      - run: npm ci
+      - name: R51 — compilar e verificar release de fixture sem distribuicao
+        env:
+          FR_FINANCE_ANDROID_RELEASE_PROFILE: '1'
+          FRCAIXINHA_ANDROID_LOCAL_TEST: '0'
+          FR_FINANCE_PIX_REAL: 'OFF'
+          FR_FINANCE_ACCESS_MAIL_ENABLE: 'OFF'
+          FR_FINANCE_ACCESS_MAIL_WORKER: 'OFF'
+          FR_FINANCE_REAL_USER_ACTIVATION: 'OFF'
+          VITE_FR_FINANCE_PUSH_DIAGNOSTIC: 'NO'
+          VITE_API_URL: https://api.frfinance.com.br
+          VITE_APP_BUILD_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s backend/tests -p test_r51_release_apk_verify.py -v
+          test "$(git rev-parse HEAD)" = "$VITE_APP_BUILD_REF"
+          export FRCAIXINHA_ANDROID_VERSION_CODE="$(python3 -B backend/scripts/frfinance_android_version_code.py "$VITE_APP_BUILD_REF")"
+          # Never reuse the stable debug key or use a commercial signing secret.
+          unset FRCAIXINHA_ANDROID_KEYSTORE_FILE
+          export FRCAIXINHA_ANDROID_REQUIRE_STABLE_SIGNING=0
+          umask 077
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          DEBUG_APK=android/app/build/outputs/apk/debug/app-debug.apk
+          test ! -e "$APK" && test ! -e "$DEBUG_APK"
+          WORK="$(mktemp -d "$RUNNER_TEMP/frfinance-r51-fixture.XXXXXXXX")"
+          trap 'rm -f -- "$WORK/fixture.p12" "$APK" "$DEBUG_APK"; rmdir "$WORK"' EXIT
+          export FR_FINANCE_ANDROID_RELEASE_KEYSTORE_FILE="$WORK/fixture.p12"
+          export FR_FINANCE_ANDROID_RELEASE_STORE_PASSWORD="$(openssl rand -hex 24)"
+          export FR_FINANCE_ANDROID_RELEASE_KEY_PASSWORD="$FR_FINANCE_ANDROID_RELEASE_STORE_PASSWORD"
+          export FR_FINANCE_ANDROID_RELEASE_KEY_ALIAS=ci-disposable-only
+          keytool -genkeypair -storetype PKCS12 -keystore "$WORK/fixture.p12" \
+            -alias ci-disposable-only -keyalg RSA -keysize 2048 -validity 2 \
+            -dname "CN=FR Finance CI Disposable Only" \
+            -storepass:env FR_FINANCE_ANDROID_RELEASE_STORE_PASSWORD \
+            -keypass:env FR_FINANCE_ANDROID_RELEASE_KEY_PASSWORD >/dev/null 2>&1
+          export LC_ALL=C
+          export FR_FINANCE_ANDROID_RELEASE_CERT_SHA256="$(keytool -list -v -storetype PKCS12 -keystore "$WORK/fixture.p12" -alias ci-disposable-only -storepass:env FR_FINANCE_ANDROID_RELEASE_STORE_PASSWORD | sed -n 's/^[[:space:]]*SHA256: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          test "${#FR_FINANCE_ANDROID_RELEASE_CERT_SHA256}" = 64
+          npm run cap:build
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          p=Path("android/app/src/main/assets/public/fr-finance-release-build.json")
+          with p.open("x") as f:
+              json.dump({"source_sha":os.environ["VITE_APP_BUILD_REF"],
+                         "version_code":int(os.environ["FRCAIXINHA_ANDROID_VERSION_CODE"]),
+                         "api_origin":os.environ["VITE_API_URL"],
+                         "production":"BLOCKED"},f)
+          PY
+          (cd android && ./gradlew --no-daemon :app:assembleRelease)
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -1)"
+          SIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          test -x "$AAPT" && test -x "$SIGNER"
+          python3 -B backend/scripts/frfinance_r51_release_apk_verify.py "$APK" \
+            --head "$VITE_APP_BUILD_REF" --version "$FRCAIXINHA_ANDROID_VERSION_CODE" \
+            --cert "$FR_FINANCE_ANDROID_RELEASE_CERT_SHA256" --aapt "$AAPT" --apksigner "$SIGNER"
+          # Compile an independent debug fixture; no persistent debug key or upload.
+          (cd android && ./gradlew --no-daemon :app:assembleDebug)
+          test -s "$DEBUG_APK"
+          DEBUG_HASH="$(sha256sum "$DEBUG_APK")"
+          if result="$(python3 -B backend/scripts/frfinance_r51_release_apk_verify.py "$DEBUG_APK" \
+            --head "$VITE_APP_BUILD_REF" --version "$FRCAIXINHA_ANDROID_VERSION_CODE" \
+            --cert "$FR_FINANCE_ANDROID_RELEASE_CERT_SHA256" --aapt "$AAPT" --apksigner "$SIGNER" 2>&1)"; then
+            echo "R51_DEBUG_ACCEPTED_AS_RELEASE"
+            exit 1
+          fi
+          test "$result" = R51_PACKAGE_OR_VERSION
+          echo "$DEBUG_HASH" | sha256sum -c
+          echo "R51_DEBUG_FIXTURE_REJECTED"
+          echo "R51_RELEASE_FIXTURE=VERIFIED_NOT_DISTRIBUTABLE"
+          # R96: export only an unsigned, non-installable signing input on the
+          # authorized branch. The disposable key and signed fixtures stay private.
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            OUT="$RUNNER_TEMP/frfinance-r51-signing-input"
+            mkdir -m 700 "$OUT"
+            ALIGNER="$(dirname "$SIGNER")/zipalign"
+            test -x "$ALIGNER"
+            python3 -B - "$APK" "$OUT" "$ALIGNER" <<'PY'
+          import hashlib, json, os, re, subprocess, sys, zipfile
+          from pathlib import Path
+          SIGNATURE = re.compile(r'META-INF/(?:MANIFEST\.MF|[^/]+\.(?:SF|RSA|DSA|EC)|SIG-[^/]+)', re.I)
+          src, out, aligner = map(Path, sys.argv[1:])
+          raw = out / 'raw.apk'
+          dst = out / 'app-release-unsigned.apk'
+          def payload(path):
+              with zipfile.ZipFile(path) as z:
+                  infos = z.infolist()
+                  assert len(infos) == len({i.filename for i in infos}), 'duplicate entries'
+                  assert 'stamp-cert-sha256' not in z.namelist(), 'source stamp not supported'
+                  return {i.filename: (i.compress_type, hashlib.sha256(z.read(i)).hexdigest())
+                          for i in infos if not SIGNATURE.fullmatch(i.filename)}
+          expected = payload(src)
+          assert {'AndroidManifest.xml', 'classes.dex', 'resources.arsc'} <= expected.keys(), 'not an APK'
+          assert not raw.exists() and not dst.exists(), 'output exists'
+          with zipfile.ZipFile(src) as old, zipfile.ZipFile(raw, 'x', allowZip64=False) as new:
+              for i in old.infolist():
+                  if i.filename in expected:
+                      new.writestr(i, old.read(i))
+          assert payload(raw) == expected, 'payload drift'
+          subprocess.run([str(aligner), '-P', '16', '-f', '4', str(raw), str(dst)], check=True)
+          assert payload(dst) == expected, 'aligned payload drift'
+          with zipfile.ZipFile(dst) as z:
+              assert not any(SIGNATURE.fullmatch(n) for n in z.namelist()), 'v1 residue'
+              receipt = json.loads(z.read('assets/public/fr-finance-release-build.json'))
+          assert receipt == {'source_sha': os.environ['VITE_APP_BUILD_REF'],
+                             'version_code': int(os.environ['FRCAIXINHA_ANDROID_VERSION_CODE']),
+                             'api_origin': os.environ['VITE_API_URL'], 'production': 'BLOCKED'}
+          raw.unlink()
+          (out / 'receipt.json').write_text(json.dumps({**receipt, 'signature': 'NONE',
+              'distribution': 'NOT_AUTHORIZED', 'apk_sha256': hashlib.sha256(dst.read_bytes()).hexdigest()},
+              sort_keys=True) + '\n')
+          PY
+            "$ALIGNER" -c -P 16 4 "$OUT/app-release-unsigned.apk"
+            test "$("$AAPT" dump badging "$APK")" = "$("$AAPT" dump badging "$OUT/app-release-unsigned.apk")"
+            if "$SIGNER" verify "$OUT/app-release-unsigned.apk" >/dev/null 2>&1; then
+              echo R96_UNEXPECTED_SIGNATURE
+              exit 1
+            fi
+            (cd "$OUT" && sha256sum app-release-unsigned.apk receipt.json > SHA256SUMS)
+            echo R96_UNSIGNED_SIGNING_INPUT=VERIFIED_NOT_DISTRIBUTABLE
+          fi
+      - name: R96 — artefato interno sem assinatura e sem segredos
+        if: github.event_name == 'push' && github.ref == 'refs/heads/atualizacao-ai-studio-9b46a63187'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fr-finance-release-signing-input-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/frfinance-r51-signing-input/app-release-unsigned.apk
+            ${{ runner.temp }}/frfinance-r51-signing-input/receipt.json
+            ${{ runner.temp }}/frfinance-r51-signing-input/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3

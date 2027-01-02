@@ -1,0 +1,28 @@
+name: FR Finance R105B69 private composition offline CI
+on:
+  push:
+    branches: [atualizacao-ai-studio-9b46a63187]
+    paths:
+      - 'backend/scripts/frfinance_r105b69_compose.py'
+      - 'backend/tests/test_frfinance_r105b69_compose.py'
+      - '.github/workflows/frfinance-r105b69-compose-ci.yml'
+  pull_request:
+    paths:
+      - 'backend/scripts/frfinance_r105b69_compose.py'
+      - 'backend/tests/test_frfinance_r105b69_compose.py'
+      - '.github/workflows/frfinance-r105b69-compose-ci.yml'
+permissions:
+  contents: read
+jobs:
+  composition-offline:
+    runs-on: ubuntu-latest
+    env:
+      PIX_REAL: 'OFF'
+      PAGAMENTOS_REAIS: 'OFF'
+      ATIVACAO_REAL: 'OFF'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -I -B backend/tests/test_frfinance_r105b69_compose.py

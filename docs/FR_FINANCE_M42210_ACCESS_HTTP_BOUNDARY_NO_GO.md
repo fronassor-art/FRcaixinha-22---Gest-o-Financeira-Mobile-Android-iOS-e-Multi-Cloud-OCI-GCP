@@ -1,0 +1,9 @@
+# M42210 — fronteira HTTP de identidade e convites (NO-GO)
+
+Base a9d8018e574d37a4f73b92740ee9efec001ccd0c, M42200 confirmado pelo operador no Termux: CI 146/146, principal 7/7, APK debug 4000052, M40600/M40941 PASS_SOURCE_ONLY_NO_GO, runtime e aparelho pendentes.
+
+## Correção
+M42200 bloqueia a instalação/dispatch operacional do outbox. Ainda existia um adaptador HTTP que aceitava uma instância AccessDeliveryBinding com seis booleanos autodeclarados como prova. M42210 recusa antes de ler app.state ou invocar callback, incluindo os quatro endpoints existentes de convite, recuperação, verificação e redefinição. HTTP 503 e no-store; sem nova rota ou alteração de contrato de resposta positiva candidato. Não se trata de vulnerabilidade remota demonstrada nem de sandbox contra execução arbitrária Python. A lógica candidata foi preservada para testes que explicitamente substituem o adaptador via monkeypatch, nunca via configuração/runtime. Nenhuma conta ou convite real autorizado.
+
+## Evidências
+CP26-0018/0019/0020 e CP26-0073; gates INVITE_TRANSACTION, MAIL_OUTBOX, PASSWORD_RECOVERY, MAIL_PROVIDER; AT-47/48; Contrato/Caderno V2.3, issue #5. Testes M38960/M38993/M38999 preservam contratos candidatos e verificam quatro rotas mesmo com todos os booleanos declarados, com/sem configuração financeira e flags sintéticas ON/OFF, nenhuma chamada, ausência de segredos e no-store. Workflow M40820 executa testes anteriores e regressões adicionais. SHA/run devem ser comprovados após publicação. Não promover nenhum dos 330 IDs/2310 etapas por CI. Não atesta identidade, autorização externa, SQL operacional, custódia, entrega, aceite, MFA ou OCI. Nenhuma migração, alteração ACL, reload, restart ou operação real. M40840/M40930 intactos; todas as flags reais OFF, PRODUCTION=BLOCKED. APK físico pendente.

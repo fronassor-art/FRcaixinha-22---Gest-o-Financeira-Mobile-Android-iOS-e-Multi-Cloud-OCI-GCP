@@ -1,0 +1,71 @@
+name: FR Finance R105C360 fixture plan CI
+
+on:
+  push:
+    branches: [atualizacao-ai-studio-9b46a63187]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fixture-plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Offline fail-closed fixture planning
+        run: python -B -m unittest discover -s backend/tests -p test_r105c360_fixture_plan.py -v
+      - name: R105C366 private baseline and provisioning preflight
+        run: python -B -m unittest discover -s backend/tests -p test_r105c366_provisioning_preflight.py -v
+
+      - name: R105C372 noncommercial authorization scope candidate
+        run: python -B -m unittest discover -s backend/tests -p test_r105c372_homologation_authority.py -v
+
+  inventory-pg18:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: frcaixinha_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-test-only
+        options: >-
+          --health-cmd "pg_isready -U postgres -d frcaixinha_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: R105C362 disposable PG18 inventory SQL and drift rehearsal
+        env:
+          FRCAIXINHA_CI_ISOLATED: '1'
+          PIX_REAL: 'OFF'
+          PAGAMENTOS_REAIS: 'OFF'
+          ATIVACAO_REAL: 'OFF'
+          R105C362_SERVICE_ID: ${{ job.services.postgres.id }}
+        run: python -B -m backend.tests.r105c362_inventory_pg18_ci
+      - name: R105C368 nonpayment provisioning experiment on same disposable service
+        env:
+          FRCAIXINHA_CI_ISOLATED: '1'
+          PIX_REAL: 'OFF'
+          PAGAMENTOS_REAIS: 'OFF'
+          ATIVACAO_REAL: 'OFF'
+          R105C362_SERVICE_ID: ${{ job.services.postgres.id }}
+        run: python -B -m backend.tests.r105c368_nonpayment_provisioning_pg18_ci
+      - name: R105C374 transactional homologation candidate on disposable fixture
+        env:
+          FRCAIXINHA_CI_ISOLATED: '1'
+          PIX_REAL: 'OFF'
+          PAGAMENTOS_REAIS: 'OFF'
+          ATIVACAO_REAL: 'OFF'
+          R105C362_SERVICE_ID: ${{ job.services.postgres.id }}
+        run: python -B -m backend.tests.r105c374_transactional_homologation_pg18_ci

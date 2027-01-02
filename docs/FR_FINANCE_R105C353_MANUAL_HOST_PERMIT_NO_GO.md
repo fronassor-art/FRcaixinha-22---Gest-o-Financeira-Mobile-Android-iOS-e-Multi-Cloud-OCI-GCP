@@ -1,0 +1,17 @@
+# FR Finance R105C353 — autorização local restrita e coordenação cooperativa (source-only)
+
+Base `261c30bcd70dea8ff2e773a5e9e318df52c44c9d`; R105C352 Termux synchronized; 172/172 workflows, general 7/7. Caderno/CTM V2.3 RET-11/12, CP26-0272, §§6.3, 7.1, 7.2, 7.5, 9.3. R105C349 original Oracle grant 24; R105C350 Admin/Membro reads approved. PR #2 Draft, Issue #5 remains open. No matrix promotion.
+
+## Contract
+
+The manual HTTP perimeter has exactly two narrow POST patterns (record, review with CONFIRM/CONTEST/REVERSE); all other previous denials remain. It cannot override SQL bearer, role, RLS, catalog, ACK or readback. An independently owned local permit is checked by the perimeter, route gate, and executor; a shared nonblocking kernel flock on one stable lock inode remains held through transaction exit. The permit is rechecked just before commit. Profile SUCCESSOR is necessary but never sufficient. Oracle host, non-root runtime, exact staging pilot configuration, separate root-owned files, tenant and action scope, canonical UUIDs and expiry (maximum 7200 seconds) required. Absent/expired/wrong/symlink/writable permit or exclusive maintenance lock => 503 before pool; no retry. No application code creates a permit.
+
+Proposed protected configuration directory (not yet installed): /etc/frfinance-manual-receipts, root-owned, no group/world write; maintenance.lock regular root-owned empty file, stable inode (never replace it); authorization.json root-owned regular 0644/0444 with exact JSON fields release=R105C353, host=fr-finance-a1-always-free, scope=MANUAL_HOMOLOGATION_ONLY, permit_id, tenant_id, actions subset of RECORD/CONFIRM/CONTEST/REVERSE, integer not_before and expires_at (Unix seconds). No credential is stored in this document. No permit provisioning, profile selection, deployment, DDL, session or financial DML in this source-only package.
+
+## Mandatory operator procedure before future approval
+
+Attest actual FastAPI non-root UID, protected source/config and filesystem ownership, and verify its access to the lock/permit. Install and revoke only under an exclusive flock on the same stable inode. All cooperative maintenance affecting runtime, config, SQL functions/ACLs/roles, DB restore or restart must hold exclusive lock; require the permit absent/revoked before maintenance. Never replace lock inode; do not bypass lock even for rollback. Root/DBA with direct privileges can disregard protocol, so this is not proof against malicious root, direct app credential compromise or uncoordinated DDL. Explicit owner review and separate installation/activation authorization are mandatory; absent permit keeps runtime closed even with SUCCESSOR. Approved test tenant/fixture and exact financial write scope require separate authorization before testing. No actual PSP/liquidation or external communication. M40840 and M40930 preserved; PIX_REAL=OFF, PAGAMENTOS_REAIS=OFF, ATIVACAO_REAL=OFF, PRODUCTION=BLOCKED. No release APK or independent acceptance.
+
+## Tests
+
+Strict document/expiry/flags/host/root metadata and real Linux flock mutual exclusion in disposable paths, missing/symlink/writable/drift refusal, exact HTTP route and tenant/action scope, same transaction lock acquisition/release and rollback on drift/revocation/unknown commit; synthetic transport tests do not constitute Oracle operational proof. Existing PG18 integration and all CI gates remain mandatory.

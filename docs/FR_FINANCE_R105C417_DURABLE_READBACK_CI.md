@@ -1,0 +1,7 @@
+# R105C417 — Readback pós-commit sem reexecutar a escrita (CI-only)
+
+Base fdc39ed88980d0d119a87829cf84ae7cb19eaac2. Caderno/Contrato V2.3 §§6.2, 7.2, 8.6; CP26-0007/0009/0069/0077. Sem promoção de aceite.
+
+- O ACK do executor R105C415, observado antes do commit, é provisório. Novo contrato de leitura R105C417 somente entrega recibo sintético durável após leitura confirmada por sessão independente em transação read-only. Ausência significa resultado ainda não confirmado, nunca autorização de nova cobrança/escrita.
+- No PG18 descartável, função SECURITY DEFINER de leitura STABLE com escopo de tenant/ticket, sem locks de escrita, sem UPDATE/INSERT, sem acesso direto do worker, e leitura dos registros de obrigação, reserva, recibo, evidência e ledger. Valida identidade, valores, vínculo e partidas. Testa ausência em sessão separada antes do commit e após rollback, recuperação concorrente, ACK divergente, token/tenant incorretos, transação não read-only, recuperação após revogar o executor e revogação do leitor.
+- DDL exclusivamente inline no teste existente, sem migração candidata. Mesmo worker e token sintéticos, proprietário postgres descartável, não prova custódia/owner mínimo de produção nem segregação operacional real. Escopo ainda contribuição integral sem tarifa; tarifas e parcelas não foram promovidas a executor real. Nenhum callback público, egress PSP, DB autoritativo, restart ou APK Release. M40840 preservado.

@@ -1,0 +1,17 @@
+# FR Finance R105C480 — prioridade Pix IN, revisão do transporte Orders privado
+
+01/01/2027. Base 755a261a990cd1a1ec8df401da01b19c91b3dc5b: CI integral 175/175, gerais 53205286617 (push) e 53205293257 (PR), ambos 7/7, APK debug e guardas R105C478/479 comprovados. Último Oracle atestado R105C473, marcador R105C463; nenhuma nova operação. PR #2 Draft, issue #5 aberta.
+
+## Entrega de código
+R105C397/R105C435 já compõem reserva, checkout simulado, webhook assinado, GET e conciliação/posição registrada. R105C386 é identidade apenas; seu Caddy não permite Orders. M40740 bloqueia transporte real, M40840 bloqueia pool financeiro real; mantidos intactos.
+
+- `mp_orders_api.py`: construtor GET reutilizável, mesmo endpoint e parser, sem habilitar rede.
+- `r105c480_orders_egress_review.py`: revisão local de requisição exata gerada a partir do comando canônico (inclusive recomputação de fingerprint, idempotência, tentativa, valor/escopo), método, URL sem query/fragmento/credenciais, cabeçalhos exatos sem duplicação, corpo limitado e igualdade de bytes. Resultado redigido, network_authorized e financial_effect_applied false. Nenhuma chamada de rede/segredo, sem substituir autenticação ou autorização de operação.
+- `r105c397_incoming_pix.py`: composição CI existente executa essa revisão antes dos adapters MockTransport no create e GET; guardas CI e journal pré-POST continuam obrigatórios.
+- `frfinance_r105c480_orders_caddy_review.py`: compositor somente em memória, requer hashes atestados separadamente de config/gate predecessor e identidade R105C386 exata. Mantém servidor público existente e identidade; adiciona candidato de listener Unix separado no mesmo Caddy (sem porta TCP, sem novo serviço), apenas POST /v1/orders e GET /v1/orders/ORD..., host interno fixo, URI crua sem query, upstream fixo api.mercadopago.com:443 com TLS/SNI, sem retry configurado. Não instala, inicia, lê arquivos ou envia dados. Mudança do gate limitada ao digest da config. Predicado Python não é prova de semântica do Caddy: validar binário/versão/roteamento, limites/corpo e headers adversariais em ambiente autorizado; confirmar socket, peer, custódia, redaction, timeouts e ausência de fallback. O listener candidato não autentica nem autoriza pagamento sozinho.
+- Teste novo e integração no workflow existente R105C397, sem workflow paralelo. Teste local: 8/8 novos; 10/11 testes anteriores passaram, teste ASGI restante não executado com sucesso no harness local (dependências de sessão/asyncpg indisponíveis); CI integral e ASGI obrigatório, sem supressão. Caddy binário não disponível localmente, validação ainda pendente. Nenhuma chamada PSP.
+
+## Prioridade de fechamento
+M4100/M4600/M5100/M5200/M6000, CP26-0007/0009/0069/0077, AT-11/28 e Caderno/CTM V2.3 §§6.2, 7.5, 8.6, 9.8. A seguir: integrar transporte privado com custódia/permit e journal durável no banco existente; catálogo e perfil SQL mínimo/concorrência manual-Pix; disponibilizar confirmação e recibo após conciliação real com extrato independente; comprovar autorização PSP IN, ciclo/adesão/obrigação, rollback/backup, deploy e release assinado. Licença institucional continua inerte e precisa concessão/reader validados; não confundir assinatura SaaS com recebimentos do membro. Não remover bloqueios M40740/M40840 por CI. Pix e manual em uma entrega, prioridade Pix, sem payout.
+
+Sem delta SQL operacional, migrações, concessão, ciclo, escrita Oracle, alteração Caddy/runtime, reinício, Termux sync ou APK release. Flags reais OFF e produção BLOCKED; 330/2310 preservados.

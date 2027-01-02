@@ -1,0 +1,11 @@
+# FR Finance M42050 — publicação segura de backup cifrado (NO-GO)
+
+Base 9c3aab56ac4893f65ba42fcaefd9654938b56260; M42040 CI 146/146, geral 7/7, M40600/M40941 confirmados pelo operador. Caderno Mestre e Contrato Técnico Mestre V2.3, 13.4; CP26-0022/0076/0265/0274, AT-23, issue #5. Preservar matriz 330/2310.
+
+Corrige o escritor existente backup_age.sh: antes, o nome .partial era compartilhado e mv podia substituir uma saída criada após a verificação inicial. Agora cada invocação usa diretório temporário privado no mesmo filesystem, pipeline com pipefail, saída não vazia regular, chmod 600 e publicação por link físico sem sobrescrita (ln -T). Erro do dump, cifrador, saída vazia, colisão ou symlink não emitem sucesso; limpeza apenas do temporário próprio. Nenhum backup real executado. O mecanismo pressupõe diretório pai confiável e filesystem com hard links; falha se não suportados. Não atesta fsync/durabilidade após perda de energia, conteúdo cifrado ou restauração apenas pela publicação.
+
+Testes M3200 com executáveis sintéticos verificam concorrência, falhas, colisões, permissões e preservação de arquivo parcial alheio. O workflow geral existente também usa age e restauração PostgreSQL 16 descartável para fixture sintética: não é prova do PG18 original nem OCI. Metas V2.3: backup completo diário, WAL <=15 minutos quando suportado, cópia externa isolada, retenção 35 dias, RPO <=60 min, RTO <=480 min, ensaio antes de produção e trimestral, reconciliação sem duplicar Pix. Evidências reais de cópia, integridade, restauração, RPO/RTO, IAM e custo exigem revisão/ordem específica. Não altera M39030 ou restaurações locais históricas, não autoriza banco paralelo. M40840/M40930 e flags reais OFF; PRODUCTION=BLOCKED.
+
+CP26-0265 / AT-23 -> backup_age.sh -> test_m3200_oci_recovery_policy_ci.py + ensaio descartável existente -> SHA/run -> prova independente na infraestrutura aprovada -> aceite humano.
+
+Correção de teste M42050: cada processo sintético usa seu PID shell como marcador exclusivo de chegada e a barreira tem limite de espera. Preserva o critério de quatro concorrentes, um único sucesso, saída íntegra e ausência de temporários. Não reduz testes nem altera o escritor.

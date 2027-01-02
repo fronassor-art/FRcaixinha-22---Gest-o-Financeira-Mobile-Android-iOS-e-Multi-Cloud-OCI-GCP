@@ -1,0 +1,9 @@
+# FR Finance — R93.1 correção da CI F3C sem alterar autorização histórica
+
+Base R93 c896e302a4ddd2d07e675b377d88592d663da535; Termux R92 8f062b49bdff1dfd81e13b776654ff270ef73113, M40941 PASS_SOURCE_ONLY_NO_GO. CM/CTM V2.3, CP26-0254/0258/0266/0267, issue #5.
+
+Runs 48223459000 e 48223466899, jobs 148029181926 e 148029212102: falha F3C_SOURCE_BLOB e F3C_LOCAL_TRACKED_SCOPE em test_exact_delta e test_native_actual_checkout. O R93 alterou o blob de backend/app/v23_onboarding_execution.py de d383feb2cd84d86c20c73eaec46a7195f6d8de85 para 52922c2ecb6e2a955817bbd5a9c38c802607eb20. A auditoria das duas árvores mostrou que esta é a única diferença além dos quatro blobs R18A já fixados. Nenhuma falha de autenticação/registro foi identificada nesses logs; CI principal push 7/7.
+
+Não alterar APP_SHA, RESULT, runtime_pins, DEPLOY_BLOBS, F3C, F3D, recibos, custódia nem qualquer guard de implantação. O teste atual exige 259 blobs exatos com apenas a substituição explicitamente revisada; verifica a rejeição da árvore R93 pelo contrato operacional histórico. O transporte atual segue testado com os mesmos 22 arquivos. O ensaio original completo e overlay histórico são executados no mesmo checkout descartável de CI, em SHA R92 comprovadamente compatível, com retorno obrigatório ao SHA atual antes de prosseguir; sem clone, nova instalação ou checkout no ambiente do operador. Nenhum teste antigo removido, nenhum ignore de falhas. Novas alterações de backend exigem revisão explícita dos pins de teste atuais; não promover este mapa a autorização operacional.
+
+F3C histórico PASS não autoriza R93 na OCI: nova revisão de pacote/recibo, recuperação transacional, executor autoritativo e validação staging/release são pendentes. Sem delta SQL, banco original, migrações, restart, reload, comunicação, ativação, merge ou produção. PIX_REAL/PAGAMENTOS_REAIS/ATIVACAO_REAL OFF; PRODUCTION BLOCKED. CI integral exata obrigatória antes do source-only.

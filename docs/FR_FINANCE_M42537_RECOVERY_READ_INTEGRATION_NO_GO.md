@@ -1,0 +1,13 @@
+# FR Finance M42537 — integração candidata de prova de recuperação em leitura (NO-GO)
+
+Base 0145f4251523f17d68cfc88b3f94be2b2ed53d5b; CP26-0061/0062/0063/0066/0257, CTM 13.1/13.4. Matriz 330/2310 não promovida; issue #5 aberta.
+
+- O gateway FastAPI das seis rotas do livro-razão aceita protocolo explícito FRF-M42537-v2. Exige verificador separado do provedor, chave pública e pin de testemunha configurados pelo servidor. Desafio aleatório por fase, assinatura Ed25519 sobre instância, epoch, tip, estado, sessão, usuário, tenant, nonce, identidade da transação, desafio SQL e hash do ticket/seed. Sem chave privada no gateway.
+- Verifica antes da emissão e antes de disponibilizar conexão à rota; releitura de claims SQL após prova; falha, timeout ou troca do verificador/provedor bloqueiam. Protocolo anterior não pode ser usado com verificador instalado. Sem provedor/verificador padrão, sem mudança na autorização de produção. M40840 e M40930 intactos.
+- Testes offline de assinatura, replay, ausência e timeout; ensaio integrado em duas caixinhas no PG18 descartável existente. As chaves, testemunha e autoridade ainda são simuladas; nenhuma evidência de custódia externa, isolamento de processo, pin durável, implantação, revogação em trânsito após o último check, restauração ou escrita real. O callback precisa autenticar a autoridade e verificar o estado e a política atuais; assinar bytes não é por si uma prova operacional.
+- Próximo aceite: autoridade efetivamente independente, revisão de protocolo, implantação autorizada, SQL real com ACL/RLS e prova de recuperação; somente depois propor substituição dos bloqueios. Protocolo e timeout de 4 segundos são escolhas experimentais, não regra operacional.
+- Sem alterações de schema, DB original, serviços, flags ou PR. PRODUCTION=BLOCKED.
+
+## M42538 — correção da regressão e reforço da fronteira
+
+No SHA 5624fd1a335a0e37b41c6f795b318f32fcfdaa6d, quatro workflows falharam pelo mesmo teste M41646 (71/72 offline): a fixture chamava a dependência interna sem request.app.state. Corrigida a fixture para usar o estado realista do servidor, mantendo asserções anteriores. O protocolo candidato passa a vincular explicitamente TENANT_ADMIN (as seis rotas são exclusivas desse papel) e verificar identidade/configuração do provedor, versão de protocolo, flags e sessão após as esperas e releitura SQL, antes de entregar a conexão. Casos novos: perda na emissão, troca do provedor, downgrade, flag alterada, revogação SQL e remoção do verificador durante releitura. Nenhum destes testes substitui atestação de custódia, persistência ou isolamento real. Não há instalação do provedor nem mudança de M40840/M40930. CI integral e APK ainda necessários no novo SHA.

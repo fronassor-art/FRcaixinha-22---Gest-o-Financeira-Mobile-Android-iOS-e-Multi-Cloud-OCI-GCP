@@ -1,0 +1,9 @@
+# FR Finance M42531 — commitment clock and protocol hardening (NO-GO)
+
+Base cc726a647609a6ea54d4944d876d4b37ec32fb23; M42530 CI 155/155, main and PR 7/7, APK 4000093, operator M40600/M40941 source-only PASS, M40800 zero sensitive files, runtime not attested. CM/CTM V2.3; CP26-0061,0062,0063,0066,0257; issue #5; 330 IDs and 2310 stages unchanged.
+
+The existing disposable commitment worker now uses an effective wall clock advanced by monotonic elapsed time, including after backward wall-clock adjustments. The same sample governs request expiry, SQL challenge age and commitment serialization. Expired pending tokens are removed while nonce tombstones remain; capacity is still bounded and no silent eviction/rebinding. Strict JSON rejects duplicate keys at every level and non-finite constants; only prepare/release are valid operations. READY is accepted only at bootstrap; unexpected responses terminate the channel. No changes to SQL, ACL, runtime provider or production authorization.
+
+Evidence planned: deterministic clock rollback/forward/monotonic anomaly tests; real credential-checked subprocess malformed/ambiguous frames and concurrent prepare/release (exactly one of each), replay; existing PG18 target exercise rejects release before prepare, expired request, unknown operation and re-prepare after release. Run exact-SHA CI; no PASS claimed here. Earlier six-route, two-tenant, SQL concurrency/revocation and rollback tests remain required.
+
+Limits: process-local clock and tombstones do not provide persistence across restart or independent enrollment. Privileged fixture parent still provisions key/identity and writes commitments; no claim of Vault/HSM/IAM or independent custody. Synthetic CI only, no original database or production provider. SQL045/046 unapplied; M40570/M40730/M40840 NO_GO, M40930 HTTP503, issue #5 open. No migration or operational authorization. PIX_REAL=OFF; PAGAMENTOS_REAIS=OFF; ATIVACAO_REAL=OFF; PRODUCTION=BLOCKED.

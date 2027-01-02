@@ -1,0 +1,200 @@
+{
+  "version": "M42810",
+  "status": "REVIEW_REQUIRED_NOT_EXECUTABLE",
+  "base_commit": "42a116409a00d889379175363446138e3b59f369",
+  "source": {
+    "path": "backend/tests/sql/m41320_v23_candidate_ci_only.sql",
+    "git_blob_sha": "243d7fd1ae841f85f9531118855741956151ad75",
+    "line_count": 1569
+  },
+  "target": {
+    "database": "frcaixinha_aistudio_dev",
+    "host": "127.0.0.1",
+    "port": 5433,
+    "major": 18
+  },
+  "stages": [
+    {
+      "stage": "S1_SAAS_RENEWAL_AND_PROVIDER",
+      "lines": [
+        10,
+        191
+      ],
+      "review": [
+        "preparation uniqueness and existing payments",
+        "provider identity claim backfill and collision reconciliation",
+        "no simulated payment accepted as live"
+      ]
+    },
+    {
+      "stage": "S2_CANONICAL_CYCLE_AND_LEDGER",
+      "lines": [
+        192,
+        235
+      ],
+      "review": [
+        "replace cycle-year and competence uniqueness only with all writers reviewed",
+        "legacy contributions and ledger provenance",
+        "SQL112/113 actual catalog and annual price compatibility"
+      ]
+    },
+    {
+      "stage": "S3_POLICY_IDENTITY_ADMISSION_FINANCE",
+      "lines": [
+        236,
+        424
+      ],
+      "review": [
+        "preserve existing acceptances",
+        "versioned cycle admission and immutable events",
+        "existing ACL and RLS ownership"
+      ]
+    },
+    {
+      "stage": "S4_STORED_FUNCTIONS",
+      "lines": [
+        425,
+        1470
+      ],
+      "review": [
+        "real token authority",
+        "all writer scopes, lock order and idempotency",
+        "provider evidence versus live_mode=false",
+        "legacy routes selecting a cycle by year or LIMIT 1"
+      ]
+    },
+    {
+      "stage": "S5_TRIGGERS_AND_PRIVILEGES",
+      "lines": [
+        1471,
+        1567
+      ],
+      "review": [
+        "actual runtime role and least privilege",
+        "no CI role grant on original",
+        "existing triggers and deferred constraints",
+        "independent custody and review"
+      ]
+    }
+  ],
+  "tables": [
+    "fr_v23_renewals",
+    "fr_v23_plan_change_quotes",
+    "fr_v23_upgrade_settlement_reviews",
+    "fr_v23_subscription_cancellations",
+    "fr_v23_upgrade_applications",
+    "fr_v23_upgrade_segments",
+    "fr_v23_upgrade_refunds",
+    "fr_v23_saas_provider_claims",
+    "fr_v23_policy",
+    "fr_v23_cycle_invites",
+    "fr_v23_cycle_invite_revocations",
+    "fr_v23_identity_invite_bindings",
+    "fr_v23_identity_admission_approvals",
+    "fr_v23_admin_invite_bindings",
+    "fr_v23_member_consent",
+    "fr_v23_admission",
+    "fr_v23_receipts",
+    "fr_v23_events",
+    "fr_v23_reservation_events",
+    "fr_v23_expense_events"
+  ],
+  "functions": [
+    "fr_v23_plan_change_immutable",
+    "fr_v23_upgrade_review_immutable",
+    "fr_v23_claim_saas_provider",
+    "fr_v23_saas_provider_claim_trigger",
+    "fr_v23_ledger_scope_immutable",
+    "fr_v23_entry_scope",
+    "fr_v23_cycle_dates_immutable",
+    "fr_v23_approval_source_version",
+    "fr_v23_approval_authority_hash",
+    "fr_v23_immutable",
+    "fr_v23_actor",
+    "fr_v23_license",
+    "fr_v23_preview",
+    "fr_v23_cycle",
+    "fr_v23_live_invite",
+    "fr_v23_invite",
+    "fr_v23_revoke_invite",
+    "fr_v23_member_policy_allowed",
+    "fr_v23_read_policy",
+    "fr_v23_accept_policy",
+    "fr_v23_capacity_usage",
+    "fr_v23_admit_internal",
+    "fr_v23_admit",
+    "fr_v23_state",
+    "fr_v23_pix_exclusion",
+    "fr_v23_pix_no_delete",
+    "fr_v23_record",
+    "fr_v23_review",
+    "fr_v23_receipt",
+    "fr_v23_cycle_summary",
+    "fr_v23_reserve_snapshot",
+    "fr_v23_expense_event",
+    "fr_v23_expense_summary",
+    "fr_v23_reserves",
+    "fr_v23_reserve_event",
+    "fr_v23_member_summary",
+    "fr_v23_cycle_directory",
+    "fr_v23_workspace",
+    "fr_v23_contribution_position",
+    "fr_v23_capital_days_scenario",
+    "fr_v23_closing_basis",
+    "fr_v23_exit_scope",
+    "fr_v23_exit_request",
+    "fr_v23_exit_position",
+    "fr_v23_reconciliation_position",
+    "fr_v23_form_options",
+    "fr_v23_identity_binding_check",
+    "fr_v23_admin_binding_check",
+    "fr_v23_admin_draft_activation"
+  ],
+  "existing_tables_altered": [
+    "saas_subscription_preparations",
+    "cycles",
+    "contributions",
+    "ledger_accounts",
+    "ledger_transactions",
+    "platform_license_price_versions"
+  ],
+  "referenced_original_relations": [
+    "audit_events",
+    "contract_acceptances",
+    "contract_documents",
+    "contributions",
+    "cycles",
+    "invitations",
+    "invite_email_verification",
+    "ledger_accounts",
+    "ledger_entries",
+    "ledger_transactions",
+    "loans",
+    "member_lifecycle_requests",
+    "memberships",
+    "pix_payment_intents",
+    "platform_license_plans",
+    "platform_license_price_versions",
+    "quotas",
+    "saas_license_entitlements",
+    "saas_payment_intents",
+    "saas_subscription_preparations",
+    "sessions",
+    "tenants",
+    "users"
+  ],
+  "authorization": {
+    "database_access": false,
+    "migration": false,
+    "role_changes": false,
+    "runtime_reload": false,
+    "production": false
+  },
+  "required_evidence": [
+    "actual catalog and data compatibility counts",
+    "SQL112/113 history",
+    "verified restorable backup and rollback decision",
+    "review of all legacy writers and SQL custody",
+    "exact reviewed local SQL hash and explicit operator authorization"
+  ]
+}

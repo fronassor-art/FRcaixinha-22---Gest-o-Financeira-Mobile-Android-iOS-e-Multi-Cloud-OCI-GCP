@@ -1,0 +1,10 @@
+# M42270 — recuperação de senha Master e renovação da chave de recuperação (candidato CI)
+
+Base M42260 1d6e3363299c17d197eca9181706bea1d6d23a7c, Termux source-only confirmado. Contrato e Caderno V2.3, 3.1-A.1, 13.1, CM-19/CM-20, CTM-18/CTM-20, PASSWORD_RECOVERY (CP26-0263), AT-47, issue #5. Nenhum ID ou etapa promovido.
+
+- Protocolo de prova separado por finalidade: posse atual, chave de recuperação pré-inscrita, posse da nova chave de recuperação e revisão independente; vincula identidade, aprovador, geração, desafio, expiração, hash Argon2id preparado e nova chave. Sem emissão de sessão.
+- Transação sintética no PG18 M40700 já existente: troca senha e chave de recuperação, incrementa geração, preserva histórico de chaves, consome desafios de reset e substituição, revoga sessões e registra evento. Falhas revertidas. Orçamento de tentativas autenticadas por posse e por identidade em transação separada, persistente em rollback; parâmetros CI 3/60s, não política de produção.
+- Testes positivos, fatores, contexto, expiração, revogação, reutilização, concorrência, rollback e isolamento de identidades. CI anterior mantida; resultados dependem da execução.
+- Limites: desafio pré-provisionado por fixture privilegiada; não é inscrição inicial nem emissão autenticada de desafio, recuperação quando também se perde o autenticador, recuperação Admin/tenant, revogação de tokens externos, custódia externa ou prova de revisão humana. A proteção contra abuso antes de prova de posse, DoS por autenticador comprometido, política de recuperação e lock ordering global com aprovação M42240 exigem revisão adicional. Hash de baixo custo é exclusivamente fixture sintética. O executor interno não deve ser exposto como API; sem rota de produção. Auditabilidade local não equivale a âncora externa.
+
+Nenhuma migração autoritativa, integração runtime, conta real, serviço, banco ou role operacional nova. Nenhuma mudança nos gates M40840/M40930. PIX_REAL=OFF, PAGAMENTOS_REAIS=OFF, ATIVACAO_REAL=OFF, comunicações reais OFF, PRODUCTION=BLOCKED.

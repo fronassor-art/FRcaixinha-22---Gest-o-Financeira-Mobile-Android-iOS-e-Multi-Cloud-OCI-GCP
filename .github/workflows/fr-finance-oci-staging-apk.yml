@@ -1,0 +1,112 @@
+# M21900 manual OCI staging APK; no deployment or financial operations
+name: FR Finance APK staging HTTPS
+on:
+  workflow_dispatch:
+    inputs:
+      api_https_url:
+        description: 'Public OCI staging HTTPS API origin'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  staging-debug-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Confirm authorized repository and branch
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = 'fronassor-art/FRcaixinha-22---Gest-o-Financeira-Mobile-Android-iOS-e-Multi-Cloud-OCI-GCP'
+          test "$GITHUB_REF" = 'refs/heads/atualizacao-ai-studio-9b46a63187'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Derive shared source versionCode
+        run: |
+          set -euo pipefail
+          version_code="$(python3 -B backend/scripts/frfinance_android_version_code.py "$GITHUB_SHA")"
+          if (( version_code < 4000048 || version_code > 2100000000 )); then exit 2; fi
+          echo "FRCAIXINHA_ANDROID_VERSION_CODE=$version_code" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Cache e isolamento de dependências Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Build remote HTTPS Android assets
+        env:
+          FR_FINANCE_ANDROID_RELEASE_PROFILE: '1'
+          VITE_API_URL: ${{ inputs.api_https_url }}
+          VITE_APP_BUILD_REF: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run cap:build
+          node -e "const c=require('./android/app/src/main/assets/capacitor.config.json');if(c.server.androidScheme!=='https'||c.server.cleartext!==false)process.exit(2)"
+          grep -RlF -- "$VITE_API_URL" dist/assets >/dev/null
+          if grep -RlF 'http://127.0.0.1:8000' dist/assets >/dev/null; then exit 2; fi
+      - name: Load persistent debug signing key
+        env:
+          SIGNING_B64: ${{ secrets.FRCAIXINHA_ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.FRCAIXINHA_ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.FRCAIXINHA_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.FRCAIXINHA_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_B64"
+          test -n "$STORE_PASSWORD"
+          test -n "$KEY_ALIAS"
+          test -n "$KEY_PASSWORD"
+          umask 077
+          KEYSTORE="$RUNNER_TEMP/fr-finance-staging-debug.p12"
+          printf '%s' "$SIGNING_B64" | base64 --decode > "$KEYSTORE"
+          digest="$(keytool -list -v -storetype PKCS12 -keystore "$KEYSTORE" -alias "$KEY_ALIAS" -storepass:env STORE_PASSWORD | sed -n 's/^[[:space:]]*SHA256: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          test "$digest" = 'ab003bfd9a496e211370ff4dfcc5044ec19e1151b69ad488d7ec1b0f34ce31c7'
+          echo "FRCAIXINHA_ANDROID_KEYSTORE_FILE=$KEYSTORE" >> "$GITHUB_ENV"
+      - name: Build signed staging debug APK
+        working-directory: android
+        env:
+          FRCAIXINHA_ANDROID_REQUIRE_STABLE_SIGNING: '1'
+          FRCAIXINHA_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FRCAIXINHA_ANDROID_STORE_PASSWORD }}
+          FRCAIXINHA_ANDROID_KEY_ALIAS: ${{ secrets.FRCAIXINHA_ANDROID_KEY_ALIAS }}
+          FRCAIXINHA_ANDROID_KEY_PASSWORD: ${{ secrets.FRCAIXINHA_ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            LOG="$RUNNER_TEMP/fr-finance-gradle-$attempt.log"
+            if ./gradlew --no-daemon assembleDebug 2>&1 | tee "$LOG"; then
+              exit 0
+            fi
+            if [[ "$attempt" == 3 ]] || ! grep -Eq 'Received status code 429|Too Many Requests' "$LOG"; then
+              exit 1
+            fi
+            echo "::warning::Maven Central limitou requisições (HTTP 429); nova tentativa controlada."
+            sleep $((attempt * 30))
+          done
+      - name: Verify Android APK identity and signature
+        run: |
+          set -euo pipefail
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -1)"
+          SIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          "$AAPT" dump badging "$APK" > "$RUNNER_TEMP/frfinance-staging-badging.txt"
+          grep -F "package: name='com.frcaixinha.app.aistudio'" "$RUNNER_TEMP/frfinance-staging-badging.txt"
+          grep -F "versionCode='${FRCAIXINHA_ANDROID_VERSION_CODE}'" "$RUNNER_TEMP/frfinance-staging-badging.txt"
+          "$SIGNER" verify --verbose --print-certs "$APK" > "$RUNNER_TEMP/frfinance-staging-signing.txt"
+          grep -F "Verified using v2 scheme (APK Signature Scheme v2): true" "$RUNNER_TEMP/frfinance-staging-signing.txt"
+          grep -F "Signer: certificate SHA-256 digest: ab003bfd9a496e211370ff4dfcc5044ec19e1151b69ad488d7ec1b0f34ce31c7" "$RUNNER_TEMP/frfinance-staging-signing.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fr-finance-oci-staging-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7

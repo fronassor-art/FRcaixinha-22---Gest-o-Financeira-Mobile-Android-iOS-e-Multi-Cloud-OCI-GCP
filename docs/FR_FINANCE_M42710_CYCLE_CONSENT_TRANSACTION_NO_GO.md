@@ -1,0 +1,17 @@
+# M42710 — persistência transacional candidata de autorização coletiva (NO-GO)
+
+Base M42701 2768f3588163b4ef87a9f037163e70a948e988b2; Termux sincronizado 155/155 suites, 228/228 checks. CM/CTM V2.3 2.5, 2.6, 8.8, 15.2; CP26-0123, CP26-0124, CP26-0179, CP26-0062; AT-07; issue #5.
+
+SQL exclusivamente backend/tests/sql (mesmo PG18 descartável frcaixinha_ci, sem novo banco/role/serviço). Escopo e operação sintéticos; assinaturas Ed25519 de teste vinculadas a identidade, geração, revisão, head, termos e request; eventos e recibos imutáveis; executor usa lock comum da linha de ciclo em READ COMMITTED; revalida via M42700, rejeita salto de fase, registra suspensão sem liberar reserva ou enviar dinheiro. Replay de evento é histórico, não autorização; replay de recibo atual exige mesmo histórico e fase. Mudança de autorização impede reutilização. Teste positivo, negativa de assinatura, isolamento, idempotência concorrente, revogação, reentrada, bloqueio real observado via pg_blocking_pids, ACL/force RLS e imutabilidade no PG18. Nenhuma rota/API nova.
+
+Limites: tabelas e chaves sintéticas; executor postgres restrito à CI, não prova custódia, RLS intertenant de produção ou menor privilégio do executor; role app sem acesso direto. Não é integração ao ledger real, reserva real, prova de não envio, PSP ou autorização externa. Lock é protocolo de todas as mutações neste candidato; ainda falta ligar ao esquema autoritativo e comprovar todos os escritores, assinatura real, custódia, revisão independente e rollback. Suspensão terminal neste candidato é escolha conservadora, política operacional a aprovar. SQL candidato não é migração local nem deve ser aplicado em 5433. M40840/M40930 continuam NO-GO, matriz 330/2310 não promovida; PIX_REAL/PAGAMENTOS_REAIS/ATIVACAO_REAL OFF; PRODUCTION BLOCKED.
+
+A conexão de teste usa host fixo 127.0.0.1 no cliente; o endereço interno do servidor pode ser da bridge Docker. O guard de servidor confere porta, identidade, banco, versão e marcador CI, sem inferir custódia real. A cadeia completa de recibos é reconstruída sob lock antes de qualquer nova fase.
+
+## M42711 — correção de fronteira UUID
+
+O run 46927021517 (SHA a67c56755cefdfb58c03e9a32dee50e92887e9fb) criou o SQL descartável, mas falhou na asserção de aprovação concorrente; APK pulado pelo gate. Hipótese técnica: UUID otimizado retornado por asyncpg não atende type(x) is UUID do M42700. Canonicalização exclusivamente nas colunas UUID tipadas lidas do banco (escopo, membros, eventos e recibos), sem alterar a validação do motor ou aceitar identificadores de requisição inválidos. Regressão com driver real, valores inválidos e concorrência original preservada. Confirmação depende da nova CI no SHA publicado. Nenhuma mudança SQL adicional ou no banco original.
+
+## M42712 — fronteira completa da operação
+
+Run 46928294908 confirmou M42711_DB_UUID_BOUNDARY=PASS, mas ambas as aprovações retornaram DENIED_CI. Na revisão encontramos que op["member"] ainda seguia diretamente do driver ao motor estrito em três chamadas. A operação agora é normalizada uma única vez em estrutura tipada imutável, e todas as fases e reconstruções passam pelo mesmo adaptador. Teste adicional verifica a operação real lida do PG18 e chama diretamente o motor antes da concorrência, expondo eventual código de negação original. Nenhum gate removido. Eficácia depende da CI deste SHA. Sem SQL adicional, acesso ao banco original ou alteração de flags.

@@ -1,0 +1,7 @@
+# M42350 — initial credentials for a preliminary identity (disposable CI)
+
+Baseline 6b81e03796fef4fe8e17da32109f13ce2a7eb647; CTM/CM V2.3 §§2.1–2.3, 2.9, 3.1-A.1–2; CP26-0019, 0061, 0067, 0074; issue #5. CP26-0263 only related dependency; AT-47 historical applicability unconfirmed. No acceptance promoted.
+
+Proof binds approved request, audit revision/hash, document, recipient digest, tenant, candidate, active Master session, reviewer, fresh challenge, token digest, expiry, encoded password digest and two distinct new keys. Four independent signature purposes. The existing recipient digest is NOT repurposed as a token hash. A separate high-entropy token is supplied by a privileged fixture only; no delivery or real email proof. Atomic initial password/key/recovery/history/consumption/event write with M42340 ownership locks. No session, role grant, license, financial action or activation. Exact synthetic KDF policy; no production password-policy decision. Two new fixture-only tables in the same disposable schema; no operational SQL.
+
+42 new cases: 1 success/replay, 8 factors, 12 signed context, 7 mutable context, 6 foreign key, 1 challenge race, 2 cross-role key races, 1 rollback, 3 existing records, 1 gate. Existing tests preserved. CI pending. Open: trusted challenge issuance and recipient delivery, password preparation API, real human reviewer independence, budget for pre-proof/valid-proof abuse, role grant and session adapter, Master/member initial onboarding, GUC/ACL/custody, staging, legal/release. No production route or promotion.

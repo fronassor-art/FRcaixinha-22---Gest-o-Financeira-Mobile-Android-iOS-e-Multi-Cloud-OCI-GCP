@@ -1,0 +1,7 @@
+# M42450 — trust-state atomic CAS and planned key rotation candidate
+
+Baseline 9d311773b5ccd4d4414b9b00ddc90f444f8fd6fe; CM/CTM V2.3 §§3.1-A.1, 13.1–2; issue #5; matrix 330/2310 unchanged. No production acceptance.
+
+TrustStore is an interface only: independent linearizable reads and atomic durable compare-and-swap keyed by full state digest. Advance pins one revision and consumes the M42440 challenge before CAS. A stale competing writer, ambiguous commit or mismatching readback denies; caller must reconcile by independently reading the trusted store, never blind retry. Planned key rotation requires four Ed25519 proofs (old and new anchor and witness), binds prior revision and exact same history root, requires both new keys and retains key history to reject reuse. Bound 256 public keys is candidate only. No private key stored. Rotation does not recover a lost or compromised key; independent incident procedure required. Store authenticity/durability/rollback resistance, atomic persistence and actual custody are external prerequisites, NOT supplied by the synthetic memory adapter. No operational service, role, DB or migration; no financial decision or runtime integration.
+
+Tests cover concurrent CAS, uncertain commit before/after persistence, false acknowledgement, replay, invalid state, four proof failures, retired key reuse, rotation vs pending advance, and fail closed on store unavailability. CI exact SHA pending; PRODUCTION=BLOCKED.

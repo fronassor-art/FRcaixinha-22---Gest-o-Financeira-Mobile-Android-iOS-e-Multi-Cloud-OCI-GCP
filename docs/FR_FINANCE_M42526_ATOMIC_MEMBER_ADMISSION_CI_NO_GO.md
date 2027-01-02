@@ -1,0 +1,11 @@
+# FR Finance M42526 — atomic invited identity and admission candidate (NO-GO)
+
+Base 3c4fbe04089ad3b77b172975803c9afb0edc8196: M42525 154/154; operator M40600/M40941 source-only verified and M40800 review required for one CI SQL file. V2.3 masters (26/11) prospective addendum, CM/CTM 3.4, 3.8, 6.1-A/A.1/A.2, RET-19/20; CP26-0018, 0136, 0140, 0158–0160, 0251 historical applicability remains subject to explicit review; no 330 IDs/2310 steps changed. Issue #5 open.
+
+Existing M41400 registrar now shares M42525 capacity counting, including suspended members; invite staging revalidates the actor after the tenant lock. New CI-only composition requires both independent invite proofs, exact policy/contract and current scoped inviter session; calls existing registrar and fr_v23_admit under one outer transaction and the same tenant lock, with an explicit audit event. Failure rolls back the entire new identity/admission and does not consume either proof; replay cannot create obligations twice. The independent registration/consent path remains available in the laboratory; pending consent alone never grants cycle financial access. No new route, privilege, role, SQL or commercial policy. No simulated capital or real payments.
+
+Tests added to existing M41320/M41400 disposable suite: valid atomic admission, exact capacity delta, no session, no paid contributions, wrong role/tenant/hash, suspended seat exhaustion, replay and rollback on quota exhaustion; prior same-invite race and 36-quota concurrent admission race preserved. Positive fixture rolled back to avoid affecting the established race. No production evidence claimed. No operational SQL delta; 045/046 remain unapplied per operator checkpoint.
+
+Remaining P0: independent identity/provider evidence, authenticated HTTP/transaction owner boundary under SQL046, safe GUC replacement, signer custody, original ACL and rollback approval, global role recovery, physical APK and production gates. The two-party composition is a laboratory design, not approval to issue or forward admin credentials in a member client. No runtime registration route or automatic activation.
+
+PIX_REAL=OFF; PAGAMENTOS_REAIS=OFF; ATIVACAO_REAL=OFF; PRODUCTION=BLOCKED.
