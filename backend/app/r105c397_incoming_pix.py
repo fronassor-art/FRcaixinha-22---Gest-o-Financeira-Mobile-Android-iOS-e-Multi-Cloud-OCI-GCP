@@ -18,6 +18,9 @@ from .m40840_financial_sql_release_no_go import require_nonproduction_financial_
 from .mp_orders_api import (create_order_pix, read_order_pix, OrdersPixCheckout,
     build_create_order_pix_request, build_read_order_pix_request)
 from .r105c480_orders_egress_review import review_order_request
+from .r105c484_private_orders_hop import send_private_order, SYNTHETIC_TOKEN
+from .mp_orders_api import parse_created_order_pix, parse_read_order_pix
+from .mp_pix_execution import _read_json
 from .mp_orders_ledger_plan import build_orders_ledger_plan, OrdersJournalPlan
 from .mp_orders_settlement import TrustedSettlementReader
 from .mp_orders_webhook import SignedOrderEvent, verify_order_notification
@@ -109,11 +112,13 @@ class IncomingPixCandidate:
                  statements: TrustedSettlementReader,
                  binding: MercadoPagoAccountBinding,
                  registry: tuple[MercadoPagoAccountBinding, ...],
-                 holds: StagingReconciliationHolds | None = None):
+                 holds: StagingReconciliationHolds | None = None,
+                 private_hop: bool = False):
         _require_ci()
-        if type(transport) is not httpx.MockTransport:
+        if type(transport) is not httpx.MockTransport or type(private_hop) is not bool:
             raise FinancialOperationBlocked("Transporte real bloqueado")
         self._transport = transport
+        self._private_hop = private_hop
         self._journal = journal
         self._inbox = inbox
         self._statements = statements
@@ -140,7 +145,7 @@ class IncomingPixCandidate:
             raise FinancialOperationBlocked("Comando sem vínculo sintético")
         return ProviderCredentials(
             account_id=command.obligation.provider_account_id,
-            access_token="R105C397-SYNTHETIC-NOT-A-TOKEN",
+            access_token=SYNTHETIC_TOKEN,
             environment="HOMOLOGACAO", account_binding_verified=True,
             capability_in=True, capability_out=False,
             server_approved_for_real_network=False,
@@ -152,6 +157,11 @@ class IncomingPixCandidate:
         credentials=self._credentials(command)
         request=build_create_order_pix_request(command=command,credentials=credentials,payer_email=payer_email)
         review_order_request(request=request,command=command,credentials=credentials,payer_email=payer_email)
+        if self._private_hop:
+            response=await send_private_order(request=request,command=command,
+                credentials=credentials,payer_email=payer_email,transport=self._transport)
+            return parse_created_order_pix(data=_read_json(response),command=command,
+                                           credentials=credentials)
         return await create_order_pix(
             command=command, credentials=credentials,
             payer_email=payer_email, transport=self._transport,
@@ -162,6 +172,11 @@ class IncomingPixCandidate:
         credentials=self._credentials(command)
         request=build_read_order_pix_request(command=command,credentials=credentials,order_id=order_id)
         review_order_request(request=request,command=command,credentials=credentials,order_id=order_id)
+        if self._private_hop:
+            response=await send_private_order(request=request,command=command,
+                credentials=credentials,order_id=order_id,transport=self._transport)
+            return parse_read_order_pix(data=_read_json(response),order_id=order_id,
+                                        command=command,credentials=credentials)
         return await read_order_pix(
             command=command, credentials=credentials,
             order_id=order_id, transport=self._transport,

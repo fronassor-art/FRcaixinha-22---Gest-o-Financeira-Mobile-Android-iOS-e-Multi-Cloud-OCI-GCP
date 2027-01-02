@@ -108,20 +108,27 @@ class IncomingPixTest(unittest.IsolatedAsyncioTestCase):
         self.bad_payment=False
         self.hold=None
         self.started=asyncio.Event()
+        self.expected_host="api.mercadopago.com"
         self.candidate=self.make()
 
-    def make(self, transport=None):
+    def make(self, transport=None, private_hop=False):
         return IncomingPixCandidate(
             transport=httpx.MockTransport(self.handler) if transport is None else transport,
             journal=self.journal,inbox=self.inbox,statements=self.statements,
-            binding=self.binding,registry=self.registry,
+            binding=self.binding,registry=self.registry,private_hop=private_hop,
         )
 
     def command(self):
         return scoped_command(self.scope,self.obligation,self.binding,self.registry)
 
     async def handler(self, req):
-        assert req.url.host=="api.mercadopago.com"
+        assert req.url.host==self.expected_host
+        if self.expected_host=="frfinance-mp-orders.internal":
+            assert req.url.scheme=="http"
+            assert req.headers["host"]==self.expected_host
+            assert req.headers["accept-encoding"]=="identity"
+            assert req.headers["connection"]=="close"
+            assert not req.url.query
         assert req.headers["authorization"]=="Bearer R105C397-SYNTHETIC-NOT-A-TOKEN"
         cmd=self.command()
         if req.method=="POST":
@@ -183,6 +190,70 @@ class IncomingPixTest(unittest.IsolatedAsyncioTestCase):
         args=dict(scope=self.scope,obligation=self.obligation,**self.notification())
         args.update(changes)
         return await self.candidate.notification_preview(**args)
+
+    async def test_private_hop_checkout_replay_and_get(self):
+        self.expected_host="frfinance-mp-orders.internal"
+        self.candidate=self.make(private_hop=True)
+        first=await self.checkout()
+        self.assertEqual(await self.checkout(),first)
+        self.assertEqual(self.posts,1)
+        self.assertIsNone(await self.preview())
+        self.assertEqual(self.gets,1)
+        self.paid=True
+        self.statements.row=self.statement()
+        plan=await self.preview()
+        self.assertFalse(plan.financial_effect_applied)
+        self.assertFalse(plan.ledger_written)
+
+    async def test_private_hop_timeout_keeps_reservation(self):
+        self.expected_host="frfinance-mp-orders.internal"
+        self.candidate=self.make(private_hop=True)
+        self.timeout=True
+        with self.assertRaises(ProviderRequestBlocked):
+            await self.checkout()
+        self.assertIn(self.command().operation_id,self.journal.uncertain)
+        with self.assertRaises(FinancialOperationBlocked):
+            await self.checkout()
+        self.assertEqual(self.posts,1)
+
+    async def test_private_hop_rejects_noncanonical_and_non_synthetic(self):
+        from backend.app.r105c484_private_orders_hop import (
+            build_private_order_request, send_private_order,
+        )
+        cmd=self.command()
+        cred=self.candidate._credentials(cmd)
+        email="member@example.invalid"
+        req=build_create_order_pix_request(command=cmd,credentials=cred,payer_email=email)
+        args=dict(command=cmd,credentials=cred,payer_email=email)
+        hop=build_private_order_request(request=req,**args)
+        self.assertEqual(hop.content,req.content)
+        self.assertEqual(hop.headers["x-idempotency-key"],cmd.idempotency_key)
+        self.assertEqual(hop.url.host,"frfinance-mp-orders.internal")
+        req.headers["x-idempotency-key"]="pix_"+"f"*40
+        with self.assertRaises(ProviderRequestBlocked):
+            build_private_order_request(request=req,**args)
+        with self.assertRaises(ProviderRequestBlocked):
+            build_private_order_request(request=req,**(args|{
+                "credentials":replace(cred,access_token="APP_USR_NOT_A_REAL_TOKEN")}))
+        with self.assertRaises(ProviderRequestBlocked):
+            await send_private_order(request=req,transport=object(),**args)
+        with patch.dict(os.environ,{"ENVIRONMENT":"staging"}):
+            with self.assertRaises(ProviderRequestBlocked):
+                build_private_order_request(request=req,**args)
+        self.assertEqual(self.posts,0)
+
+    async def test_private_hop_redirect_blocks_without_retry(self):
+        requests=[]
+        async def redirect(req):
+            requests.append(req.url.host)
+            return httpx.Response(307,headers={"location":"https://elsewhere.invalid/",
+                                                "content-type":"application/json"},json={})
+        self.candidate=self.make(transport=httpx.MockTransport(redirect),private_hop=True)
+        with self.assertRaises(ProviderRequestBlocked):
+            await self.checkout()
+        with self.assertRaises(FinancialOperationBlocked):
+            await self.checkout()
+        self.assertEqual(requests,["frfinance-mp-orders.internal"])
 
     async def test_contribution_pending_get_and_statement_then_balanced_preview(self):
         checkout=await self.checkout()
