@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from .pix_automation_contract import PixPaymentCommand, FinancialOperationBlocked
+from .pix_automation_contract import PixPaymentCommand, FinancialOperationBlocked, build_pix_command
 from .mp_orders_api import OrdersPixCheckout
 
 CONTRACT = "AI_STUDIO_M5100_ORDERS_STAGING_RESERVATION_V1"
@@ -40,7 +40,9 @@ class StagingOrdersJournal:
         if (type(command) is not PixPaymentCommand
                 or command.obligation.tenant_id != self.tenant_id
                 or command.obligation.provider_account_id != self.provider_account_id
-                or command.obligation.environment != "HOMOLOGACAO"):
+                or command.obligation.environment != "HOMOLOGACAO"
+                or build_pix_command(command.obligation,requested_cents=command.amount_cents,
+                                     attempt=command.attempt)!=command):
             raise OrdersStagingBlocked("Cobrança pertence a outra conta ou produção")
 
     async def _guard(self, conn):

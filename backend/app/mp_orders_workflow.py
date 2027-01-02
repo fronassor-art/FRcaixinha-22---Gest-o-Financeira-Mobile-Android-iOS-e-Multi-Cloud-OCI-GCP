@@ -6,13 +6,14 @@ independent source + transactional ledger repository not provided here.
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
 from .pix_automation_contract import (
-    PixPaymentCommand,LoanAllocation,FinancialOperationBlocked,
+    PixPaymentCommand,LoanAllocation,FinancialOperationBlocked,build_pix_command,
 )
 from .mp_orders_api import OrdersPixCheckout,OrdersReadReport
 
@@ -148,6 +149,12 @@ class OrdersCollectionAutomation:
     async def create(
         self,*,command:PixPaymentCommand,payer_email:str,
     )->OrdersPixCheckout:
+        # Never persist an invented reference or retry key. Recompute the
+        # economic identity before consuming a durable reservation.
+        if (type(command) is not PixPaymentCommand
+                or build_pix_command(command.obligation,requested_cents=command.amount_cents,
+                                     attempt=command.attempt)!=command):
+            raise FinancialOperationBlocked("Comando Orders não canônico")
         status=await self.journal.reserve_idempotent(command)
         if status=="EXISTS":
             old=await self.journal.lookup_checkout(command.operation_id)
@@ -164,6 +171,16 @@ class OrdersCollectionAutomation:
             validate_reserved_checkout(command, result)
             await self.journal.write_checkout(command,result)
             return result
+        except asyncio.CancelledError:
+            # A disconnected client/worker cancellation after NEW does not
+            # prove the PSP failed. Preserve the reservation, never retry POST.
+            # Mark uncertain if possible; a failed marker leaves NEW reserved
+            # (EXISTS with no checkout must still fail closed).
+            try:
+                await self.journal.mark_uncertain(command.operation_id)
+            except Exception:
+                pass
+            raise
         except Exception:
             await self.journal.mark_uncertain(command.operation_id)
             raise

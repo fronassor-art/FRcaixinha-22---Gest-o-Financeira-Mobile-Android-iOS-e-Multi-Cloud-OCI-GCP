@@ -275,6 +275,60 @@ class IncomingPixTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FinancialOperationBlocked):
             await self.preview()
 
+    async def test_invalid_payer_does_not_poison_reservation(self):
+        for email in ("", "not-an-email", "a@example.invalid\n", None):
+            with self.assertRaises(ProviderRequestBlocked):
+                await self.candidate.prepare_checkout(scope=self.scope,
+                    obligation=self.obligation,payer_email=email)
+        self.assertEqual(self.journal.saved,{})
+        self.assertEqual(self.journal.uncertain,set())
+        self.assertEqual(self.posts,0)
+        await self.checkout()
+        self.assertEqual(self.posts,1)
+
+    async def test_cancelled_dispatch_is_uncertain_and_never_reposted(self):
+        self.hold=asyncio.Event()
+        task=asyncio.create_task(self.checkout())
+        await asyncio.wait_for(self.started.wait(),timeout=2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        key=self.command().operation_id
+        self.assertIn(key,self.journal.uncertain)
+        self.assertIsNone(self.journal.saved[key])
+        with self.assertRaises(FinancialOperationBlocked):
+            await self.checkout()
+        self.assertEqual(self.posts,1)
+
+    async def test_marker_failure_does_not_release_or_retry_cancelled_dispatch(self):
+        async def unavailable(key):
+            raise RuntimeError("synthetic journal unavailable")
+        self.journal.mark_uncertain=unavailable
+        self.hold=asyncio.Event()
+        task=asyncio.create_task(self.checkout())
+        await asyncio.wait_for(self.started.wait(),timeout=2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        with self.assertRaises(FinancialOperationBlocked):
+            await self.checkout()
+        self.assertEqual(self.posts,1)
+
+    async def test_forged_operation_rejected_before_journal(self):
+        from backend.app.mp_orders_workflow import OrdersCollectionAutomation
+        from backend.app.mp_orders_reservation import StagingOrdersJournal, OrdersStagingBlocked
+        fake=replace(self.command(),idempotency_key="pix_"+"f"*40)
+        workflow=OrdersCollectionAutomation(provider=self.candidate,
+            journal=self.journal,statements=self.candidate)
+        with self.assertRaises(FinancialOperationBlocked):
+            await workflow.create(command=fake,payer_email="member@example.invalid")
+        # A pool object without acquire proves the rejection precedes SQL.
+        staging=StagingOrdersJournal(object(),tenant_id=T,provider_account_id="2002")
+        with self.assertRaises(OrdersStagingBlocked):
+            await staging.reserve_idempotent(fake)
+        self.assertEqual(self.journal.saved,{})
+        self.assertEqual(self.posts,0)
+
     async def test_replayed_checkout_wrong_amount_or_settled_denied(self):
         checkout=await self.checkout()
         for bad in (replace(checkout,amount_cents=14999),replace(checkout,bank_reconciled=True)):

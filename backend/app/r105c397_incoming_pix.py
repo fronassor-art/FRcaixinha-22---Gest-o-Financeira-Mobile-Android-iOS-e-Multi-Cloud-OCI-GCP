@@ -174,6 +174,14 @@ class IncomingPixCandidate:
                                obligation: PaymentObligation,
                                payer_email: str) -> OrdersPixCheckout:
         command = scoped_command(scope, obligation, self._binding, self._registry)
+        # Fail before reservation for deterministic request errors, e.g.
+        # an invalid payer address. The provider repeats this review before
+        # dispatch; only a NEW durable reservation can trigger the POST.
+        credentials = self._credentials(command)
+        request = build_create_order_pix_request(command=command,credentials=credentials,
+                                                 payer_email=payer_email)
+        review_order_request(request=request,command=command,credentials=credentials,
+                             payer_email=payer_email)
         # Existing reservation-before-POST and uncertain-outcome logic.
         return await OrdersCollectionAutomation(
             provider=self, journal=self._journal, statements=self,
