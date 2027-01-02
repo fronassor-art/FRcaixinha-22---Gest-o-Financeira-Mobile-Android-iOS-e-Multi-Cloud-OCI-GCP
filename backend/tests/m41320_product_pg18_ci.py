@@ -311,6 +311,23 @@ async def exercise_r105c468_institutional_license(owner, paid_tenant, paid_admin
            box, second, str(who), who)
         await owner.execute("""INSERT INTO public.memberships(tenant_id,user_id,role,status)
            VALUES($1,$3,'TENANT_ADMIN','ATIVA'),($2,$3,'TENANT_ADMIN','ATIVA')""", box, second, who)
+        # R105C490: actual schema joins, synthetic UUIDs only, no extra DB/role.
+        from hashlib import sha256
+        from scripts.frfinance_r105c490_oracle_institutional_binding import BINDING_SQL, binding_report
+        tp=sha256(str(box).encode()).hexdigest()
+        ap=sha256(str(who).encode()).hexdigest()
+        observed=dict(await owner.fetchrow(BINDING_SQL,tp,ap))
+        assert observed["pinned_boxes"]==observed["eligible_bindings"]==observed["eligible_plans"]==1
+        assert observed["commercial_overlaps"]==observed["commercial_review_required"]==0
+        assert observed["operator_full_visibility"] is True
+        assert binding_report(observed)["binding_prerequisites_match"] is True
+        assert not binding_report(dict(await owner.fetchrow(BINDING_SQL,tp,"0"*64)))["binding_prerequisites_match"]
+        assert binding_report(dict(await owner.fetchrow(BINDING_SQL,"0"*64,ap)))["binding_prerequisites_match"] is False
+        await owner.execute("UPDATE public.memberships SET status='SUSPENSA' WHERE tenant_id=$1 AND user_id=$2",box,who)
+        denied_binding=dict(await owner.fetchrow(BINDING_SQL,tp,ap))
+        assert denied_binding["eligible_bindings"]==0 and not binding_report(denied_binding)["binding_prerequisites_match"]
+        await owner.execute("UPDATE public.memberships SET status='ATIVA' WHERE tenant_id=$1 AND user_id=$2",box,who)
+        print("R105C490_PINNED_OWNER_ADMIN_BINDING_PG18_CI=PASS")
         async def denied(tenant, admin, reason="institutional license unavailable"):
             # Savepoint because expected SQL errors abort a PostgreSQL transaction.
             try:

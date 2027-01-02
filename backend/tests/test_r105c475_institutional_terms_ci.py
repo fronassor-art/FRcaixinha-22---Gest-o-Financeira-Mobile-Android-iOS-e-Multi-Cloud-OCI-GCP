@@ -47,3 +47,39 @@ def test_naive_timestamp_denied():
 
 def test_timezone_equivalence():
     assert prepare(m.WINDOW_START) == prepare(m.WINDOW_START.astimezone(timezone.utc))
+
+from backend.scripts import frfinance_r105c490_oracle_institutional_binding as binding
+
+def good_binding():
+    return dict(owner_boxes=1,pinned_boxes=1,eligible_bindings=1,eligible_plans=1,
+                commercial_overlaps=0,commercial_review_required=0,published_documents=0,
+                registered_cycles=0,operator_full_visibility=True)
+
+def test_r105c490_binding_never_concedes_and_documents_are_separate():
+    result=binding.binding_report(good_binding())
+    assert result["binding_prerequisites_match"] is True
+    assert result["published_documents"]==result["registered_cycles"]==0
+    assert result["concession_authorized"] is result["production_authorized"] is False
+
+@pytest.mark.parametrize("key,value", [
+    ("owner_boxes",2),("pinned_boxes",0),("eligible_bindings",0),("eligible_bindings",2),
+    ("eligible_plans",0),("commercial_overlaps",1),("commercial_review_required",1),
+    ("operator_full_visibility",False)])
+def test_r105c490_binding_denies_missing_or_ambiguous(key,value):
+    result=binding.binding_report({**good_binding(),key:value})
+    assert not result["binding_prerequisites_match"] and key in result["blocking"]
+
+@pytest.mark.parametrize("bad", ["x","a"*63,"A"*64,"'"+"a"*63,None,True])
+def test_r105c490_rejects_invalid_hash_pins(bad):
+    with pytest.raises(ValueError,match="BINDING_PINS_REQUIRED"):
+        binding.oracle_guard(bad,"b"*64)
+
+def test_r105c490_preview_role_split_and_rollback():
+    for undo in (False,True):
+        sql=binding.render_empty_storage_review("a"*64,"b"*64,undo=undo)
+        assert sql.endswith("ROLLBACK;\n") and "COMMIT;" not in sql
+        assert "session_user<>'frc_ai_owner'" in sql and "inet_server_addr() IS NOT NULL" in sql
+        assert "NOT rolsuper AND NOT rolbypassrls AND NOT rolcanlogin" in sql
+        assert "m.role='TENANT_ADMIN' AND m.status='ATIVA'" in sql
+        assert "CREATE FUNCTION" not in sql and "INSERT INTO" not in sql and "GRANT " not in sql
+        assert "FR_FINANCE_R105C490_EMPTY_STORAGE_REVIEW" in sql

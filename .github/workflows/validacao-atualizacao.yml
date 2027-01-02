@@ -134,6 +134,7 @@ on:
       - 'backend/tests/test_m41320_product_api_ci.py'
       - 'backend/tests/m41320_product_pg18_ci.py'
       - 'backend/scripts/frfinance_r105c475_institutional_terms.py'
+      - 'backend/scripts/frfinance_r105c490_oracle_institutional_binding.py'
       - 'backend/tests/test_r105c475_institutional_terms_ci.py'
       - 'docs/FR_FINANCE_M41320_TRANSACTIONAL_V23_NO_GO.md'
       - 'docs/FR_FINANCE_M41330_CYCLE_LEDGER_CI_NO_GO.md'
